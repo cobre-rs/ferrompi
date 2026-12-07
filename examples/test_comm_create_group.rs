@@ -9,7 +9,10 @@
 //! 2. Only the members call: each receives `Ok(Some(comm))` whose size is the
 //!    number of even ranks, and an allreduce on it counts its members.
 //! 3. Every rank calls: a member receives `Some(comm)`; for any other rank the
-//!    call is local and returns `Ok(None)`.
+//!    call is local and returns `Ok(None)`. A tag that MPI refuses, negative or
+//!    above `MPI_TAG_UB` (none is above it with Open MPI's default PML), returns
+//!    class `Tag` on every rank, one outside the group included: the shim checks
+//!    the tag itself there.
 //! 4. With the empty group every rank receives `Ok(None)`.
 //! 5. On a communicator made by `split`, whose group nothing has asked for,
 //!    the members of a half create a communicator from a group taken from
@@ -72,6 +75,16 @@ fn main() {
         &world,
         ok,
         "create_group returns None to a rank outside the group",
+    );
+    let above = common::tag_ub(&world).checked_add(1);
+    let ok = [Some(-5), above]
+        .into_iter()
+        .flatten()
+        .all(|tag| common::class_of(&world.create_group(&group, tag)) == Some(MpiErrorClass::Tag));
+    common::check(
+        &world,
+        ok,
+        "create_group refuses a tag out of range on every rank",
     );
 
     // 4. The empty group.

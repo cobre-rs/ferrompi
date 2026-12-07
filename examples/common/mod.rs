@@ -93,6 +93,36 @@ pub fn class_of<T>(result: &Result<T>) -> Option<MpiErrorClass> {
     }
 }
 
+/// `MPI_TAG_UB`, which the crate does not expose: the largest tag that `iprobe`
+/// accepts, found by bisection, since MPI refuses a tag above it with class
+/// `Tag`. It is `i32::MAX` when no tag is refused, as with Open MPI's default
+/// PML, whose bound is `INT_MAX`.
+pub fn tag_ub(world: &Communicator) -> i32 {
+    let rank = world.rank();
+    let accepted = |tag: i32| match world.iprobe::<u8>(rank, tag) {
+        Ok(_) => true,
+        Err(Error::Mpi {
+            class: MpiErrorClass::Tag,
+            ..
+        }) => false,
+        Err(e) => panic!("tag_ub: iprobe of tag {tag} failed: {e}"),
+    };
+    if accepted(i32::MAX) {
+        return i32::MAX;
+    }
+    // MPI accepts every tag up to 32767.
+    let (mut low, mut high) = (32767, i32::MAX);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if accepted(mid) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
 /// Exclusive prefix sum of `counts`: each rank's displacement in a packed buffer.
 pub fn displs_from_counts(counts: &[i32]) -> Vec<i32> {
     counts

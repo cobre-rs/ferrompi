@@ -1033,6 +1033,19 @@ int ferrompi_comm_create(int32_t comm_h,
     return store_comm(new_comm, out_h);
 }
 
+/* MPI_ERR_TAG for a tag below 0 or above the MPI_TAG_UB attribute, which has the
+ * same value on every process of MPI_COMM_WORLD (MPI-4.1 9.1.2, p.443). MPI
+ * makes this check on a member's MPI_Comm_create_group and before it answers
+ * MPI_PROC_NULL, so the calls that the shim answers itself make it too. */
+static int check_tag_bound(int32_t tag) {
+    int* tag_ub;
+    int found;
+    int ret = MPI_Comm_get_attr(MPI_COMM_WORLD, MPI_TAG_UB, &tag_ub, &found);
+    if (ret != MPI_SUCCESS) return ret;
+    if (!found) return MPI_ERR_INTERN;
+    return (tag < 0 || tag > *tag_ub) ? MPI_ERR_TAG : MPI_SUCCESS;
+}
+
 int ferrompi_comm_create_group(int32_t comm_h,
                                int32_t group_h,
                                int32_t tag,
@@ -1049,14 +1062,9 @@ int ferrompi_comm_create_group(int32_t comm_h,
         /* MPI-4.1 7.4.2, p.328: for a process outside group the call is local
          * and returns MPI_COMM_NULL. It is answered here without calling MPI,
          * which also avoids MPI defects on that path (MPICH 5.0.x; Open MPI
-         * 6.0.0rc4). The tag is checked as MPI checks it for a member
-         * (MPI-4.1 9.1.2, p.443). */
-        int* tag_ub;
-        int found;
-        int attr_ret = MPI_Comm_get_attr(MPI_COMM_WORLD, MPI_TAG_UB, &tag_ub, &found);
-        if (attr_ret != MPI_SUCCESS) return attr_ret;
-        if (!found) return MPI_ERR_INTERN;
-        if (tag < 0 || tag > *tag_ub) return MPI_ERR_TAG;
+         * 6.0.0rc4). The tag is checked as MPI checks it for a member. */
+        int tag_ret = check_tag_bound(tag);
+        if (tag_ret != MPI_SUCCESS) return tag_ret;
         *out_h = -1;
         return MPI_SUCCESS;
     }
@@ -1532,8 +1540,11 @@ int ferrompi_mprobe(int32_t source, int32_t tag, int32_t comm_handle, int64_t* m
     if (source == FERROMPI_PROC_NULL) {
         /* MPI-4.1 3.10, p.111: a matching probe of MPI_PROC_NULL has a local
          * result. It is answered here without calling MPI, which also avoids an
-         * MPI defect on that path (Open MPI 6.0.0rc4). */
+         * MPI defect on that path (Open MPI 6.0.0rc4). The tag is checked as MPI
+         * checks it, and MPI_ANY_TAG passes. */
         if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
+        int tag_ret = (tag == FERROMPI_ANY_TAG) ? MPI_SUCCESS : check_tag_bound(tag);
+        if (tag_ret != MPI_SUCCESS) return tag_ret;
         fill_no_proc(message, bytes, status);
         return MPI_SUCCESS;
     }
@@ -1556,8 +1567,11 @@ int ferrompi_improbe(int32_t source, int32_t tag, int32_t comm_handle, int32_t* 
     if (source == FERROMPI_PROC_NULL) {
         /* MPI-4.1 3.10, p.111: a matching probe of MPI_PROC_NULL has a local
          * result. It is answered here without calling MPI, which also avoids an
-         * MPI defect on that path (Open MPI 6.0.0rc4). */
+         * MPI defect on that path (Open MPI 6.0.0rc4). The tag is checked as MPI
+         * checks it, and MPI_ANY_TAG passes. */
         if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
+        int tag_ret = (tag == FERROMPI_ANY_TAG) ? MPI_SUCCESS : check_tag_bound(tag);
+        if (tag_ret != MPI_SUCCESS) return tag_ret;
         *flag = 1;
         fill_no_proc(message, bytes, status);
         return MPI_SUCCESS;

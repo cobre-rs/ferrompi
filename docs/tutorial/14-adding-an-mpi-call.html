@@ -187,7 +187,8 @@ other functions that create a communicator:</p>
  * Create a sub-communicator from a parent communicator and a group
  * (MPI_Comm_create_group). Collective over group_handle only: its members
  * call with the same group and tag. For a rank not in group_handle the call
- * is local and newcomm_handle is set to -1.
+ * is local and newcomm_handle is set to -1. A tag below 0 or above MPI_TAG_UB
+ * returns MPI_ERR_TAG on every rank, one not in group_handle included.
  * Returns FERROMPI_ERR_GROUP_NOT_IN_COMM, before the MPI call, when group_handle
  * has a member that is not in comm_handle.
  */
@@ -256,14 +257,9 @@ MPI:</p>
         /* MPI-4.1 7.4.2, p.328: for a process outside group the call is local
          * and returns MPI_COMM_NULL. It is answered here without calling MPI,
          * which also avoids MPI defects on that path (MPICH 5.0.x; Open MPI
-         * 6.0.0rc4). The tag is checked as MPI checks it for a member
-         * (MPI-4.1 9.1.2, p.443). */
-        int* tag_ub;
-        int found;
-        int attr_ret = MPI_Comm_get_attr(MPI_COMM_WORLD, MPI_TAG_UB, &amp;tag_ub, &amp;found);
-        if (attr_ret != MPI_SUCCESS) return attr_ret;
-        if (!found) return MPI_ERR_INTERN;
-        if (tag &lt; 0 || tag &gt; *tag_ub) return MPI_ERR_TAG;
+         * 6.0.0rc4). The tag is checked as MPI checks it for a member. */
+        int tag_ret = check_tag_bound(tag);
+        if (tag_ret != MPI_SUCCESS) return tag_ret;
         *out_h = -1;
         return MPI_SUCCESS;
     }</code></pre>
@@ -272,9 +268,12 @@ MPI:</p>
 call crashes for such a process, and Open MPI 6.0.0rc4 built with the standard
 ABI returns success without writing the new communicator. The empty group is
 answered the same way, since its rank is <code>MPI_UNDEFINED</code>. The tag is
-the one value MPI would still have checked, so the C layer checks it, against
-the <code>MPI_TAG_UB</code> attribute of the world communicator, and returns
-the class <code>MPI_ERR_TAG</code> that MPI returns to a member.</p>
+the one value MPI would still have checked, so the C layer checks it with
+<code>check_tag_bound</code>, which compares it with the
+<code>MPI_TAG_UB</code> attribute of the world communicator. A tag out of range
+returns the class <code>MPI_ERR_TAG</code> that MPI returns to a member. The
+matched probes of <code>MPI_PROC_NULL</code>, which the C layer answers as
+well, call the same function.</p>
 
 <h3 id="the-subset-check">A check MPI does not make</h3>
 

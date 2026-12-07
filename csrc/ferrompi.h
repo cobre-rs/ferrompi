@@ -142,7 +142,8 @@ int ferrompi_comm_create(int32_t comm_handle,
  * Create a sub-communicator from a parent communicator and a group
  * (MPI_Comm_create_group). Collective over group_handle only: its members
  * call with the same group and tag. For a rank not in group_handle the call
- * is local and newcomm_handle is set to -1.
+ * is local and newcomm_handle is set to -1. A tag below 0 or above MPI_TAG_UB
+ * returns MPI_ERR_TAG on every rank, one not in group_handle included.
  * Returns FERROMPI_ERR_GROUP_NOT_IN_COMM, before the MPI call, when group_handle
  * has a member that is not in comm_handle.
  */
@@ -286,7 +287,7 @@ int ferrompi_iprobe(
  * its status counted in datatype_tag elements. The message stays matched until
  * ferrompi_mrecv receives it. A source of FERROMPI_PROC_NULL is answered
  * without calling MPI, with MPI_MESSAGE_NO_PROC, 0 bytes and the empty status
- * (MPI-4.1 3.10).
+ * (MPI-4.1 3.10); a tag out of range returns MPI_ERR_TAG, as for any probe.
  */
 int ferrompi_mprobe(
     int32_t source,
