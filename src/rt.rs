@@ -1012,6 +1012,49 @@ mod tests {
         abandon_init();
     }
 
+    /// A thread that holds no handle is admitted by the counted path and reads
+    /// what the initializing thread wrote before `activate`. Only `activate`'s
+    /// Release store of `STATE`, acquired by the SeqCst load in
+    /// `enter_counted`, orders that read after the write: with a Relaxed store
+    /// Miri reports a data race. The test leaves the lifecycle state `Active`
+    /// for the rest of the process, so it cannot share one with the tests that
+    /// read `Uninit`; run it alone, by its exact name, under Miri.
+    #[cfg(miri)]
+    #[test]
+    #[ignore = "moves the lifecycle state to Active; run alone under Miri by its exact name"]
+    fn activate_orders_init_writes_before_a_counted_call() {
+        use std::cell::UnsafeCell;
+
+        struct Plain(UnsafeCell<u32>);
+        // SAFETY: the test is about the order of the one write and the one read.
+        unsafe impl Sync for Plain {}
+        static WRITTEN_BEFORE_ACTIVATE: Plain = Plain(UnsafeCell::new(0));
+
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| loop {
+                if let Ok(token) = enter() {
+                    assert!(token.0.is_some(), "admitted by the counted path");
+                    // SAFETY: what the test examines; see the type's comment.
+                    let seen = unsafe { *WRITTEN_BEFORE_ACTIVATE.0.get() };
+                    drop(token);
+                    break seen;
+                }
+                std::thread::yield_now();
+            });
+
+            // Let the reader poll first. The write below comes after the spawn,
+            // so the spawn does not order it before the reader's read.
+            for _ in 0..64 {
+                std::thread::yield_now();
+            }
+            begin_init().expect("this test runs alone");
+            // SAFETY: as above. This stands for what `MPI_Init_thread` writes.
+            unsafe { *WRITTEN_BEFORE_ACTIVATE.0.get() = 7 };
+            super::activate(crate::ThreadLevel::Multiple);
+            assert_eq!(reader.join().expect("reader panicked"), 7);
+        });
+    }
+
     #[test]
     fn drain_returns_when_shards_are_zero() {
         drain_shards();
