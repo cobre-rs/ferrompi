@@ -5,7 +5,9 @@
 # Builds hello_world against fake wrappers, pkg-config files, headers and
 # Cray-style directories that point at the MPI whose `mpicc` is on PATH.
 # `build` starts each case from a fresh build-script run (`cargo clean -p`);
-# the rerun case then builds again without cleaning.
+# the rerun case then builds again without cleaning. The script's stdout is
+# read from `cargo build -vv`, which echoes it: where Cargo keeps it under
+# the target directory is not a stable interface, and Cargo 1.100 moved it.
 #
 # Prints "ok <case>" or "not ok <case>" per case and exits 1 if any failed.
 # ==========================================================================
@@ -29,11 +31,13 @@ FAILED=0
 # build [VAR=VALUE]...: a fresh build of hello_world with these variables set.
 build() {
   cargo clean -q -p ferrompi
-  env "$@" cargo build -q --example hello_world >"$FX/log" 2>&1
+  env "$@" cargo build -vv --example hello_world >"$FX/log" 2>&1
 }
 
+# emitted LINE: the last build's build script printed LINE on stdout, which
+# -vv echoes as "[ferrompi <version>] LINE".
 emitted() {
-  grep -qxF "$1" "$CARGO_TARGET_DIR"/debug/build/ferrompi-*/output
+  grep -qxF "$1" <(sed -n 's/^\[ferrompi [^]]*\] //p' "$FX/log")
 }
 
 logged() {
@@ -158,12 +162,13 @@ else fail "$name"; fi
 # --- rebuild tracking --------------------------------------------------------
 
 name="a changed selection variable reruns the build script"
-if build && ! MPI_PKG_CONFIG=nonexistent cargo build -q --example hello_world >"$FX/log" 2>&1 &&
-  logged "MPI_PKG_CONFIG=nonexistent" &&
+if build &&
   emitted "cargo:rerun-if-env-changed=MPI_PKG_CONFIG" &&
   emitted "cargo:rerun-if-env-changed=MPICC" &&
   emitted "cargo:rerun-if-env-changed=CRAY_MPICH_DIR" &&
-  emitted "cargo:rerun-if-env-changed=PATH"; then
+  emitted "cargo:rerun-if-env-changed=PATH" &&
+  ! MPI_PKG_CONFIG=nonexistent cargo build -q --example hello_world >"$FX/log" 2>&1 &&
+  logged "MPI_PKG_CONFIG=nonexistent"; then
   pass "$name"
 else fail "$name"; fi
 

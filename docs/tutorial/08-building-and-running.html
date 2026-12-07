@@ -201,7 +201,7 @@ lines, the build above printed:</p>
 [ferrompi 0.7.0] cargo:rerun-if-env-changed=PATH
 [ferrompi 0.7.0] Found MPI via MPICC=$PREFIX/bin/mpicc
 [ferrompi 0.7.0] cargo:rustc-link-lib=static=ferrompi
-[ferrompi 0.7.0] cargo:rustc-link-search=native=…/target/debug/build/ferrompi-…/out
+[ferrompi 0.7.0] cargo:rustc-link-search=native=…/target/debug/build/ferrompi/…/out
 [ferrompi 0.7.0] cargo:rustc-link-search=native=$PREFIX/lib
 [ferrompi 0.7.0] cargo:rustc-link-lib=mpi</code></pre>
 
@@ -217,12 +217,14 @@ lines, the build above printed:</p>
   <code>-l</code>.</li>
 </ul>
 
-<p>Cargo prints these lines only when it runs the script. Once ferrompi is
-built, the same lines are in the files cargo kept, one directory per way
-ferrompi was built; the newest is the last build’s:</p>
+<p>Cargo prints these lines only when it runs the script. To see them again
+once ferrompi is built, make cargo run the script again:</p>
 
-<pre data-lang="bash"><code>cat "$(ls -t target/debug/build/ferrompi-*/stderr | head -1)"
-cat "$(ls -t target/debug/build/ferrompi-*/output | head -1)"</code></pre>
+<pre data-lang="bash"><code>cargo clean -p ferrompi
+cargo build -vv</code></pre>
+
+<p>Cargo also keeps the lines in files under <code>target</code>, but where it
+keeps them is not a stable interface: Cargo 1.100 moved them.</p>
 
 <h3 id="what-the-program-records">What the program records</h3>
 
