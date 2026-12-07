@@ -596,11 +596,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C layer")]
     fn error_class_success_is_zero() {
         assert_eq!(MpiErrorClass::from_raw(0), MpiErrorClass::Success);
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C layer")]
     fn error_class_unknown_raw_value() {
         assert_eq!(MpiErrorClass::from_raw(999), MpiErrorClass::Raw(999));
         assert_eq!(MpiErrorClass::from_raw(-1), MpiErrorClass::Raw(-1));

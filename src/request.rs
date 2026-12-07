@@ -715,19 +715,20 @@ pub(crate) mod tests {
     use crate::status::{Source, Status, Tag};
     use crate::{Communicator, MpiErrorClass};
 
-    fn test_request(completed: bool, kind: RequestKind) -> Request<'static> {
+    fn test_request(registry: &Registry, completed: bool, kind: RequestKind) -> Request<'_> {
         Request {
             handle: 0,
             completed,
             kind,
-            registry: Box::leak(Box::new(Registry::new())),
+            registry,
             slot: 0,
         }
     }
 
     #[test]
     fn test_when_already_completed_returns_empty_status() {
-        let mut req = test_request(true, RequestKind::PointToPoint);
+        let registry = Registry::new();
+        let mut req = test_request(&registry, true, RequestKind::PointToPoint);
         let result = req.test();
         assert!(matches!(result, Ok(Some(Status::EMPTY))));
     }
@@ -735,7 +736,8 @@ pub(crate) mod tests {
     #[test]
     fn wait_when_already_completed_returns_ok() {
         // With completed: true, wait() returns Ok(Status::EMPTY) before any FFI call.
-        let req = test_request(true, RequestKind::PointToPoint);
+        let registry = Registry::new();
+        let req = test_request(&registry, true, RequestKind::PointToPoint);
         let result = req.wait();
         assert!(matches!(result, Ok(Status::EMPTY)));
     }
@@ -846,20 +848,23 @@ pub(crate) mod tests {
 
     #[test]
     fn get_status_on_completed_request_returns_true_without_ffi() {
-        let req = test_request(true, RequestKind::PointToPoint);
+        let registry = Registry::new();
+        let req = test_request(&registry, true, RequestKind::PointToPoint);
         let result = req.get_status();
         assert!(matches!(result, Ok(true)));
     }
 
     #[test]
     fn cancel_on_completed_request_returns_ok_without_ffi() {
-        let mut req = test_request(true, RequestKind::PointToPoint);
+        let registry = Registry::new();
+        let mut req = test_request(&registry, true, RequestKind::PointToPoint);
         let result = req.cancel();
         assert!(matches!(result, Ok(())));
     }
 
     fn assert_cancel_not_supported(kind: RequestKind) {
-        let mut req = test_request(false, kind);
+        let registry = Registry::new();
+        let mut req = test_request(&registry, false, kind);
         let result = req.cancel();
         assert!(matches!(result, Err(Error::NotSupported(_))));
     }

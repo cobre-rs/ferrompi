@@ -1217,6 +1217,7 @@ mod tests {
     /// here: a tag that passes goes on to the lifecycle guard, which refuses
     /// the call, so no MPI call is made either way.
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C layer")]
     fn create_from_group_checks_the_length_of_the_tag() {
         let mpi = stub_mpi();
         let g = group::Group { handle: 0 };

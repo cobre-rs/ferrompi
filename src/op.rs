@@ -857,6 +857,7 @@ mod tests {
     /// second assertion fails if it is routed through the lifecycle guard
     /// again, which refuses every call before `Mpi::init`.
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C layer")]
     fn create_user_rejects_unallocated_slot() {
         let mut handle: i32 = -1;
         // SAFETY: slot 0 has not been allocated in this process, so the
@@ -877,6 +878,7 @@ mod tests {
     /// `op_used` entry is zero-initialised static storage, and this test
     /// never calls `ferrompi_op_alloc_slot`.
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C layer")]
     fn op_free_on_unused_slot_skips_mpi() {
         // SAFETY: slot 5 is in range and has not been allocated in this
         // process, so the op_used check must return MPI_SUCCESS before any
@@ -893,6 +895,7 @@ mod tests {
     /// refuses every wrapper before `Mpi::init`; the second assertion fails if
     /// a call is routed through a wrapper again.
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C layer")]
     fn user_op_code_refuses_large_counts_in_every_reduction_shim() {
         let count = i64::from(i32::MAX) + 1;
         let dt = DatatypeTag::F64 as i32;
@@ -1039,6 +1042,7 @@ mod tests {
     /// Slot 9 is never allocated by any test, so dropping this registration
     /// makes no MPI call.
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C layer")]
     fn collective_op_user_code_is_the_registration_code() {
         let op = UserOp::<f64> {
             registration: Arc::new(OpRegistration { slot: 9 }),

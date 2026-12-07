@@ -358,6 +358,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C layer")]
     fn status_from_ffi_nonzero_error_class() {
         assert_eq!(
             Status::from_ffi(raw(0, 0, 0, 999)).error,
