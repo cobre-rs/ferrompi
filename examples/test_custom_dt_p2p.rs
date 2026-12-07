@@ -1,11 +1,19 @@
 //! Integration test for custom-datatype point-to-point communication.
 //!
 //! Exercises:
-//! - Blocking `send_custom` / `recv_custom` round-trip with a `{ f64, i32 }`
-//!   struct datatype built via `CustomDatatype::create_struct`.
-//! - Nonblocking `isend_custom` / `irecv_custom` round-trip with the same
-//!   struct datatype, completed via `Request::wait`.
-//! - Mismatched-buffer-length receive returns `Err(Error::Mpi { .. })`.
+//! 1. Blocking `send_custom` / `recv_custom` round-trip with a `{ f64, i32 }`
+//!    struct datatype built via `CustomDatatype::create_struct`: the receiver
+//!    gets the sent payload and a status count of 1.
+//! 2. Nonblocking `isend_custom` / `irecv_custom` round-trip with the same
+//!    struct datatype, completed via `Request::wait`.
+//! 3. A receive into a 0-element buffer for a 1-element send returns
+//!    `Err(Error::Mpi { .. })`, whatever the error class.
+//! 4. `contiguous::<u8>(32)` is rejected for a 1-byte element type:
+//!    `recv_custom` and `send_custom` return
+//!    `Err(Error::InvalidArgument { arg: "datatype", .. })`, with the
+//!    nonblocking calls issued first so a missing rejection cannot deadlock.
+//! 5. `contiguous::<u8>(32).resized(0, 1)` is rejected: its extent equals
+//!    `size_of::<u8>()`, but its true extent of 32 bytes overruns it.
 //!
 //! All assertions are protected by a sentinel allreduce(Min) before any
 //! `process::exit` call so that no rank exits while others are still inside MPI.
@@ -103,7 +111,7 @@ fn main() {
             }
         }
 
-        world.barrier().expect("barrier after Test 1 failed");
+        common::check(&world, local_ok, "test_custom_dt_p2p: Test 1");
         if rank == 0 {
             println!("PASS: Test 1 — blocking send_custom / recv_custom");
         }
@@ -164,7 +172,7 @@ fn main() {
             }
         }
 
-        world.barrier().expect("barrier after Test 2 failed");
+        common::check(&world, local_ok, "test_custom_dt_p2p: Test 2");
         if rank == 0 {
             println!("PASS: Test 2 — nonblocking isend_custom / irecv_custom");
         }
@@ -208,7 +216,7 @@ fn main() {
             }
         }
 
-        world.barrier().expect("barrier after Test 3 failed");
+        common::check(&world, local_ok, "test_custom_dt_p2p: Test 3");
         if rank == 0 {
             println!("PASS: Test 3 — mismatched-buffer recv returns Err(Mpi)");
         }
@@ -291,7 +299,7 @@ fn main() {
         })
         .expect("Test 4: scope failed");
 
-        world.barrier().expect("barrier after Test 4 failed");
+        common::check(&world, local_ok, "test_custom_dt_p2p: Test 4");
         if rank == 0 {
             println!("PASS: Test 4 — contiguous::<u8>(32) rejected for 1-byte T");
         }
@@ -347,11 +355,9 @@ fn main() {
         })
         .expect("Test 5: scope failed");
 
-        world.barrier().expect("barrier after Test 5 failed");
+        common::check(&world, local_ok, "test_custom_dt_p2p: Test 5");
         if rank == 0 {
             println!("PASS: Test 5 — resized(0, 1) with true_extent 32 rejected");
         }
     }
-
-    common::check(&world, local_ok, "test_custom_dt_p2p");
 }

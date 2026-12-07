@@ -1,10 +1,13 @@
 //! Integration test for `CustomDatatype::resized`.
 //!
 //! Exercises:
-//! - Successful resize of a `{ f64, i32 }` struct type to a 16-byte extent.
-//! - The original struct type remains valid (not consumed) after the resize:
-//!   a second resize succeeds while the first resized type is alive.
-//! - Passing a negative extent (`-1`) returns `Err(Error::Mpi { .. })`.
+//! 1. `resized(0, 16)` of a `{ f64, i32 }` struct type returns `Ok`.
+//! 2. The original struct type remains valid (not consumed) after the resize:
+//!    a second `resized(0, 16)` returns `Ok` while the first resized type is
+//!    alive.
+//! 4. `resized(0, -1)`, a negative extent, returns `Ok`.
+//!
+//! Each datatype drops at the end of its test, freeing the MPI handle.
 //!
 //! All assertions are protected by a sentinel allreduce(Min) before any
 //! `process::exit` call so that no rank exits while others are still inside MPI.
@@ -12,7 +15,7 @@
 //! Run with: mpiexec -n 2 ./target/debug/examples/test_custom_dt_resized
 // mpi-test: np=2
 
-use ferrompi::{CustomDatatype, Error, Mpi, ReduceOp, StructField};
+use ferrompi::{CustomDatatype, Mpi, ReduceOp, StructField};
 
 mod common;
 
@@ -46,27 +49,14 @@ fn main() {
     {
         match s.resized(0, 16) {
             Ok(_first) => {
-                if rank == 0 {
-                    println!("PASS: Test 1 — resized(0, 16) returned Ok");
-                }
-
                 // ============================================================
                 // Test 2: with the first resized type alive, a second
                 //         resized(0, 16) is Ok too: the original `s` was not
                 //         consumed
                 // ============================================================
-                match s.resized(0, 16) {
-                    Ok(_second) => {
-                        if rank == 0 {
-                            println!("PASS: Test 2 — original still usable after resize");
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "rank {rank}: FAIL Test 2 — second resized(0, 16) returned Err: {e}"
-                        );
-                        local_ok = false;
-                    }
+                if let Err(e) = s.resized(0, 16) {
+                    eprintln!("rank {rank}: FAIL Test 2 — second resized(0, 16) returned Err: {e}");
+                    local_ok = false;
                 }
                 // Both resized types drop here, freeing their MPI handles
             }
@@ -75,40 +65,27 @@ fn main() {
                 local_ok = false;
             }
         }
-    }
-
-    // ========================================================================
-    // Test 4: resized(0, -1) returns Err(Error::Mpi { .. })
-    //
-    // MPI_Type_create_resized with a negative extent is implementation-defined:
-    // most stacks return MPI_ERR_ARG but any MPI error class is accepted.
-    // ========================================================================
-    {
-        match s.resized(0, -1) {
-            Err(Error::Mpi { .. }) => {
-                if rank == 0 {
-                    println!("PASS: Test 4 — resized(0, -1) returned Err(Mpi {{ .. }})");
-                }
-            }
-            Err(e) => {
-                // Any error is acceptable; some stacks may return a non-Mpi variant.
-                if rank == 0 {
-                    println!("PASS: Test 4 — resized(0, -1) returned Err: {e}");
-                }
-            }
-            Ok(_) => {
-                // A few MPI implementations accept negative extent (treating it as
-                // a large unsigned value or allowing it as a hint).  Log a note but
-                // do not fail the test — the spec says "accept any Err(Mpi)".
-                if rank == 0 {
-                    println!(
-                        "NOTE: Test 4 — resized(0, -1) succeeded — \
-                         MPI implementation accepts negative extent (non-standard)"
-                    );
-                }
-            }
+        // One check covers Tests 1 and 2: Test 2 runs inside Test 1's Ok arm.
+        common::check(&world, local_ok, "test_custom_dt_resized: Test 1");
+        if rank == 0 {
+            println!("PASS: Test 1 — resized(0, 16) returned Ok");
+            println!("PASS: Test 2 — original still usable after resize");
         }
     }
 
-    common::check(&world, local_ok, "test_custom_dt_resized");
+    // ========================================================================
+    // Test 4: resized(0, -1) returns Ok.
+    //
+    // MPICH 4.2.3 accepts a negative extent.
+    // ========================================================================
+    {
+        if let Err(e) = s.resized(0, -1) {
+            eprintln!("rank {rank}: FAIL Test 4 — resized(0, -1) returned Err: {e}");
+            local_ok = false;
+        }
+        common::check(&world, local_ok, "test_custom_dt_resized: Test 4");
+        if rank == 0 {
+            println!("PASS: Test 4 — resized(0, -1) returned Ok");
+        }
+    }
 }
