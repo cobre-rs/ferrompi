@@ -85,24 +85,20 @@ fn main() {
     // Test 2: the new communicator has the same size as COMM_WORLD.
     // ========================================================================
     let comm_size = comm.size();
-    if comm_size == size {
-        if rank == 0 {
-            println!("PASS: Test 2 — comm.size() == world.size() == {comm_size}");
-        }
-    } else {
+    if comm_size != size {
         eprintln!("rank {rank}: FAIL Test 2: comm.size() = {comm_size}, expected {size}");
         local_ok = false;
+    }
+    common::check(&world, local_ok, "test_mpi_from_group: Test 2");
+    if rank == 0 {
+        println!("PASS: Test 2 — comm.size() == world.size() == {size}");
     }
 
     // ========================================================================
     // Test 3: allreduce on the new communicator is functional.
     // ========================================================================
     match comm.allreduce_scalar(1i32, ReduceOp::Sum) {
-        Ok(result) if result == size => {
-            if rank == 0 {
-                println!("PASS: Test 3 — allreduce(1, Sum) == {result} (== world.size())");
-            }
-        }
+        Ok(result) if result == size => {}
         Ok(result) => {
             eprintln!("rank {rank}: FAIL Test 3: allreduce result = {result}, expected {size}");
             local_ok = false;
@@ -111,6 +107,10 @@ fn main() {
             eprintln!("rank {rank}: FAIL Test 3: allreduce failed: {e}");
             local_ok = false;
         }
+    }
+    common::check(&world, local_ok, "test_mpi_from_group: Test 3");
+    if rank == 0 {
+        println!("PASS: Test 3 — allreduce(1, Sum) == {size} (== world.size())");
     }
 
     // ========================================================================
@@ -133,11 +133,7 @@ fn main() {
     match mpi.create_from_group(&world_group, &"t".repeat(4096)) {
         Err(Error::InvalidArgument {
             arg: "stringtag", ..
-        }) => {
-            if rank == 0 {
-                println!("PASS: Test 4 — a string tag past the limit is refused");
-            }
-        }
+        }) => {}
         other => {
             eprintln!(
                 "rank {rank}: FAIL Test 4: a 4096-byte tag returned {:?}",
@@ -146,6 +142,8 @@ fn main() {
             local_ok = false;
         }
     }
-
-    common::check(&world, local_ok, "test_mpi_from_group");
+    common::check(&world, local_ok, "test_mpi_from_group: Test 4");
+    if rank == 0 {
+        println!("PASS: Test 4 — a string tag past the limit is refused");
+    }
 }

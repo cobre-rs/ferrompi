@@ -43,11 +43,7 @@ fn main() {
         };
 
         match world_group.size() {
-            Ok(s) if s == size => {
-                if rank == 0 {
-                    println!("PASS: Test 1 — world_group.size() = {s}");
-                }
-            }
+            Ok(s) if s == size => {}
             Ok(s) => {
                 eprintln!("rank {rank}: FAIL Test 1: world_group.size() = {s}, expected {size}");
                 local_ok = false;
@@ -57,6 +53,10 @@ fn main() {
                 local_ok = false;
             }
         }
+        common::check(&world, local_ok, "test_group_basic: Test 1");
+        if rank == 0 {
+            println!("PASS: Test 1 — world_group.size() = {size}");
+        }
     }
 
     // ========================================================================
@@ -65,13 +65,7 @@ fn main() {
     {
         let world_group = world.group().expect("world.group() failed in Test 2");
         match world_group.rank() {
-            Ok(Some(r)) if r == rank => {
-                if rank == 0 {
-                    println!(
-                        "PASS: Test 2 — world_group.rank() matches world.rank() for all ranks"
-                    );
-                }
-            }
+            Ok(Some(r)) if r == rank => {}
             Ok(r) => {
                 eprintln!("rank {rank}: FAIL Test 2: world_group.rank() = {r:?}, expected {rank}");
                 local_ok = false;
@@ -80,6 +74,10 @@ fn main() {
                 eprintln!("rank {rank}: FAIL Test 2: world_group.rank() failed: {e}");
                 local_ok = false;
             }
+        }
+        common::check(&world, local_ok, "test_group_basic: Test 2");
+        if rank == 0 {
+            println!("PASS: Test 2 — world_group.rank() matches world.rank() for all ranks");
         }
     }
 
@@ -100,11 +98,7 @@ fn main() {
         };
 
         match sub.size() {
-            Ok(s) if s == 2 => {
-                if rank == 0 {
-                    println!("PASS: Test 3 — include(&[0, 2]).size() = {s}");
-                }
-            }
+            Ok(2) => {}
             Ok(s) => {
                 eprintln!("rank {rank}: FAIL Test 3: include size = {s}, expected 2");
                 local_ok = false;
@@ -113,6 +107,10 @@ fn main() {
                 eprintln!("rank {rank}: FAIL Test 3: include size error: {e}");
                 local_ok = false;
             }
+        }
+        common::check(&world, local_ok, "test_group_basic: Test 3");
+        if rank == 0 {
+            println!("PASS: Test 3 — include(&[0, 2]).size() = 2");
         }
     }
 
@@ -131,11 +129,7 @@ fn main() {
         };
 
         match sub.size() {
-            Ok(s) if s == 2 => {
-                if rank == 0 {
-                    println!("PASS: Test 4 — exclude(&[1, 3]).size() = {s}");
-                }
-            }
+            Ok(2) => {}
             Ok(s) => {
                 eprintln!("rank {rank}: FAIL Test 4: exclude size = {s}, expected 2");
                 local_ok = false;
@@ -144,6 +138,10 @@ fn main() {
                 eprintln!("rank {rank}: FAIL Test 4: exclude size error: {e}");
                 local_ok = false;
             }
+        }
+        common::check(&world, local_ok, "test_group_basic: Test 4");
+        if rank == 0 {
+            println!("PASS: Test 4 — exclude(&[1, 3]).size() = 2");
         }
     }
 
@@ -224,17 +222,15 @@ fn main() {
         let still_room = world_group
             .include(&[0])
             .is_ok_and(|g| g.size().ok() == Some(1));
-        if all_empty && still_room {
-            if rank == 0 {
-                println!("PASS: Test 6 — {} empty groups held at once", held.len());
-            }
-        } else {
+        if !(all_empty && still_room) {
             eprintln!(
                 "rank {rank}: FAIL Test 6: all empty = {all_empty}, room for one more = {still_room}"
             );
             local_ok = false;
         }
+        common::check(&world, local_ok, "test_group_basic: Tests 5 and 6");
+        if rank == 0 {
+            println!("PASS: Test 6 — {} empty groups held at once", held.len());
+        }
     }
-
-    common::check(&world, local_ok, "test_group_basic");
 }
