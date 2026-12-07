@@ -207,7 +207,8 @@ the C layer finds them.</p>
 <h2 id="the-c-function">The C function</h2>
 
 <p>The function, in <code>csrc/ferrompi.c</code>, is as short as most
-functions there:</p>
+functions there, once the answer for a process outside the group is left out;
+that comes after it:</p>
 
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_comm_create_group(int32_t comm_h,
                                int32_t group_h,
@@ -218,7 +219,8 @@ functions there:</p>
     if (parent == MPI_COMM_NULL || g == MPI_GROUP_NULL) return MPI_ERR_ARG;
     int in_ret = check_group_in_comm(parent, g);
     if (in_ret != MPI_SUCCESS) return in_ret;
-    MPI_Comm new_comm;
+    /* ... */
+    MPI_Comm new_comm = MPI_COMM_NULL;
     int ret = MPI_Comm_create_group(parent, g, tag, &amp;new_comm);
     if (ret != MPI_SUCCESS) return ret;
     return store_comm(new_comm, out_h);
@@ -228,8 +230,9 @@ functions there:</p>
 (<a href="10-the-c-shim.html#six-tables">chapter 10</a>). A handle that names
 no object returns <code>MPI_ERR_ARG</code>; safe Rust cannot pass one, since a
 <code>Communicator</code> and a <code>Group</code> each own their handle until
-they are dropped. It then checks the group, calls MPI with the tag unchanged,
-and hands the result to <code>store_comm</code>, which every function that
+they are dropped. It then checks the group, answers a process outside the
+group itself (next section), calls MPI with the tag unchanged, and hands the
+result to <code>store_comm</code>, which every function that
 gets a communicator from MPI shares
 (<a href="10-the-c-shim.html#table-full">chapter 10</a>): it writes
 <code>-1</code> for <code>MPI_COMM_NULL</code>, installs
@@ -237,6 +240,41 @@ gets a communicator from MPI shares
 it. When the table is full, it returns the full-table code and leaves the
 communicator allocated, since freeing it is collective over its
 members.</p>
+
+<h3 id="outside-the-group">A process outside the group</h3>
+
+<p>The standard makes the call local for a process that is not in the group,
+and its result is <code>MPI_COMM_NULL</code>. The C layer answers it itself.
+It asks <code>MPI_Group_rank</code> for the caller’s rank in the group, and for
+<code>MPI_UNDEFINED</code> it writes <code>-1</code> and returns without calling
+MPI:</p>
+
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>    int group_rank;
+    int rank_ret = MPI_Group_rank(g, &amp;group_rank);
+    if (rank_ret != MPI_SUCCESS) return rank_ret;
+    if (group_rank == MPI_UNDEFINED) {
+        /* MPI-4.1 7.4.2, p.328: for a process outside group the call is local
+         * and returns MPI_COMM_NULL. It is answered here without calling MPI,
+         * which also avoids MPI defects on that path (MPICH 5.0.x; Open MPI
+         * 6.0.0rc4). The tag is checked as MPI checks it for a member
+         * (MPI-4.1 9.1.2, p.443). */
+        int* tag_ub;
+        int found;
+        int attr_ret = MPI_Comm_get_attr(MPI_COMM_WORLD, MPI_TAG_UB, &amp;tag_ub, &amp;found);
+        if (attr_ret != MPI_SUCCESS) return attr_ret;
+        if (!found) return MPI_ERR_INTERN;
+        if (tag &lt; 0 || tag &gt; *tag_ub) return MPI_ERR_TAG;
+        *out_h = -1;
+        return MPI_SUCCESS;
+    }</code></pre>
+
+<p>Answering it here keeps the call away from two defects: in MPICH 5.0.x the
+call crashes for such a process, and Open MPI 6.0.0rc4 built with the standard
+ABI returns success without writing the new communicator. The empty group is
+answered the same way, since its rank is <code>MPI_UNDEFINED</code>. The tag is
+the one value MPI would still have checked, so the C layer checks it, against
+the <code>MPI_TAG_UB</code> attribute of the world communicator, and returns
+the class <code>MPI_ERR_TAG</code> that MPI returns to a member.</p>
 
 <h3 id="the-subset-check">A check MPI does not make</h3>
 
@@ -408,7 +446,8 @@ returns:</p>
     }</code></pre>
 
 <p>The method checks nothing itself. It has no rank, count or buffer to check,
-MPI checks the tag, and the C layer checks the group. A method checks in Rust
+MPI checks the tag, and the C layer checks the group, and the tag as well for a
+process outside the group, which makes no MPI call. A method checks in Rust
 what MPI does not check, or would check only after a collective had started
 (<a href="09-a-tour-of-the-layers.html#who-refuses-what">chapter 9</a>).</p>
 
@@ -475,7 +514,7 @@ including rank 2, which is in neither the communicator nor the group. Each
 outcome comes from a different layer:</p>
 
 <figure>
-  <div class="canvas"><svg viewBox="0 0 900 408" role="img" aria-label="One call to create_group goes down through four layers, and the first that refuses it returns. The guard in src/ffi.rs returns Error::Finalized once the Mpi value has been dropped. The C function ferrompi_comm_create_group returns ferrompi’s code -7009 for a group with a member outside the communicator, which Rust turns into Error::InvalidArgument. MPI_Comm_create_group refuses a tag it does not accept, which becomes Error::Mpi with class Tag. Last, store_comm turns the result into a handle: MPI_COMM_NULL becomes -1 and Ok(None), a free slot becomes Ok(Some(comm)), and a full table returns -7002, which becomes Error::ResourceExhausted." style="min-width: 46rem">
+  <div class="canvas"><svg viewBox="0 0 900 408" role="img" aria-label="One call to create_group goes down through four layers, and the first that refuses it returns. The guard in src/ffi.rs returns Error::Finalized once the Mpi value has been dropped. The C function ferrompi_comm_create_group returns ferrompi’s code -7009 for a group with a member outside the communicator, which Rust turns into Error::InvalidArgument. MPI_Comm_create_group refuses a tag it does not accept, which becomes Error::Mpi with class Tag. Last, store_comm turns the result into a handle: MPI_COMM_NULL becomes -1 and Ok(None), a free slot becomes Ok(Some(comm)), and a full table returns -7002, which becomes Error::ResourceExhausted. A process outside the group never gets that far: the C function returns -1 for it before MPI is called." style="min-width: 46rem">
   <defs>
     <marker id="out-down" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M0 0L10 5L0 10z" class="f-muted"/>
@@ -529,8 +568,10 @@ outcome comes from a different layer:</p>
   <text x="755" y="384" text-anchor="middle" class="t-mono">Error::ResourceExhausted</text>
 </svg></div>
   <figcaption>The first layer that refuses a call returns, and the layers below
-  it never run. The program reaches the C layer’s refusal, MPI’s, and two of
-  <code>store_comm</code>’s ends. A <code>Communicator</code> can outlive the
+  it never run. The program reaches the C layer’s refusal, MPI’s, and one of
+  <code>store_comm</code>’s ends, a free slot. The <code>Ok(None)</code> that
+  rank 2 gets is not the one drawn: the C function answers it before MPI is
+  called (<a href="#outside-the-group">a process outside the group</a>). A <code>Communicator</code> can outlive the
   <code>Mpi</code> value, so the guard’s refusal can be reached; it also
   refuses a call from a thread that the thread level does not admit
   (<a href="06-threads-and-hybrid-mpi.html#what-ferrompi-checks">chapter

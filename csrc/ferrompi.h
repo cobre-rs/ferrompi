@@ -155,8 +155,8 @@ int ferrompi_comm_create_group(int32_t comm_handle,
  * Create a communicator from a group without a parent communicator
  * (MPI_Comm_create_from_group, MPI 4.0, or Open MPI 5). Collective only over the processes
  * sharing the same group and stringtag, not over an existing communicator.
- * When MPI returns MPI_COMM_NULL (the empty group, or a caller that is not in
- * group_handle), newcomm_handle is set to -1.
+ * For the empty group, and for a caller that is not in group_handle, the call
+ * is local: it makes no MPI call and newcomm_handle is set to -1.
  * Returns FERROMPI_ERR_NOT_SUPPORTED when built against a library without
  * MPI_Comm_create_from_group.
  */
@@ -284,7 +284,9 @@ int ferrompi_iprobe(
  * Matched probe (MPI_Mprobe). On success *message holds the MPI_Message by
  * value, *bytes its length in bytes (-1 if MPI cannot report it) and *status
  * its status counted in datatype_tag elements. The message stays matched until
- * ferrompi_mrecv receives it.
+ * ferrompi_mrecv receives it. A source of FERROMPI_PROC_NULL is answered
+ * without calling MPI, with MPI_MESSAGE_NO_PROC, 0 bytes and the empty status
+ * (MPI-4.1 3.10).
  */
 int ferrompi_mprobe(
     int32_t source,
@@ -298,7 +300,8 @@ int ferrompi_mprobe(
 
 /**
  * Nonblocking matched probe (MPI_Improbe). *flag is 0 when nothing matched;
- * message, bytes and status are then left untouched.
+ * message, bytes and status are then left untouched. A source of
+ * FERROMPI_PROC_NULL is answered as ferrompi_mprobe does, with *flag set to 1.
  */
 int ferrompi_improbe(
     int32_t source,

@@ -595,14 +595,16 @@ impl Mpi {
     /// with another, 1024 in Open MPI 5.0.
     ///
     /// Returns `Ok(Some(comm))` to a member of `group`, and `Ok(None)` when
-    /// MPI creates no communicator for the caller:
+    /// the caller gets no communicator:
     /// - with the empty group, where the call is local
     ///   (MPI-4.1 §7.4.2, p.339);
     /// - on a rank that is not a member of a non-empty `group`. MPI-4.1 does
     ///   not spell this case out for `MPI_Comm_create_from_group`: it calls the
     ///   function similar to `MPI_Comm_create_group`, which returns no
-    ///   communicator to such a rank (MPI-4.1 §7.4.2, p.328). MPICH 4.2 and
-    ///   Open MPI 5.0 return none here.
+    ///   communicator to such a rank (MPI-4.1 §7.4.2, p.328). Both cases are
+    ///   answered without an MPI call, so the result is the same on every
+    ///   library: MPICH 5.0.x and Open MPI 6.0.0rc4 do not handle that call
+    ///   for such a rank.
     ///
     /// # Errors
     ///

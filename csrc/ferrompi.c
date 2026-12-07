@@ -1027,7 +1027,7 @@ int ferrompi_comm_create(int32_t comm_h,
     if (parent == MPI_COMM_NULL || g == MPI_GROUP_NULL) return MPI_ERR_ARG;
     int in_ret = check_group_in_comm(parent, g);
     if (in_ret != MPI_SUCCESS) return in_ret;
-    MPI_Comm new_comm;
+    MPI_Comm new_comm = MPI_COMM_NULL;
     int ret = MPI_Comm_create(parent, g, &new_comm);
     if (ret != MPI_SUCCESS) return ret;
     return store_comm(new_comm, out_h);
@@ -1042,7 +1042,25 @@ int ferrompi_comm_create_group(int32_t comm_h,
     if (parent == MPI_COMM_NULL || g == MPI_GROUP_NULL) return MPI_ERR_ARG;
     int in_ret = check_group_in_comm(parent, g);
     if (in_ret != MPI_SUCCESS) return in_ret;
-    MPI_Comm new_comm;
+    int group_rank;
+    int rank_ret = MPI_Group_rank(g, &group_rank);
+    if (rank_ret != MPI_SUCCESS) return rank_ret;
+    if (group_rank == MPI_UNDEFINED) {
+        /* MPI-4.1 7.4.2, p.328: for a process outside group the call is local
+         * and returns MPI_COMM_NULL. It is answered here without calling MPI,
+         * which also avoids MPI defects on that path (MPICH 5.0.x; Open MPI
+         * 6.0.0rc4). The tag is checked as MPI checks it for a member
+         * (MPI-4.1 9.1.2, p.443). */
+        int* tag_ub;
+        int found;
+        int attr_ret = MPI_Comm_get_attr(MPI_COMM_WORLD, MPI_TAG_UB, &tag_ub, &found);
+        if (attr_ret != MPI_SUCCESS) return attr_ret;
+        if (!found) return MPI_ERR_INTERN;
+        if (tag < 0 || tag > *tag_ub) return MPI_ERR_TAG;
+        *out_h = -1;
+        return MPI_SUCCESS;
+    }
+    MPI_Comm new_comm = MPI_COMM_NULL;
     int ret = MPI_Comm_create_group(parent, g, tag, &new_comm);
     if (ret != MPI_SUCCESS) return ret;
     return store_comm(new_comm, out_h);
@@ -1073,14 +1091,25 @@ int ferrompi_comm_create_from_group(int32_t group_h,
 #ifdef FERROMPI_HAVE_MPI4_COLLECTIVES
     MPI_Group g = get_group(group_h);
     if (g == MPI_GROUP_NULL) return MPI_ERR_ARG;
+    int group_rank;
+    int rank_ret = MPI_Group_rank(g, &group_rank);
+    if (rank_ret != MPI_SUCCESS) return rank_ret;
+    if (group_rank == MPI_UNDEFINED) {
+        /* MPI-4.1 7.4.2, p.328 and p.339: for a process outside group, and for
+         * MPI_GROUP_EMPTY, the call is local and returns MPI_COMM_NULL. It is
+         * answered here without calling MPI, which also avoids MPI defects on
+         * that path (MPICH 5.0.x; Open MPI 6.0.0rc4). */
+        *out_h = -1;
+        return MPI_SUCCESS;
+    }
     int order_ret = order_group_for_world(g);
     if (order_ret != MPI_SUCCESS) return order_ret;
-    MPI_Comm new_comm;
+    MPI_Comm new_comm = MPI_COMM_NULL;
     int ret = MPI_Comm_create_from_group(g, stringtag, MPI_INFO_NULL,
                                          MPI_ERRORS_RETURN, &new_comm);
     if (ret != MPI_SUCCESS) return ret;
     if (new_comm == MPI_COMM_NULL) {
-        *out_h = -1;  /* Empty group, or caller is not in the group */
+        *out_h = -1;  /* MPI gave this member no communicator */
         return MPI_SUCCESS;
     }
     *out_h = alloc_comm(new_comm);
@@ -1484,13 +1513,32 @@ static void fill_matched(MPI_Message m, const MPI_Status* st, MPI_Datatype dt,
     (void)fill_status(st, dt, status);
 }
 
+// What a matched probe of MPI_PROC_NULL returns (MPI-4.1 3.8.2, 3.10): the
+// message MPI_MESSAGE_NO_PROC, no data, and the empty status.
+static void fill_no_proc(int64_t* message, int64_t* bytes, ferrompi_status* status) {
+    *message = message_to_i64(MPI_MESSAGE_NO_PROC);
+    *bytes = 0;
+    status->source = FERROMPI_PROC_NULL;
+    status->tag = FERROMPI_ANY_TAG;
+    status->count = 0;
+    status->error = MPI_SUCCESS;
+}
+
 int ferrompi_mprobe(int32_t source, int32_t tag, int32_t comm_handle, int64_t* message,
                     int64_t* bytes, ferrompi_status* status, int32_t datatype_tag) {
     MPI_Comm comm = get_comm(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
+    if (source == FERROMPI_PROC_NULL) {
+        /* MPI-4.1 3.10, p.111: a matching probe of MPI_PROC_NULL has a local
+         * result. It is answered here without calling MPI, which also avoids an
+         * MPI defect on that path (Open MPI 6.0.0rc4). */
+        if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
+        fill_no_proc(message, bytes, status);
+        return MPI_SUCCESS;
+    }
 
-    MPI_Message m;
+    MPI_Message m = MPI_MESSAGE_NULL;
     MPI_Status st;
     int ret = MPI_Mprobe(source_to_mpi(source), tag_to_mpi(tag), comm, &m, &st);
     if (ret == MPI_SUCCESS) {
@@ -1505,8 +1553,17 @@ int ferrompi_improbe(int32_t source, int32_t tag, int32_t comm_handle, int32_t* 
     MPI_Comm comm = get_comm(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
+    if (source == FERROMPI_PROC_NULL) {
+        /* MPI-4.1 3.10, p.111: a matching probe of MPI_PROC_NULL has a local
+         * result. It is answered here without calling MPI, which also avoids an
+         * MPI defect on that path (Open MPI 6.0.0rc4). */
+        if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
+        *flag = 1;
+        fill_no_proc(message, bytes, status);
+        return MPI_SUCCESS;
+    }
 
-    MPI_Message m;
+    MPI_Message m = MPI_MESSAGE_NULL;
     MPI_Status st;
     int f;
     int ret = MPI_Improbe(source_to_mpi(source), tag_to_mpi(tag), comm, &f, &m, &st);
