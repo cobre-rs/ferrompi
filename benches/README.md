@@ -116,16 +116,16 @@ and reports each arm's median ns/call plus their delta. The first case,
 `A/A direct iallreduce+wait`, runs the direct call on both arms to give the noise floor
 the other cases' deltas are judged against.
 
-**Twenty-three cases** (18 at `funneled`, see Thread level), in run order:
+**Twenty-four cases** (18 at `funneled`, see Thread level), in run order:
 `A/A direct iallreduce+wait` (noise floor), then the blocking collectives
 `allreduce f64 sum`, `allreduce u64 bor`, `allgatherv u8 x64`, `broadcast f64` and
 `barrier`, then `isend+irecv+wait`, `8x(isend+irecv)+waitall`, `iallreduce+wait`,
 `persistent start+wait`, and `8x persistent start_all+wait_all`, then the six group-query
 cases `group size T=1`, `group rank T=1`, `group size T=4`, `group size T=8`,
-`group rank T=4` and `group rank T=8`, then `scope empty T=1` and `scope empty T=8`, and last
+`group rank T=4` and `group rank T=8`, then `scope empty T=1` and `scope empty T=8`, then
 the four request cases with a shim arm, `shim isend+irecv+wait`,
 `shim 8x(isend+irecv)+waitall`, `rust/shim isend+irecv+wait` and
-`rust/shim 8x(isend+irecv)+waitall`.
+`rust/shim 8x(isend+irecv)+waitall`, and last `8x(isend+irecv)+waitall T=8`.
 
 The group-query cases compare `MPI_Group_size` / `MPI_Group_rank` with `Group::size` /
 `Group::rank` on one shared group, 20 000 calls per thread. `T=n` is the thread count:
@@ -133,6 +133,11 @@ each round runs one arm on `n` scoped threads released together by a barrier, an
 round's value is the median of the threads' ns/call. The `T=4` and `T=8` cases run only at
 `multiple`: at `funneled` a thread other than the initializing one cannot call MPI through
 ferrompi. The `T=8` cases are meant to run pinned, for example under `taskset -c 0-7`.
+
+`8x(isend+irecv)+waitall T=8` runs only at `multiple` and only where the raw arm runs, and each
+of its 8 threads uses its own duplicated communicator, on which it posts 8 receives and 8 sends
+to itself and then one wait-all, 5 000 times. It is meant to run under the set Z pinning
+(`taskset -c 0,2,4,6,8,10,12,14`).
 
 The `scope empty` cases time `ferrompi::scope` around an empty closure, 200 000 scopes per
 thread, with the same `T=n` rounds. They have no direct arm: there is no `MPI_*` call to
@@ -150,7 +155,7 @@ library grants a different level than requested, the bench prints
 `ffi_overhead: <level> not provided; skipped` and exits 0. The eleven original cases, the
 two `T=1` group cases, `scope empty T=1` and the four request cases with a shim arm run at
 either level, 18 case lines at `funneled`; `multiple` adds the four `T=4` and `T=8` group
-cases and `scope empty T=8`, 23 case lines.
+cases, `scope empty T=8` and `8x(isend+irecv)+waitall T=8`, 24 case lines.
 
 ```
 FERROMPI_BENCH_LEVEL=multiple mpiexec -n 1 target/release/deps/ffi_overhead-<hash>

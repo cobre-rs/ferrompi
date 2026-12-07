@@ -123,6 +123,8 @@ extern "C" {
         comm: c_int,
     ) -> c_int;
     fn MPI_Barrier(comm: c_int) -> c_int;
+    fn MPI_Comm_dup(comm: c_int, newcomm: *mut c_int) -> c_int;
+    fn MPI_Comm_free(comm: *mut c_int) -> c_int;
     fn MPI_Comm_group(comm: c_int, group: *mut c_int) -> c_int;
     fn MPI_Group_size(group: c_int, size: *mut c_int) -> c_int;
     fn MPI_Group_rank(group: c_int, rank: *mut c_int) -> c_int;
@@ -244,19 +246,20 @@ fn compare(name: &str, iters: usize, mut direct: impl FnMut(), mut ferrompi: imp
 }
 
 /// Run `f` on `threads` scoped threads released together by a barrier; each worker
-/// times its own `iters` calls and the result is the median of their ns/call. A
-/// single thread runs on the caller, the one thread that may call MPI at `Funneled`.
-fn ns_per_call_threads(threads: usize, iters: usize, f: &(impl Fn() + Sync)) -> f64 {
+/// times its own `iters` calls and the result is the median of their ns/call. Worker
+/// `i` of `0..threads` calls `f(i)`. A single thread runs on the caller as worker 0,
+/// the one thread that may call MPI at `Funneled`.
+fn ns_per_call_threads(threads: usize, iters: usize, f: &(impl Fn(usize) + Sync)) -> f64 {
     if threads == 1 {
-        return ns_per_call(iters, f);
+        return ns_per_call(iters, || f(0));
     }
-    let barrier = Barrier::new(threads);
+    let barrier = &Barrier::new(threads);
     let mut per_thread: Vec<f64> = std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                s.spawn(|| {
+            .map(|i| {
+                s.spawn(move || {
                     barrier.wait();
-                    ns_per_call(iters, f)
+                    ns_per_call(iters, || f(i))
                 })
             })
             .collect();
@@ -270,8 +273,8 @@ fn compare_threads(
     name: &str,
     threads: usize,
     iters: usize,
-    direct: impl Fn() + Sync,
-    ferrompi: impl Fn() + Sync,
+    direct: impl Fn(usize) + Sync,
+    ferrompi: impl Fn(usize) + Sync,
 ) {
     ns_per_call_threads(threads, iters / 4 + 1, &direct);
     ns_per_call_threads(threads, iters / 4 + 1, &ferrompi);
@@ -298,7 +301,7 @@ fn compare_threads(
 
 /// A case with no direct arm: the median over `ROUNDS` rounds of
 /// `ns_per_call_threads`, after one warm-up round.
-fn ferrompi_threads(name: &str, threads: usize, iters: usize, ferrompi: impl Fn() + Sync) {
+fn ferrompi_threads(name: &str, threads: usize, iters: usize, ferrompi: impl Fn(usize) + Sync) {
     ns_per_call_threads(threads, iters / 4 + 1, &ferrompi);
     let mut ns: Vec<f64> = (0..ROUNDS)
         .map(|_| ns_per_call_threads(threads, iters, &ferrompi))
@@ -823,7 +826,7 @@ fn main() {
             }
             let group = world.group().unwrap();
 
-            let size_direct = move || {
+            let size_direct = move |_| {
                 let mut n: c_int = 0;
                 // SAFETY: g names the group created above, freed only after the last
                 // case; n is an exclusive output.
@@ -832,10 +835,10 @@ fn main() {
                 }
                 black_box(n);
             };
-            let size_ferrompi = || {
+            let size_ferrompi = |_| {
                 black_box(group.size().unwrap());
             };
-            let rank_direct = move || {
+            let rank_direct = move |_| {
                 let mut r: c_int = 0;
                 // SAFETY: g names the group created above, freed only after the last
                 // case; r is an exclusive output.
@@ -844,7 +847,7 @@ fn main() {
                 }
                 black_box(r);
             };
-            let rank_ferrompi = || {
+            let rank_ferrompi = |_| {
                 black_box(group.rank().unwrap());
             };
 
@@ -868,7 +871,7 @@ fn main() {
     // scope empty: a scope that holds no request, so the cost is the scope's own
     // open and close; there is no direct arm. T=8 runs only at Multiple.
     {
-        let empty = || {
+        let empty = |_| {
             ferrompi::scope(|_| Ok(())).unwrap();
         };
         ferrompi_threads("scope empty T=1", 1, 200_000, empty);
@@ -998,5 +1001,82 @@ fn main() {
         }
         compare("rust/shim isend+irecv+wait", 20_000, shim1, rust1);
         compare("rust/shim 8x(isend+irecv)+waitall", 5_000, shim8, rust8);
+    }
+
+    // 8x(isend+irecv)+waitall on 8 threads, each on its own duplicated communicator,
+    // so the 8 workers never share a communicator. It has a raw arm, so it runs only
+    // where the raw arm does, and only at Multiple.
+    if raw && level == ThreadLevel::Multiple {
+        const THREADS: usize = 8;
+        let mut raw_comms = [0 as c_int; THREADS];
+        for comm in &mut raw_comms {
+            // SAFETY: MPI_COMM_WORLD is valid while `mpi` is alive; comm is an exclusive
+            // output.
+            let rc = unsafe { MPI_Comm_dup(MPI_COMM_WORLD, comm) };
+            assert_eq!(rc, 0, "MPI_Comm_dup returned {rc}");
+        }
+        let rust_comms: Vec<_> = (0..THREADS)
+            .map(|_| world.duplicate().expect("world.duplicate"))
+            .collect();
+
+        let direct = |worker: usize| {
+            let comm = raw_comms[worker];
+            let send = [1.0f64; BATCH];
+            let mut recv = [0.0f64; BATCH];
+            let mut reqs: [MpiRequest; 2 * BATCH] = [0; 2 * BATCH];
+            let (rreqs, sreqs) = reqs.split_at_mut(BATCH);
+            // SAFETY: send/recv/reqs are this call's own stack arrays; MPI_Waitall below
+            // completes every request this loop posts before the closure returns.
+            unsafe {
+                for (i, req) in rreqs.iter_mut().enumerate() {
+                    let buf = recv.as_mut_ptr().add(i).cast();
+                    MPI_Irecv(buf, 1, MPI_DOUBLE, 0, i as c_int, comm, req);
+                }
+                for (i, req) in sreqs.iter_mut().enumerate() {
+                    let buf = send.as_ptr().add(i).cast();
+                    MPI_Isend(buf, 1, MPI_DOUBLE, 0, i as c_int, comm, req);
+                }
+                MPI_Waitall(reqs.len() as c_int, reqs.as_mut_ptr(), status_ignore());
+            }
+        };
+
+        let ferrompi = |worker: usize| {
+            let comm = &rust_comms[worker];
+            let send = [1.0f64; BATCH];
+            let mut recv = [0.0f64; BATCH];
+            ferrompi::scope(|s| {
+                let mut recv_chunks = recv.chunks_mut(1);
+                let mut send_chunks = send.chunks(1);
+                let mut reqs: [Request<'_>; 2 * BATCH] = std::array::from_fn(|i| {
+                    if i < BATCH {
+                        let x = recv_chunks.next().unwrap();
+                        comm.irecv(s, x, 0, i as i32).unwrap()
+                    } else {
+                        let x = send_chunks.next().unwrap();
+                        comm.isend(s, x, 0, (i - BATCH) as i32).unwrap()
+                    }
+                });
+                Request::wait_all(&mut reqs).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        };
+
+        compare_threads(
+            "8x(isend+irecv)+waitall T=8",
+            THREADS,
+            5_000,
+            direct,
+            ferrompi,
+        );
+
+        for comm in &mut raw_comms {
+            // SAFETY: comm is a live communicator created above, and compare_threads has
+            // returned, so every thread that used it has been joined.
+            unsafe {
+                MPI_Comm_free(comm);
+            }
+        }
+        drop(rust_comms);
     }
 }
