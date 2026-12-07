@@ -42,7 +42,24 @@ mod common;
 
 use common::{class_of, PAYLOAD};
 
-fn part1_wait(world: &Communicator, rank: i32, mpich: bool) {
+/// The major version of Open MPI named by `library` (what `Mpi::library_version`
+/// returns), and `None` for any other library.
+///
+/// # Panics
+///
+/// Panics if `library` names Open MPI but its version does not parse: a failed
+/// parse must not pick a branch of part 1.
+fn open_mpi_major(library: &str) -> Option<u32> {
+    let rest = library.strip_prefix("Open MPI v")?;
+    let major = rest
+        .split('.')
+        .next()
+        .and_then(|major| major.parse().ok())
+        .unwrap_or_else(|| panic!("cannot parse the Open MPI version in {library:?}"));
+    Some(major)
+}
+
+fn part1_wait(world: &Communicator, rank: i32, left_inactive: bool) {
     if rank == 0 {
         let mut req = world
             .recv_init(vec![0i32; 1], 1, 71)
@@ -55,7 +72,7 @@ fn part1_wait(world: &Communicator, rank: i32, mpich: bool) {
         let mut ok = class_of(&result) == Some(MpiErrorClass::Truncate);
         ok &= !req.is_active();
 
-        if mpich {
+        if left_inactive {
             ok &= req.start().is_ok();
             world.barrier().expect("part1: barrier C");
             world.barrier().expect("part1: barrier D");
@@ -80,7 +97,7 @@ fn part1_wait(world: &Communicator, rank: i32, mpich: bool) {
         world.barrier().expect("part1: barrier B");
 
         world.barrier().expect("part1: barrier C");
-        if mpich {
+        if left_inactive {
             world.send(&[5i32], 0, 71).expect("part1: send restart");
         }
         world.barrier().expect("part1: barrier D");
@@ -336,11 +353,13 @@ fn main() {
         "test_persistent_error requires exactly 2 processes, got {size}"
     );
 
-    let mpich = Mpi::library_version()
-        .expect("library_version failed")
-        .contains("MPICH");
+    let library = Mpi::library_version().expect("library_version failed");
+    let mpich = library.contains("MPICH");
+    // A failed completion leaves a persistent request inactive (MPI-4.1 §3.7.3):
+    // MPICH and Open MPI 6 do, Open MPI 4.1 and 5.0 free it instead.
+    let left_inactive = mpich || open_mpi_major(&library).is_some_and(|major| major >= 6);
 
-    part1_wait(&world, rank, mpich);
+    part1_wait(&world, rank, left_inactive);
     part2_test(&world, rank);
     part3_wait_all_skips_inactive(&world, rank);
     part4_partial_start_all(&world, &mpi, rank, mpich);

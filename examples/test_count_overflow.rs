@@ -9,6 +9,9 @@
 //! transfer. On MPI >= 4 the same count takes the `_c` large-count path
 //! instead (covered by the MPICH large-count job), so this test SKIPs
 //! before allocating the two 4 GiB buffers a full run would otherwise need.
+//! Open MPI 6 is registered for that skip as well: its standard-ABI header
+//! reports MPI 5, so the shim takes the `_c` path there and the overflow
+//! under test cannot happen.
 //!
 //! V-collectives have no `_c` path on any MPI version, and a user op's classic
 //! function takes an `int` length, so both are checked before that skip. A
@@ -20,7 +23,7 @@
 //! does not.
 //!
 //! Run with: mpiexec -n 2 ./target/debug/examples/test_count_overflow
-// mpi-test: np=2.. skip-ok=mpich
+// mpi-test: np=2.. skip-ok=mpich,openmpi-6
 
 use ferrompi::{Communicator, Error, Mpi, ReduceOp, UserOp};
 
