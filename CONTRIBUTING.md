@@ -145,8 +145,9 @@ counts).
 A check that needs a crate-private item and an initialized MPI goes into
 `tests::checks_that_need_mpi` in `src/lib.rs`, or into a function it calls. It is the
 only unit test that initializes MPI, so it is `#[ignore]`d and runs alone, as a
-singleton: `cargo test --lib -- --ignored`. Never pass `--include-ignored`: some of the
-other unit tests need a process in which MPI was never initialized.
+singleton, with the features CI uses: `cargo test --lib --features rma -- --ignored`.
+Never pass `--include-ignored`: some of the other unit tests need a process in which
+MPI was never initialized.
 
 ## Writing the tutorial
 
