@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- **The deprecated `numa` feature alias is removed.** It meant `slurm` plus
+  `rma` since 0.7.0. Migration: replace `features = ["numa"]` with
+  `features = ["slurm", "rma"]`.
+
 ### Added
 
 - **Tutorial.** An HTML tutorial with diagrams, published beside the API
