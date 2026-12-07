@@ -168,7 +168,8 @@ and open `http://localhost:8000/tutorial/`.
 
 ## Benchmarks
 
-Benchmarks run by hand; no CI job runs them. Build without running, then launch
+Benchmarks run by hand. CI runs only `ffi_overhead`, once at one rank, to check that it
+builds and runs; it reads none of the numbers. Build without running, then launch
 the compiled binary under `mpiexec` yourself — running `mpiexec cargo bench`
 starts one `cargo` process per rank instead of one coordinated run:
 
