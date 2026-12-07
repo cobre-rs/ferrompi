@@ -158,7 +158,8 @@ calls to its own functions on the same communicator are safe once it reports
 ### Lifecycle guard
 
 `src/rt.rs` holds the process-wide lifecycle state (`STATE: AtomicU8`),
-`Uninit -> Initializing -> Active(level) -> Finalizing -> Finalized`, and a
+`Uninit -> Initializing -> Active(level) -> Finalizing -> Finalized`, plus
+the terminal `InitFailed` that a failed `MPI_Init_thread` leaves, and a
 thread-local flag recording which thread called `Mpi::init_thread`; the
 module doc of `src/rt.rs` is the reference for the states. This section
 describes the mechanism. What a caller sees, and must do, is stated in the
@@ -172,14 +173,14 @@ Anything whose return type isn't `c_int` — `ferrompi_wtime`'s `c_double`,
 the RMA mode-value getters' `void` — sits outside the macro regardless of
 whether it calls MPI. A wrapped call goes through `rt::enter` before
 forwarding, and holds the `InFlight` token it returns until the call
-returns. `rt::enter` rejects the call, without touching MPI, in `Uninit`; in
-`Initializing` on every thread but the initializing one; in `Finalizing` and
-`Finalized`; and at `Single`/`Funneled` on any thread but the init thread. At
-`Serialized`/`Multiple` the token is counted in a per-thread shard of
-`IN_FLIGHT`; below that it is empty. The externs after the macro's trailing
-marker complete, test or cancel a pending request, receive a matched message
-or close an open epoch; they take `rt::enter_completion`, which also admits
-`Finalizing`.
+returns. `rt::enter` rejects the call, without touching MPI, in `Uninit` and
+`InitFailed`; in `Initializing` on every thread but the initializing one; in
+`Finalizing` and `Finalized`; and at `Single`/`Funneled` on any thread but the
+init thread. At `Serialized`/`Multiple` the token is counted in a per-thread
+shard of `IN_FLIGHT`; below that it is empty. The externs after the macro's
+trailing marker complete, test or cancel a pending request, receive a matched
+message or close an open epoch; they take `rt::enter_completion`, which also
+admits `Finalizing`.
 
 Every MPI-calling `Drop` impl calls `rt::drop_guard` in `rt::enter`'s place,
 since a `Drop` cannot return `Err`: it skips the MPI call silently once
