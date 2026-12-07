@@ -820,10 +820,14 @@ reference stubs install as <code>mpicc_abi</code>:</p>
 <p>ferrompi’s CI builds every example this way against the MPI Forum’s
 <a href="https://github.com/mpi-forum/mpi-abi-stubs">stubs</a>, which declare
 the whole ABI and implement none of it. That checks that the C layer
-compiles and links against the ABI; CI does not yet run programs on a
-library that implements it
+compiles and links against the ABI. CI also runs programs on two libraries
+built with the standard ABI, MPICH 5.0.2 and Open MPI 6.0.0rc4: the unit test
+that initializes MPI, the MPI tests with <code>rma</code> and the
+<code>ffi_overhead</code> bench. It selects MPICH’s ABI build through its
+<code>mpicc_abi</code> wrapper and Open MPI’s through
+<code>MPI_PKG_CONFIG=ompi-forum-abi</code>, the name of its ABI pkg-config file
 (<a href="../ferrompi/doc/adr_0006_mpi5_abi_direction/index.html">the
-decision record</a> has the plan).</p>
+decision record</a> explains the approach).</p>
 
 <p>Some libraries shipped a draft of the ABI before the standard was final,
 such as MPICH 4.3 built with <code>-DMPI_ABI</code>, whose values for the
@@ -924,7 +928,7 @@ they affect.</p>
   which translates ferrompi’s fixed codes to the library’s values. That gives
   source portability, not binary portability. MPI 5.0’s standard ABI fixes
   the values for every library that provides it; ferrompi builds against it,
-  and CI does not yet run programs on it.</li>
+  and CI runs ferrompi’s tests on MPICH and Open MPI built with it.</li>
 </ul>
 
 <nav class="pager" aria-label="Chapters">

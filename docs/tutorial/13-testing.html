@@ -791,6 +791,7 @@ laptop seldom runs:</p>
     <tr><td>Open MPI 5</td><td>the MPI tests with <code>rma</code> and the singleton, in a Debian trixie container, and <code>ulfm_pending</code> under <code>--with-ft ulfm</code>, where a receive left pending by another process’s failure must abort rather than be reported complete</td></tr>
     <tr><td>MSRV</td><td>the library, tests and examples built with Rust 1.85, the oldest version the crate supports</td></tr>
     <tr><td>MPI ABI stubs</td><td>every example compiled and linked against the MPI Forum’s stubs of the standard ABI (<a href="07-implementations-networks-and-abi.html#standard-abi">chapter 7</a>); nothing runs</td></tr>
+    <tr><td>MPI ABI run time</td><td>MPICH 5.0.2 and Open MPI 6.0.0rc4, built from source with the standard ABI: the singleton, the MPI tests with <code>rma</code> at 4 processes, a check that an example links <code>libmpi_abi</code> and no other MPI library, and the <code>ffi_overhead</code> bench</td></tr>
     <tr><td>Large count</td><td><code>large_count</code> in release: more than 2<sup>31</sup> bytes through a send, a broadcast, a reduction and a put</td></tr>
     <tr><td>Coverage</td><td>the unit tests, the singleton and the MPI tests, measured by <code>cargo-llvm-cov</code></td></tr>
     <tr><td>Docs and package</td><td>the doctests on stable and on the pinned nightly, <code>cargo doc</code> with <code>-D warnings</code>, this tutorial’s check, and a check of which files the published package holds</td></tr>
@@ -895,8 +896,9 @@ MPI_NP_LIST="2 3 4" ./tests/run_mpi_tests.sh rma</code></pre>
   finalize fails unless declared, and a skip counts only on the libraries the
   directive names.</li>
   <li>CI adds a second and a third library, release with fat LTO, valgrind,
-  Miri, the oldest supported Rust, the standard ABI’s stubs, large counts,
-  fault tolerance and coverage.</li>
+  Miri, the oldest supported Rust, the standard ABI’s stubs, MPICH and Open
+  MPI built with the standard ABI, large counts, fault tolerance and
+  coverage.</li>
 </ul>
 
 <nav class="pager" aria-label="Chapters">

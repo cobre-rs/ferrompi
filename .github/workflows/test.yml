@@ -275,6 +275,95 @@ jobs:
         env:
           MPICC: ${{ runner.temp }}/mpi-abi/bin/mpicc_abi
 
+  abi-runtime:
+    name: MPI ABI run time (${{ matrix.impl }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    strategy:
+      fail-fast: false
+      matrix:
+        impl: [mpich, openmpi]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+
+      - name: Cache cargo registry
+        uses: ./.github/actions/cargo-registry-cache
+        with:
+          key: abi-${{ matrix.impl }}
+
+      - name: Cache the ABI build
+        id: abi-mpi
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/abi-mpi/${{ matrix.impl }}
+          key: ${{ runner.os }}-abi-mpi-${{ matrix.impl }}-${{ hashFiles('.github/scripts/build-abi-mpi.sh') }}
+
+      - name: Build ${{ matrix.impl }} with the standard ABI
+        if: steps.abi-mpi.outputs.cache-hit != 'true'
+        run: bash .github/scripts/build-abi-mpi.sh "${{ matrix.impl }}" "$HOME/abi-mpi/${{ matrix.impl }}"
+
+      # The MPI test runner builds the examples itself, so the selection goes
+      # to GITHUB_ENV for every later step rather than to one step's env.
+      - name: Select the ABI build
+        shell: bash
+        env:
+          IMPL: ${{ matrix.impl }}
+        run: |
+          P="$HOME/abi-mpi/$IMPL"
+          echo "$P/bin" >> "$GITHUB_PATH"
+          {
+            echo "LD_LIBRARY_PATH=$P/lib"
+            echo "MPIEXEC=$P/bin/mpiexec"
+            if [[ "$IMPL" == mpich ]]; then
+              echo "MPICC=$P/bin/mpicc_abi"
+            else
+              echo "MPI_PKG_CONFIG=ompi-forum-abi"
+              echo "PKG_CONFIG_PATH=$P/lib/pkgconfig"
+              echo "OMPI_MCA_rmaps_base_oversubscribe=1"
+              echo "OMPI_MCA_btl_tcp_if_include=lo"
+            fi
+          } >> "$GITHUB_ENV"
+
+      - name: Unit test that initializes MPI
+        timeout-minutes: 5
+        run: cargo test --lib --features rma -- --ignored
+
+      - name: MPI integration tests (rma)
+        run: MPI_NP_LIST=4 ./tests/run_mpi_tests.sh rma
+
+      # hello_world is built by the runner above. A program built for the
+      # standard ABI links libmpi_abi and no other MPI library.
+      - name: Links only the ABI library
+        shell: bash
+        run: |
+          needed=$(readelf -d target/debug/examples/hello_world | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p')
+          echo "NEEDED: ${needed//$'\n'/ }"
+          mpi=$(grep '^libmpi' <<<"$needed" || true)
+          if [[ -z "$mpi" ]]; then
+            echo "error: no NEEDED entry starts with libmpi" >&2
+            exit 1
+          fi
+          if grep -v '^libmpi_abi\.so\.' <<<"$mpi"; then
+            echo "error: the NEEDED entries above are MPI libraries other than libmpi_abi.so.*" >&2
+            exit 1
+          fi
+
+      - name: FFI overhead bench (one rank)
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          B=$(cargo bench --bench ffi_overhead --no-run --message-format=json | jq -r 'select(.executable != null and .target.name == "ffi_overhead") | .executable')
+          mpiexec -n 1 "$B" | tee "$RUNNER_TEMP/ffi_overhead.txt"
+          grep -q '^rust/shim 8x(isend+irecv)+waitall ' "$RUNNER_TEMP/ffi_overhead.txt"
+
   large-count:
     name: Large count (mpich)
     runs-on: ubuntu-24.04
