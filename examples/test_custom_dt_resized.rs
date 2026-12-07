@@ -25,7 +25,7 @@ fn main() {
     let rank = world.rank();
 
     // local_ok tracks whether this rank passed all its assertions.
-    let mut local_ok: bool = true;
+    let mut local_ok = true;
 
     // Build the base struct type used by tests 1, 2 and 4.
     // Models `{ f64, i32 }`: 8-byte f64 at offset 0, i32 at offset 8.

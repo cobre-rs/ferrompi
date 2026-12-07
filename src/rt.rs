@@ -88,8 +88,9 @@ static LEVEL: AtomicU8 = AtomicU8::new(ThreadLevel::Single as u8);
 
 thread_local! {
     /// Set by `begin_init` on the thread that wins it and cleared by
-    /// `init_failed` or `init_found_finalized`, so at most one thread has it set. `Mpi` is `!Send`, so
-    /// that thread also makes every later write of `STATE`.
+    /// `init_failed` or `init_found_finalized`, so at most one thread has it
+    /// set. `Mpi` is `!Send`, so that thread also makes every later write of
+    /// `STATE`.
     static ON_INIT_THREAD: Cell<bool> = const { Cell::new(false) };
 
     /// This thread's index into `IN_FLIGHT`, `LIVE_SCOPES` and `LIVE_HANDLES`;
@@ -631,9 +632,9 @@ fn enter_other(state: u8) -> std::result::Result<InFlight, c_int> {
 fn enter_before_active() -> std::result::Result<InFlight, c_int> {
     // `begin_init` sets the mark and `init_failed`/`init_found_finalized` clear
     // it, so in these two states it is set only on the thread that holds
-    // `Initializing`. A thread
-    // without it that read one of them late, after `activate`'s store, holds
-    // no handle that would order the two: it is refused, never admitted.
+    // `Initializing`. A thread without it that read one of them late, after
+    // `activate`'s store, holds no handle that would order the two: it is
+    // refused, never admitted.
     if ON_INIT_THREAD.with(Cell::get) {
         return Ok(InFlight(None));
     }
