@@ -18,31 +18,8 @@ They are meant to become regression tests during the 0.5.x plan. Once a finding 
   export LD_LIBRARY_PATH=/opt/mpich/lib:$LD_LIBRARY_PATH
   ```
 - **Tools:** `valgrind` for the rows that say so, and `clang` for the cross-target layout probe.
-- **Perf crate:** `perf/` hard-codes MPICH's integer handle values in `perf/src/lib.rs`, so it only works with MPICH.
 
 ## Building
-
-Every crate is a standalone Cargo package with its own empty `[workspace]`. Each depends on the ferrompi working tree through a relative path (`../../../..`), so it always builds against the current code.
-
-```bash
-cd audits/2026-09-24/repros/<crate>      # c-shim | perf
-cargo build --release
-mpiexec -n <N> target/release/<program>
-```
-
-- `c-shim` and `perf` enable `ferrompi/rma`.
-- Some fixes will make a repro stop compiling on purpose. The SND-08 (case B) repro relies on an API that the fix removes. A compile error is then the expected "after fix" result, and the repro should be replaced by a `compile_fail` doctest.
-
-Building the C programs:
-
-```bash
-mpicc c-shim/c/pair_type_extents.c    -o ext  && mpiexec -n 1 ./ext
-mpicc c-shim/c/gfree.c                -o gfree && mpiexec -n 1 ./gfree
-cc -std=gnu11 -O2 -pthread perf/c/request_table_bench.c -o tab          # current bitmap table
-cc -std=gnu11 -O2 -pthread -DPLAIN perf/c/request_table_bench.c -o tabp # plain stores (single-thread levels)
-cc -std=gnu11 -O2 -pthread -DDENSE perf/c/request_table_bench.c -o tabd # pre-v0.4 dense CAS table
-taskset -c 0-7 ./tab 1   # arg = thread count; pin to performance cores
-```
 
 Building the non_exhaustive cast check:
 
@@ -55,45 +32,15 @@ rustc --edition 2021 api-checks/main_ne.rs --extern lib_ne=/tmp/ne/liblib_ne.rli
 
 Finding IDs refer to `../findings/`. In the "How to run" column, `np` is the `mpiexec -n` value, and "valgrind" means the finding was confirmed by running `mpiexec -n <np> valgrind ./prog`.
 
-### c-shim/: C-layer correctness (`src/bin/t*.rs`) and C baselines (`c/`)
-
-| Program | Finding | What it does | How to run | Observed on v0.5.0 | Expected after fix |
-|---|---|---|---|---|---|
-| `c-shim/src/bin/t10_group_empty.rs` | VER (GROUP_EMPTY slot) | Creates and drops empty groups (`include(&[])`, `difference(self)`) 3 times | np=1 | Works and prints `SURVIVED`; slot 0 (`MPI_GROUP_EMPTY`) is never handed out or freed | Unchanged |
-| `c-shim/src/bin/t12_reduce_inplace.rs` | VER (in-place semantics) | `reduce_inplace` Sum to root 0 | np=2 | Correct result on MPICH; the in-place alias check passes | Unchanged |
-| `c-shim/src/bin/t15_err_after_finalize.rs` | VER (late request drop, error string after finalize) | An `irecv` request outlives `Mpi`; `wait()` is called after finalize | np=1 | Returns `Err` with a readable message and prints `SURVIVED`. The table sweep makes late request use harmless, and `MPI_Error_class`/`Error_string` work after finalize on MPICH | Unchanged, or a clearer "finalized" error once COR-07 lands |
-| `c-shim/c/pair_type_extents.c` | VER (pair layouts), COR-11 baseline | Prints lb, extent and size of the MPI value+index pair types (`MPI_FLOAT_INT` … `MPI_LONG_DOUBLE_INT`) | `mpicc`; np=1 | x86_64 Linux MPICH: FLOAT_INT 8, DOUBLE_INT 16, LONG_INT 16, 2INT 8, SHORT_INT 8, LONG_DOUBLE_INT 32. All match the Rust `#[repr(C)]` sizes in `src/datatype.rs` | Unchanged on Linux |
-| `c-shim/c/gfree.c` | VER | `MPI_Group_free(MPI_GROUP_EMPTY)` in plain C | `mpicc`; np=1 | MPICH accepts it (rc=0) | Reference only |
-
-### perf/: overhead measurements (MPICH only; release profile uses thin LTO, cgu=1)
-
-All binaries run interleaved A/B rounds, timing raw MPI (called directly through `extern "C"` from Rust) against ferrompi. Reported values are medians. `REPS`, `ITERS` and `K` are read from the environment where a program supports them. Run at np=1 to isolate software cost, and at np=2 for intranode latency. At np=2, deltas under about 30 ns are noise.
-
-| Program | Finding | What it measures | How to run | Observed on v0.5.0 (i7-12700KF) | Expected after fix |
-|---|---|---|---|---|---|
-| `perf/src/bin/overhead.rs` | PRF-01, PRF-04; VER blocking paths | Raw vs ferrompi for `allreduce`(1, 64), `allreduce_scalar`, `barrier`, `bcast`, `iallreduce+wait`, persistent `start+wait`, 8×(isend+irecv)+waitall, `fetch_and_op`+flush, `put`+flush, `SharedWindow::remote_slice` | np=1 and np=2 | Blocking paths about +1 ns. **8×(isend+irecv)+waitall: +230 ns (+58%) at np=1, +396 ns (+33%) at np=2.** `iallreduce+wait` +5.8 ns. Persistent `start+wait` +2.7 ns. `put`+flush +4 ns. `remote_slice` 6 ns. At 1 f64, np=2: persistent 298 ns vs `iallreduce` 491 ns (PRF-04 small-message regime) | Nonblocking request overhead near 0 once handles are stored by value; blocking unchanged |
-| `perf/src/bin/sweep.rs` | VER (blocking path) | `allreduce` counts 1–512: raw vs C shim vs Rust API | np=1 | C shim +0.9 ns; Rust about +0 ns over the shim | Unchanged. Supports the decision not to pursue cross-language LTO |
-| `perf/src/bin/reqdecomp.rs` | PRF-01 | Splits the nonblocking overhead: raw → C shim → Rust API, for `waitall` and per-request `wait` (`K` = requests per side) | np=1 (`K=8`) | C shim +13.9 ns/request over raw; Rust +0.4 ns/request over the shim | Shim share about 0 |
-| `perf/src/bin/batch.rs` | PRF-01, PRF-05 | `waitany` drain of 16 or 64 requests, `test_some` polling of 32, persistent `start_all+wait_all` (2 requests), `allreduce`(64) | np=1 and np=2 | `waitany` drain +14.4 ns/request; `test_some` polling +15.3 ns/request; `start_all+wait_all` (2): raw 92–96 ns, ferrompi +20–24 ns | Request overhead gone; about 8 ns saved on `start_all`/`wait_all` |
-| `perf/src/bin/pdecomp.rs` | PRF-05 | Persistent `start_all+wait_all` for k=1,2,4,8: raw vs C shim vs Rust; and a loop of single `start`/`wait` | np=1 | k=2: C shim +10 ns, Rust +14 ns. Single `start`/`wait` +2.7–3.3 ns (already optimal) | Rust share reduced (no 512-byte `memset`) |
-| `perf/src/bin/memsetcost.rs` | PRF-05 | Handle scratch buffer: zeroed `[0i64;64]` vs `MaybeUninit`. No MPI | plain `./memsetcost` | About 4 ns per call saved with `MaybeUninit` | Scratch buffer is `MaybeUninit` |
-| `perf/src/bin/mtreq.rs` | PRF-02 | `THREAD_MULTIPLE`, one duplicated communicator per thread, K self send/recv then `waitall`, for T threads | np=1 | ferrompi adds +13 to +40 ns/request at 1–4 threads and +5 ns at 8, against raw 58–438 ns/request (MPICH's own lock dominates) | Table contention gone |
-| `perf/src/bin/pingpong.rs` | VER | `send`/`recv` round trip, 1 f64 | np=2 | Within noise | Unchanged |
-| `perf/src/bin/selfrecv.rs` | VER | Blocking `recv` wrapper (status plus `MPI_Get_count_c`) and `send` wrapper, isolated | np=1 (asserts size==1) | `recv` +5 ns (about 1% of an intranode round trip) | Unchanged |
-| `perf/src/bin/aa.rs` | methodology control | A/A (identical arms) and A/B `allreduce`(64) | np=1 and np=2 | A/A within ±2 ns at np=1. At np=2, A/B swung by up to ±30 ns and sometimes flipped sign | — |
-| `perf/c/request_table_bench.c` | PRF-01, PRF-02 | Verbatim copy of ferrompi's request-table alloc/free (`MPI_Request=int`), timed on T pinned threads. `-DPLAIN` uses relaxed plain stores; `-DDENSE` is the pre-v0.4 dense CAS table (ADR-0002 Option A) | `taskset -c <P-cores> ./tab T` | Alloc+free pair, 1 thread: bitmap 14.8 ns (16–19 ns in other runs), plain 4–5 ns, dense 5.2 ns. T=2/4/8: bitmap 91/169/473 ns vs dense 70/142/261 ns | Obsolete once requests are stored by value |
-
 ### api-checks/: `#[non_exhaustive]` cast check
 
 | Program | Finding | What it does | How to run | Observed | Expected |
 |---|---|---|---|---|---|
 | `api-checks/lib_ne.rs` + `api-checks/main_ne.rs` | ARC-02 | A downstream crate casts a `#[non_exhaustive] #[repr(i32)]` enum from another crate with `as i32` | two `rustc` invocations (see Building) | Compiles and prints `0` on rustc 1.95. Adding `#[non_exhaustive]` to `DatatypeTag`/`ReduceOp` does not break numeric casts; only the documented discriminant "contract" is a lock-in | Reference only |
 
-## tools/
+## Retired crates
 
-| File | Purpose |
-|---|---|
-| `tools/ffi_cmp.py` | Compares every `pub fn` in `src/ffi.rs` with its C definition in `csrc/ferrompi.c` (arity, argument widths, return type). Run `python3 tools/ffi_cmp.py`. It resolves the repo root relative to itself. Result on v0.5.0: `checked 172 bad 0` |
+`c-shim/` and `perf/` were removed after v0.7.0. `benches/ffi_overhead.rs` now carries their measurements: the raw → C shim → Rust split of the request cases and the 8-thread request case. Their VER programs are covered by `examples/test_group_basic.rs` (Test 6), `examples/test_collectives.rs` (Test 9) and `examples/test_after_finalize.rs`, or are obsolete. `tools/ffi_cmp.py` went with them: `.github/scripts/check-ffi-signatures.py` replaces it. To read a retired program, run `git show e57a29b:audits/2026-09-24/repros/<crate>/<path>`.
 
 ## evidence/
 
