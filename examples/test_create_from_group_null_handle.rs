@@ -1,12 +1,12 @@
-//! Integration test for the `MPI_COMM_NULL` guard in
+//! Integration test for the answer to a caller outside the group in
 //! `ferrompi_comm_create_from_group` (MPI-4 path).
 //!
 //! 1. `Mpi::create_from_group` with a group that holds rank 0 only. Rank 0
-//!    receives `Ok(Some(comm))` of size 1. Rank 1 is outside the group: MPI
-//!    returns `MPI_COMM_NULL` to it, and the shim must report that as "no
-//!    communicator", so the call returns `Ok(None)`. Without the guard the null
-//!    handle is stored in the communicator table, and the call returns the
-//!    error of the rank query on it (operation `comm_rank`).
+//!    receives `Ok(Some(comm))` of size 1. Rank 1 is outside the group. The
+//!    shim answers it without calling MPI, since the call is local for a
+//!    non-member, so the call returns `Ok(None)`. A rank 1 that got a
+//!    communicator, or the error of a rank query on a bad handle (operation
+//!    `comm_rank`), fails the test.
 //! 2. With the empty group every rank receives `Ok(None)`.
 //!
 //! Where the library lacks it (below MPI 4.0, except Open MPI 5), the shim is
