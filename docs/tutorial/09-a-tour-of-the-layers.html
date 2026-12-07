@@ -941,7 +941,7 @@ the tables.</p>
     <tr><td><code>src/ffi.rs</code></td><td>the declaration of every C function, and the guard’s wrappers</td></tr>
     <tr><td><code>csrc/ferrompi.c</code>, <code>csrc/ferrompi.h</code></td><td>the C layer, and its declarations, which <code>src/ffi.rs</code> must match</td></tr>
     <tr><td><code>build.rs</code></td><td>finds MPI and compiles the C layer (<a href="08-building-and-running.html#what-cargo-builds">chapter 8</a>)</td></tr>
-    <tr><td><code>examples/</code></td><td>21 programs, and 103 integration tests, <code>test_*.rs</code>, each with a <code>// mpi-test:</code> line that tells <code>tests/run_mpi_tests.sh</code> how to run it</td></tr>
+    <tr><td><code>examples/</code></td><td>21 programs, and 104 integration tests, <code>test_*.rs</code>, each with a <code>// mpi-test:</code> line that tells <code>tests/run_mpi_tests.sh</code> how to run it</td></tr>
     <tr><td><code>benches/</code></td><td>the overhead benchmark and two benchmarks of collectives, with their README</td></tr>
     <tr><td><code>docs/</code></td><td>the architecture guide, the ADRs, the migration guides and this tutorial; <code>src/doc.rs</code> puts the guides and the ADRs into the API reference</td></tr>
     <tr><td><code>audits/</code></td><td>a full review of the crate, with the status of each finding</td></tr>

@@ -133,7 +133,7 @@ need:</p>
     <tr><td>Unit tests</td><td><code>cargo test --lib --features slurm,rma</code></td><td>213, or 184 without the features</td><td>one, tests on threads</td><td>never started</td></tr>
     <tr><td>The singleton</td><td><code>cargo test --lib -- --ignored</code></td><td>1</td><td>one</td><td>started once, in a world of one</td></tr>
     <tr><td>Doctests</td><td><code>cargo test --doc --all-features</code></td><td>308, of which 58 must fail to compile</td><td>one per doctest that runs</td><td>never started</td></tr>
-    <tr><td>MPI tests</td><td><code>tests/run_mpi_tests.sh</code></td><td>122 examples: 103 tests and 19 programs</td><td>a job of <code>np</code> processes per run</td><td>started once in each process</td></tr>
+    <tr><td>MPI tests</td><td><code>tests/run_mpi_tests.sh</code></td><td>123 examples: 104 tests and 19 programs</td><td>a job of <code>np</code> processes per run</td><td>started once in each process</td></tr>
     <tr><td>The tools’ own tests</td><td><code>tests/runner_selftest.sh</code>, <code>tests/build_probe.sh</code></td><td>77 runner cases, and the build script’s cases</td><td>shell</td><td>none, or a build of <code>hello_world</code></td></tr>
   </tbody>
 </table>
@@ -506,16 +506,16 @@ output can be relied on.</p>
 <h3 id="directives">The directive</h3>
 
 <p>The directive says how to run the program and what output to expect. Its
-keys, and how many of the 122 examples use each:</p>
+keys, and how many of the 123 examples use each:</p>
 
 <div class="table-scroll">
 <table>
   <thead><tr><th>Key</th><th>Meaning</th><th>Examples</th></tr></thead>
   <tbody>
     <tr><td><code>np=N</code></td><td>one run of <code>N</code> processes, whatever <code>MPI_NP_LIST</code> holds</td><td>86</td></tr>
-    <tr><td><code>np=N..</code></td><td>a run at each count in <code>MPI_NP_LIST</code> from <code>N</code> up, or one at <code>N</code> if there is none</td><td>36</td></tr>
-    <tr><td><code>timeout=S</code></td><td>the run’s limit in seconds, in place of <code>MPI_TEST_TIMEOUT</code>, 90 by default</td><td>5</td></tr>
-    <tr><td><code>skip-ok=P,…</code></td><td>the libraries on which a <code>SKIP:</code> line counts as a skip, by the start of their name, such as <code>mpich-4.2</code> or <code>openmpi-4</code></td><td>10</td></tr>
+    <tr><td><code>np=N..</code></td><td>a run at each count in <code>MPI_NP_LIST</code> from <code>N</code> up, or one at <code>N</code> if there is none</td><td>37</td></tr>
+    <tr><td><code>timeout=S</code></td><td>the run’s limit in seconds, in place of <code>MPI_TEST_TIMEOUT</code>, 90 by default</td><td>6</td></tr>
+    <tr><td><code>skip-ok=P,…</code></td><td>the libraries on which a <code>SKIP:</code> line counts as a skip, by the start of their name, such as <code>mpich-4.2</code> or <code>openmpi-4</code></td><td>11</td></tr>
     <tr><td><code>expect=abort</code></td><td>the run must exit with an error, with the stderr literal in its output</td><td>5</td></tr>
     <tr><td><code>expect=unfinalized</code></td><td>the run may skip <code>MPI_Finalize</code>, and exit with status 0 or 1</td><td>15</td></tr>
     <tr><td><code>valgrind</code></td><td>run under memcheck in the valgrind mode</td><td>28</td></tr>
