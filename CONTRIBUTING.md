@@ -48,6 +48,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 bash .github/scripts/check-tutorial-test.sh
 cargo doc --no-deps --all-features
 bash .github/scripts/check-tutorial.sh   # after the all-features docs: runs the tutorial's programs, checks its excerpts and links
+cargo package --locked --all-features
 
 bash tests/runner_selftest.sh
 bash tests/build_probe.sh
@@ -58,7 +59,13 @@ MPI_NP_LIST="2 3 4" ./tests/run_mpi_tests.sh rma
 MPI_NP_LIST="2 3 4" CARGO_PROFILE_RELEASE_LTO=fat ./tests/run_mpi_tests.sh --release rma
 
 cargo +1.85 build --locked --all-features --lib --tests --examples
+
+cargo +nightly-2026-09-30 miri test --lib --features slurm,rma
+MIRIFLAGS=-Zmiri-tree-borrows cargo +nightly-2026-09-30 miri test --lib --features slurm,rma
+cargo +nightly-2026-09-30 miri test --lib --features slurm,rma -- --ignored --exact rt::tests::activate_orders_init_writes_before_a_counted_call
 ```
+
+CI also runs the MPI suite against MPICH and Open MPI built for the MPI ABI (`.github/scripts/build-abi-mpi.sh`); those legs build MPI from source and are not part of the local list.
 
 Lint policy: `clippy::all` at `-D warnings`, not pedantic strictness. Every `unsafe`
 block needs a `// SAFETY:` comment (`clippy::undocumented_unsafe_blocks` is denied).
