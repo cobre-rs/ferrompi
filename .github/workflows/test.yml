@@ -420,6 +420,43 @@ jobs:
         env:
           RUSTDOCFLAGS: --cfg docsrs -D warnings
 
+  miri:
+    name: Miri (lib tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install pinned nightly toolchain (Miri)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: nightly-2026-09-30
+          components: miri, rust-src
+
+      - name: Cache cargo registry
+        uses: ./.github/actions/cargo-registry-cache
+        with:
+          key: miri
+
+      - name: Setup MPICH
+        uses: ./.github/actions/setup-mpich
+
+      - name: Miri (lib tests)
+        run: cargo +nightly-2026-09-30 miri test --lib --features slurm,rma
+
+      - name: Miri (lib tests, tree borrows)
+        run: cargo +nightly-2026-09-30 miri test --lib --features slurm,rma
+        env:
+          MIRIFLAGS: -Zmiri-tree-borrows
+
+      # The ordering test moves the lifecycle state to Active, so it runs alone,
+      # by its exact name: a bare --ignored would also pick up
+      # checks_that_need_mpi, which starts MPI.
+      - name: Miri (lifecycle ordering, run alone)
+        run: cargo +nightly-2026-09-30 miri test --lib --features slurm,rma -- --ignored --exact rt::tests::activate_orders_init_writes_before_a_counted_call
+
   valgrind:
     name: Valgrind (mpich)
     runs-on: ubuntu-24.04

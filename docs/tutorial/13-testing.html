@@ -794,6 +794,7 @@ laptop seldom runs:</p>
     <tr><td>Large count</td><td><code>large_count</code> in release: more than 2<sup>31</sup> bytes through a send, a broadcast, a reduction and a put</td></tr>
     <tr><td>Coverage</td><td>the unit tests, the singleton and the MPI tests, measured by <code>cargo-llvm-cov</code></td></tr>
     <tr><td>Docs and package</td><td>the doctests on stable and on the pinned nightly, <code>cargo doc</code> with <code>-D warnings</code>, this tutorial’s check, and a check of which files the published package holds</td></tr>
+    <tr><td>Miri</td><td>the unit tests that make no call to the C layer, under Miri on the pinned nightly, once with the default aliasing model and once with tree borrows, and the test of the lifecycle state’s ordering, run alone by its exact name</td></tr>
     <tr><td>Valgrind</td><td>the 28 <code>valgrind</code> examples, each at its smallest process count, under memcheck</td></tr>
   </tbody>
 </table>
@@ -894,7 +895,7 @@ MPI_NP_LIST="2 3 4" ./tests/run_mpi_tests.sh rma</code></pre>
   finalize fails unless declared, and a skip counts only on the libraries the
   directive names.</li>
   <li>CI adds a second and a third library, release with fat LTO, valgrind,
-  the oldest supported Rust, the standard ABI’s stubs, large counts,
+  Miri, the oldest supported Rust, the standard ABI’s stubs, large counts,
   fault tolerance and coverage.</li>
 </ul>
 
