@@ -1,5 +1,9 @@
 //! Process-wide FFI lifecycle guard:
 //! `Uninit -> Initializing -> Active(level) -> Finalizing -> Finalized`.
+//! `Initializing` also ends in `InitFailed`, when `MPI_Init_thread` fails, or
+//! in `Finalized`, when MPI turns out to be finalized already. Both are
+//! terminal: nothing returns to `Uninit`, so a second `MPI_Init_thread`,
+//! which is erroneous after a failed one (MPI-4.1 §11.2.1), is never made.
 //!
 //! [`enter`] is called by every guarded extern wrapper in [`crate::ffi`] and
 //! rejects the call, without touching MPI: in `Uninit`; in `Initializing` on
@@ -13,11 +17,11 @@
 //! check for a `Drop` impl, which cannot return `Err`: it skips the MPI call
 //! silently once finalizing, and aborts the process on a wrong-thread drop
 //! below `Serialized`. `Initializing` is a transient state held only between
-//! [`begin_init`] and [`activate`]/[`abandon_init`]: `Mpi::init_thread` reads
-//! the world's rank and size in it, so `enter` admits the initializing thread
-//! there. `drop_guard` passes `Uninit` and `Initializing` through: a handle
-//! reaches a caller only after [`activate`], so none exists yet for a `Drop`
-//! impl to free.
+//! [`begin_init`] and [`activate`]/[`init_failed`]/[`init_found_finalized`]:
+//! `Mpi::init_thread` reads the world's rank and size in it, so `enter` admits
+//! the initializing thread there. `drop_guard` passes `Uninit`,
+//! `Initializing` and `InitFailed` through: a handle reaches a caller only
+//! after [`activate`], so none exists yet for a `Drop` impl to free.
 //!
 //! Finalizing is two steps. [`begin_finalize`] stores `Finalizing`, which
 //! refuses new calls, waits for the nonblocking scopes open on other threads
@@ -73,6 +77,7 @@ const ACTIVE_MULTIPLE: u8 = 4;
 const FINALIZED: u8 = 5;
 const INITIALIZING: u8 = 6;
 const FINALIZING: u8 = 7;
+const INIT_FAILED: u8 = 8;
 
 static STATE: AtomicU8 = AtomicU8::new(UNINIT);
 
@@ -83,7 +88,7 @@ static LEVEL: AtomicU8 = AtomicU8::new(ThreadLevel::Single as u8);
 
 thread_local! {
     /// Set by `begin_init` on the thread that wins it and cleared by
-    /// `abandon_init`, so at most one thread has it set. `Mpi` is `!Send`, so
+    /// `init_failed` or `init_found_finalized`, so at most one thread has it set. `Mpi` is `!Send`, so
     /// that thread also makes every later write of `STATE`.
     static ON_INIT_THREAD: Cell<bool> = const { Cell::new(false) };
 
@@ -239,42 +244,54 @@ fn assign_shard(shards: &'static [Shard; SHARDS]) -> &'static Shard {
 
 /// Move `Uninit` to `Initializing` and mark the calling thread as the init
 /// thread, serialising concurrent `Mpi::init`/`init_thread` calls. Returns
-/// `Err(Error::Finalized)` once state is `Finalizing` or `Finalized`, and
+/// `Err(Error::Finalized)` once state is `Finalizing` or `Finalized`,
+/// `Err(Error::InvalidState)` once state is `InitFailed`, and
 /// `Err(Error::AlreadyInitialized)` for any other state (an `Mpi` is alive, or
 /// another thread is already initialising).
 /// Called once, at the top of `Mpi::init_thread`; every path out of that
-/// function afterward reaches either [`activate`] or [`abandon_init`].
+/// function afterward reaches [`activate`], [`init_failed`] or
+/// [`init_found_finalized`].
 pub(crate) fn begin_init() -> Result<()> {
-    // Relaxed: the winner needs no order with an earlier writer of `Uninit`.
-    // That value is the initial one or `abandon_init`'s, and no later call
-    // rests on the calls an abandoned attempt made: `MPI_Finalized` may be
-    // called at any time and by several threads at once (MPI-4.1 §11.4.1),
-    // and after an `MPI_Init_thread` that failed a second one is erroneous
-    // whichever thread makes it (MPI-4.1 §11.2.1). A losing thread returns
-    // without calling MPI, whatever value its compare-exchange read.
+    // Relaxed: `Uninit` is only the initial value and nothing stores it again,
+    // so the winner needs no order with an earlier writer. A losing thread
+    // returns without calling MPI, whatever value its compare-exchange read:
+    // after an `MPI_Init_thread` that failed a second one is erroneous
+    // whichever thread makes it (MPI-4.1 §11.2.1).
     match STATE.compare_exchange(UNINIT, INITIALIZING, Ordering::Relaxed, Ordering::Relaxed) {
         Ok(_) => {
             ON_INIT_THREAD.with(|c| c.set(true));
             Ok(())
         }
         Err(FINALIZING | FINALIZED) => Err(Error::Finalized),
+        Err(INIT_FAILED) => Err(Error::InvalidState {
+            reason: "MPI_Init_thread failed earlier in this process",
+        }),
         Err(_) => Err(Error::AlreadyInitialized),
     }
 }
 
 /// Take the init-thread mark off the calling thread and move `Initializing`
-/// back to `Uninit`. Called when `Mpi::init_thread` does not complete after
-/// [`begin_init`] succeeded: MPI turned out already finalized, or
-/// `MPI_Init_thread` itself failed. Only the thread that won `begin_init`'s
-/// compare-exchange calls this, so a plain store is safe.
-pub(crate) fn abandon_init() {
-    // The mark first: once the state is given back, another thread can win
-    // `begin_init` and set its own.
+/// to `InitFailed`, which nothing leaves. Called by `Mpi::init_thread` when
+/// `MPI_Init_thread` returns non-zero. Only the thread that won
+/// `begin_init`'s compare-exchange calls this, so a plain store is safe, and
+/// Relaxed suffices: no call is admitted on this state, and `begin_init`'s
+/// compare-exchange reads any value.
+pub(crate) fn init_failed() {
+    // The mark first: the store makes the state visible.
     ON_INIT_THREAD.with(|c| c.set(false));
-    // Relaxed: no reader needs the store ordered. The guard refuses a thread
-    // without the mark in `Uninit` as in `Initializing`, and the next
-    // `begin_init` needs no order with this thread (see there).
-    STATE.store(UNINIT, Ordering::Relaxed);
+    STATE.store(INIT_FAILED, Ordering::Relaxed);
+}
+
+/// Take the init-thread mark off the calling thread and move `Initializing`
+/// to `Finalized`. Called by `Mpi::init_thread` when `MPI_Finalized` reports
+/// that MPI is already finalized. Only the thread that won `begin_init`'s
+/// compare-exchange calls this, so a plain store is safe, and Relaxed
+/// suffices: no call is admitted on this state, and `begin_init`'s
+/// compare-exchange reads any value.
+pub(crate) fn init_found_finalized() {
+    // The mark first: the store makes the state visible.
+    ON_INIT_THREAD.with(|c| c.set(false));
+    STATE.store(FINALIZED, Ordering::Relaxed);
 }
 
 /// Move `Initializing` to `Active(level)`. Called once, from
@@ -612,8 +629,9 @@ fn enter_other(state: u8) -> std::result::Result<InFlight, c_int> {
 #[cold]
 #[inline(never)]
 fn enter_before_active() -> std::result::Result<InFlight, c_int> {
-    // `begin_init` sets the mark and `abandon_init` clears it, so in these two
-    // states it is set only on the thread that holds `Initializing`. A thread
+    // `begin_init` sets the mark and `init_failed`/`init_found_finalized` clear
+    // it, so in these two states it is set only on the thread that holds
+    // `Initializing`. A thread
     // without it that read one of them late, after `activate`'s store, holds
     // no handle that would order the two: it is refused, never admitted.
     if ON_INIT_THREAD.with(Cell::get) {
@@ -862,8 +880,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        abandon_init, begin_init, check, check_completion, drain_shards, enter, enter_completion,
-        live_handle_tokens, open_handle_tokens, open_scope, scopes_on_this_thread, shard,
+        begin_init, check, check_completion, drain_shards, enter, enter_completion, init_failed,
+        live_handle_tokens, open_handle_tokens, open_scope, scopes_on_this_thread, shard, Error,
         HandleToken, HandleTokens, InFlight, Shard, COUNTED_HERE, FERROMPI_ERR_NOT_INITIALIZED,
         IN_FLIGHT, LIVE_HANDLES, LIVE_SCOPES, ON_INIT_THREAD, SHARDS,
     };
@@ -986,7 +1004,8 @@ mod tests {
 
     /// The one test of a default run that moves the state: no test that runs
     /// beside it tells `Uninit` from `Initializing` on a thread that is not
-    /// initializing. The ignored test that initializes MPI runs alone.
+    /// initializing. The ignored test that initializes MPI runs alone. The
+    /// state it leaves, `InitFailed`, answers every guard as `Uninit` does.
     #[test]
     fn only_the_initializing_thread_is_admitted_while_initializing() {
         fn elsewhere() -> std::result::Result<bool, c_int> {
@@ -1003,13 +1022,11 @@ mod tests {
         assert_eq!(outcome(enter_completion()), Ok(false));
         assert_eq!(elsewhere(), Err(FERROMPI_ERR_NOT_INITIALIZED));
 
-        abandon_init();
+        init_failed();
         assert!(!ON_INIT_THREAD.with(Cell::get));
         assert_eq!(outcome(enter()), Err(FERROMPI_ERR_NOT_INITIALIZED));
         assert_eq!(elsewhere(), Err(FERROMPI_ERR_NOT_INITIALIZED));
-
-        begin_init().expect("abandon_init gave the state back");
-        abandon_init();
+        assert!(matches!(begin_init(), Err(Error::InvalidState { .. })));
     }
 
     /// A thread that holds no handle is admitted by the counted path and reads

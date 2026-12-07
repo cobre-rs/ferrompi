@@ -387,8 +387,10 @@ impl Mpi {
     ///
     /// Returns `Err(`[`Error::AlreadyInitialized`]`)` while an `Mpi` handle
     /// exists or another thread is initializing, `Err(`[`Error::Finalized`]`)`
-    /// once an `Mpi` handle has been dropped or MPI has been finalized, or
-    /// `Err(`[`Error::Mpi`]`)` if `MPI_Init_thread` itself fails. An error
+    /// once an `Mpi` handle has been dropped or MPI has been finalized,
+    /// `Err(`[`Error::InvalidState`]`)` once an earlier
+    /// `MPI_Init_thread` in this process failed: MPI permits no second call,
+    /// or `Err(`[`Error::Mpi`]`)` if `MPI_Init_thread` itself fails. An error
     /// inside `MPI_Init_thread` itself usually aborts the process before
     /// `Err(`[`Error::Mpi`]`)` can be returned; see [`Error`]. If MPI then
     /// fails to report this process's rank or the size of `MPI_COMM_WORLD`,
@@ -413,8 +415,10 @@ impl Mpi {
     ///
     /// Returns `Err(`[`Error::AlreadyInitialized`]`)` while an `Mpi` handle
     /// exists or another thread is initializing, `Err(`[`Error::Finalized`]`)`
-    /// once an `Mpi` handle has been dropped or MPI has been finalized, or
-    /// `Err(`[`Error::Mpi`]`)` if `MPI_Init_thread` itself fails. An error
+    /// once an `Mpi` handle has been dropped or MPI has been finalized,
+    /// `Err(`[`Error::InvalidState`]`)` once an earlier
+    /// `MPI_Init_thread` in this process failed: MPI permits no second call,
+    /// or `Err(`[`Error::Mpi`]`)` if `MPI_Init_thread` itself fails. An error
     /// inside `MPI_Init_thread` itself usually aborts the process before
     /// `Err(`[`Error::Mpi`]`)` can be returned; see [`Error`]. That error's
     /// class is [`MpiErrorClass::Unknown`], because MPI cannot be asked for
@@ -432,7 +436,7 @@ impl Mpi {
         // lifecycle, including before MPI_Init_thread.
         unsafe { ffi::ferrompi_finalized(&mut already_finalized) };
         if already_finalized != 0 {
-            rt::abandon_init();
+            rt::init_found_finalized();
             return Err(Error::Finalized);
         }
 
@@ -444,7 +448,7 @@ impl Mpi {
         let ret = unsafe { ffi::ferrompi_init_thread(required as i32, &mut provided) };
 
         if ret != 0 {
-            rt::abandon_init();
+            rt::init_failed();
             return Err(Error::Mpi {
                 class: MpiErrorClass::Unknown,
                 code: ret,

@@ -78,6 +78,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dropped"** instead of "MPI has been finalized": it is also returned after
   a dropped `Mpi` skipped `MPI_Finalize`, when MPI is still initialized.
 
+### Fixed
+
+- **After a failed `MPI_Init_thread`, `Mpi::init` and `Mpi::init_thread` return
+  `Error::InvalidState`** without calling MPI again. They used to call
+  `MPI_Init_thread` a second time, which MPI does not permit.
+
 ## [0.7.0] - 2026-10-31
 
 ### Breaking Changes
