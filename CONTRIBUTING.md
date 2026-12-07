@@ -75,7 +75,8 @@ standard library only) requires an extern for every `ferrompi_*` prototype and a
 prototype for every extern, with the same parameter count and corresponding types:
 `int` is `c_int`, `int32_t` is `int32_t` or `i32`, `const T*` is `*const T`, `T*` is
 `*mut T`. A prototype with no Rust caller by design goes in its `UNBOUND_PROTOTYPES`,
-with the reason.
+with the reason. It also checks the `ferrompi_*` externs that `benches/ffi_overhead.rs`
+declares for its shim arm; those need not cover every prototype.
 
 To run both checks with `cargo fmt --check` before every commit:
 `ln -sf ../../.github/scripts/pre-commit .git/hooks/pre-commit`.

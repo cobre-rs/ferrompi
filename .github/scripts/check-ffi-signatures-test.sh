@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Fixture test for check-ffi-signatures.py: each case copies the repository's
-# csrc/ferrompi.h and src/ffi.rs into a scratch directory, applies one sed
-# edit to one of them, and checks whether the check flags the pair and names
-# the function. A case whose edit no longer applies fails. No network.
+# csrc/ferrompi.h, src/ffi.rs and benches/ffi_overhead.rs into a scratch
+# directory, applies one sed edit to one of them, and checks whether the check
+# flags the files and names the function. A case whose edit no longer applies
+# fails. No network.
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,9 +18,9 @@ FAIL_COUNT=0
 # as if UNBOUND_PROTOTYPES listed it.
 run_check() {
   if [[ $# -eq 0 ]]; then
-    python3 "$CHECK" "$TMP/ferrompi.h" "$TMP/ffi.rs"
+    python3 "$CHECK" "$TMP/ferrompi.h" "$TMP/ffi.rs" "$TMP/ffi_overhead.rs"
   else
-    python3 - "$CHECK" "$1" "$TMP/ferrompi.h" "$TMP/ffi.rs" <<'EOF'
+    python3 - "$CHECK" "$1" "$TMP/ferrompi.h" "$TMP/ffi.rs" "$TMP/ffi_overhead.rs" <<'EOF'
 import importlib.util
 import sys
 
@@ -32,15 +33,17 @@ EOF
   fi
 }
 
-# check <flagged|clean> <h|rs|-> <sed script> <output fragment> [UNBOUND_NAME]
+# check <flagged|clean> <h|rs|bench|-> <sed script> <output fragment> [UNBOUND_NAME]
 check() {
   local want="$1" which="$2" edit="$3" fragment="$4" got rc=0 out target
   shift 4
   cp "$REPO_ROOT/csrc/ferrompi.h" "$TMP/ferrompi.h"
   cp "$REPO_ROOT/src/ffi.rs" "$TMP/ffi.rs"
+  cp "$REPO_ROOT/benches/ffi_overhead.rs" "$TMP/ffi_overhead.rs"
   if [[ "$which" != - ]]; then
     target="$TMP/ferrompi.h"
     [[ "$which" == rs ]] && target="$TMP/ffi.rs"
+    [[ "$which" == bench ]] && target="$TMP/ffi_overhead.rs"
     sed -E -e "$edit" "$target" > "$TMP/edited"
     if cmp -s "$target" "$TMP/edited"; then
       echo "FAIL: the edit no longer applies to $which: $edit" >&2
@@ -107,6 +110,13 @@ extern "C" { pub fn ferrompi_new_call(comm: int32_t) -> c_int; }' \
   'ferrompi_new_call: no prototype in '
 check clean rs 's/fn ferrompi_barrier\(comm: int32_t\)/fn ferrompi_barrier(communicator: int32_t)/' \
   'OK: '
+
+# The bench's own externs: one wrong type, and one with no prototype.
+check flagged bench 's/(fn ferrompi_wait\(request: )i64/\1i32/' \
+  'ferrompi_wait: parameter 1: '
+check flagged bench '$a\
+extern "C" { fn ferrompi_new_call(comm: i32) -> c_int; }' \
+  'ferrompi_new_call: no prototype in '
 
 # Header edits: a prototype over several lines, one with no extern, and ones
 # the check cannot read.

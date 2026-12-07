@@ -1,8 +1,9 @@
 # ferrompi Benchmarks
 
 This directory holds three [Criterion](https://github.com/bheisler/criterion.rs)-adjacent
-benchmarks for ferrompi's MPI paths. They measure ferrompi on MPICH, are not packaged with
-the crate, and are not run by CI.
+benchmarks for ferrompi's MPI paths. They measure ferrompi on MPICH and are not packaged
+with the crate. CI runs only `ffi_overhead`, once at one rank, to check that it builds and
+runs; it reads none of the numbers.
 
 ## Requirements
 
@@ -10,8 +11,8 @@ the crate, and are not run by CI.
   - `persistent_vs_iallreduce` needs persistent collectives (MPICH 4.x or Open MPI 5).
     On Open MPI 4.1 the bench exits with an `allreduce_init needs persistent collectives`
     error.
-  - `ffi_overhead`'s direct-MPI arm needs MPICH; on any other library it prints a skip
-    line and exits 0.
+  - `ffi_overhead`'s raw arm needs MPICH below MPI 5; on any other library it skips the
+    cases that have a raw arm and runs the rest.
   - `allreduce_roundtrip` runs on any MPI implementation.
 - A stable Rust toolchain.
 
@@ -115,13 +116,16 @@ and reports each arm's median ns/call plus their delta. The first case,
 `A/A direct iallreduce+wait`, runs the direct call on both arms to give the noise floor
 the other cases' deltas are judged against.
 
-**Nineteen cases** (14 at `funneled`, see Thread level), in run order:
+**Twenty-three cases** (18 at `funneled`, see Thread level), in run order:
 `A/A direct iallreduce+wait` (noise floor), then the blocking collectives
 `allreduce f64 sum`, `allreduce u64 bor`, `allgatherv u8 x64`, `broadcast f64` and
 `barrier`, then `isend+irecv+wait`, `8x(isend+irecv)+waitall`, `iallreduce+wait`,
 `persistent start+wait`, and `8x persistent start_all+wait_all`, then the six group-query
 cases `group size T=1`, `group rank T=1`, `group size T=4`, `group size T=8`,
-`group rank T=4` and `group rank T=8`, and last `scope empty T=1` and `scope empty T=8`.
+`group rank T=4` and `group rank T=8`, then `scope empty T=1` and `scope empty T=8`, and last
+the four request cases with a shim arm, `shim isend+irecv+wait`,
+`shim 8x(isend+irecv)+waitall`, `rust/shim isend+irecv+wait` and
+`rust/shim 8x(isend+irecv)+waitall`.
 
 The group-query cases compare `MPI_Group_size` / `MPI_Group_rank` with `Group::size` /
 `Group::rank` on one shared group, 20 000 calls per thread. `T=n` is the thread count:
@@ -144,9 +148,9 @@ is initialized with: `funneled` (the default when unset) or `multiple`. Any othe
 panics with `FERROMPI_BENCH_LEVEL must be funneled or multiple, got <value>`. If the
 library grants a different level than requested, the bench prints
 `ffi_overhead: <level> not provided; skipped` and exits 0. The eleven original cases, the
-two `T=1` group cases and `scope empty T=1` run at either level, 14 case lines at
-`funneled`; `multiple` adds the four `T=4` and `T=8` group cases and `scope empty T=8`,
-19 case lines.
+two `T=1` group cases, `scope empty T=1` and the four request cases with a shim arm run at
+either level, 18 case lines at `funneled`; `multiple` adds the four `T=4` and `T=8` group
+cases and `scope empty T=8`, 23 case lines.
 
 ```
 FERROMPI_BENCH_LEVEL=multiple mpiexec -n 1 target/release/deps/ffi_overhead-<hash>
@@ -157,10 +161,20 @@ arm; median ns per call`, then one line per case:
 `<case> direct <a> ns   ferrompi <b> ns   delta <±d> ns`. The `scope empty` lines have no
 direct arm and read `<case> ferrompi <b> ns`.
 
-**MPICH-only direct arm.** The direct arm declares MPICH's integer handle values and
-calls only MPI-1/MPI-3 symbols, so the binary links on every MPI implementation. At run
-time it checks `Mpi::library_version()`; on any library other than MPICH it prints
-`ffi_overhead: the direct arm needs MPICH's handle values; skipped on <line>` and exits 0.
+**Three arms.** The `direct` arm of the older cases is the raw arm: it declares MPICH's
+integer handle values and calls only MPI-1/MPI-3 symbols, so the binary links on every MPI
+implementation. The shim arm calls the `ferrompi_*` C functions that the Rust layer calls,
+through `extern` declarations the bench makes itself; `check-ffi-signatures.py` compares
+them with `csrc/ferrompi.h`. The Rust arm is the ferrompi API. The two `shim` cases put raw
+against shim, the C layer's share of a request's cost; the two `rust/shim` cases put shim,
+printed as `direct`, against Rust. Before its first timed round each shim arm runs once with
+every return code and every received value checked; the timed calls ignore return codes.
+
+The raw arm runs only when the first line of `Mpi::library_version()` starts with `MPICH`
+and `Mpi::version()` reports a standard below MPI 5. On any other library the bench prints
+`ffi_overhead: the raw arm needs MPICH's handle values below MPI 5; raw cases skipped on <line>`,
+skips every case that has a raw arm, and runs the rest: `scope empty T=1` (and `T=8` at
+`multiple`) and the two `rust/shim` cases, then exits 0.
 
 **Measured results.** `mpiexec -n 1`, 7 runs. Values are the median delta, ferrompi minus
 direct, in ns per call:
@@ -175,8 +189,8 @@ direct, in ns per call:
 | 8x persistent start_all+wait_all | +113.6 | +103.6 |
 
 The noise floor ranged from 3.5 ns locally to 0.9 ns under UCX, and every other case's
-minimum delta cleared its floor on both. On Open MPI 4.1.6 and 5.0.7 the bench prints the
-skip line.
+minimum delta cleared its floor on both. On Open MPI 4.1.6 and 5.0.7 the bench of that time
+printed the skip line.
 
 **Blocking and thread-level results.** The 0.6.0 library on local MPICH 4.2.3 (`ch4:ofi`),
 run as a singleton pinned with `taskset -c 0-7`: three runs per level, taken alternately at

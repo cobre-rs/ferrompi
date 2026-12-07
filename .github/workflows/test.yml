@@ -137,6 +137,15 @@ jobs:
           chmod +x tests/run_mpi_tests.sh
           MPI_NP_LIST="${{ matrix.np_list }}" ./tests/run_mpi_tests.sh "${{ matrix.features }}"
 
+      - name: FFI overhead bench (one rank)
+        if: matrix.features == ''
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          B=$(cargo bench --bench ffi_overhead --no-run --message-format=json | jq -r 'select(.executable != null and .target.name == "ffi_overhead") | .executable')
+          mpiexec -n 1 "$B" | tee "$RUNNER_TEMP/ffi_overhead.txt"
+          grep -q '^rust/shim 8x(isend+irecv)+waitall ' "$RUNNER_TEMP/ffi_overhead.txt"
+
       - name: MPI integration tests (release, fat LTO)
         if: matrix.mpi == 'mpich' && matrix.features == 'rma'
         env:
@@ -180,6 +189,14 @@ jobs:
 
       - name: MPI integration tests (rma)
         run: MPI_NP_LIST=4 ./tests/run_mpi_tests.sh rma
+
+      - name: FFI overhead bench (one rank)
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          B=$(cargo bench --bench ffi_overhead --no-run --message-format=json | jq -r 'select(.executable != null and .target.name == "ffi_overhead") | .executable')
+          mpiexec -n 1 "$B" | tee "$RUNNER_TEMP/ffi_overhead.txt"
+          grep -q '^rust/shim 8x(isend+irecv)+waitall ' "$RUNNER_TEMP/ffi_overhead.txt"
 
       - name: Unit test that initializes MPI
         timeout-minutes: 5

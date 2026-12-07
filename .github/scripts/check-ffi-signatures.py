@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""check-ffi-signatures.py: src/ffi.rs must declare the shims as csrc/ferrompi.h does.
+"""check-ffi-signatures.py: Rust externs must declare the shims as csrc/ferrompi.h does.
 
 src/ffi.rs declares every function of the C layer by hand, and nothing in the
 build compares those declarations with the header: an extern with the wrong
 parameter count, parameter type or return type still compiles and links, and
-fails only at run time. This check reads both files and requires that
+fails only at run time. benches/ffi_overhead.rs declares the four shim functions
+its shim arm calls the same way. This check reads the three files and requires
+that
 
   - every ferrompi_* prototype in the header has an extern declaration in
     src/ffi.rs, by name or by #[link_name], unless UNBOUND_PROTOTYPES below
@@ -12,6 +14,12 @@ fails only at run time. This check reads both files and requires that
   - each pair has the same number of parameters, and each parameter and the
     return type correspond under C_TYPES and RUST_TYPES below, pointer level
     by pointer level and const by const.
+
+In the bench it reads only the externs whose link name starts with ferrompi_;
+its MPI_* externs and its functions with a body are neither compared nor
+reported. Each of those externs must have a prototype and match it, but the
+completeness rule above does not apply: the bench declares only the shim
+functions it calls, not every prototype.
 
 Parameter names are not compared. #[cfg] attributes are ignored: the header
 declares every shim unconditionally and the C layer always compiles it (the
@@ -23,9 +31,11 @@ they cannot read instead of skipping it: a ferrompi_ declaration that is not
 `TYPE NAME(PARAMS);`, a type outside the tables below, or an extern whose
 parameters they cannot split.
 
-Usage: check-ffi-signatures.py [HEADER RUST]   (Python 3.10+, standard library only)
-  With no arguments, checks the repository's csrc/ferrompi.h and src/ffi.rs.
-  With two arguments, checks those files (used by the fixture test).
+Usage: check-ffi-signatures.py [HEADER RUST BENCH]
+  Python 3.10+, standard library only.
+  With no arguments, checks the repository's csrc/ferrompi.h, src/ffi.rs and
+  benches/ffi_overhead.rs.
+  With three arguments, checks those files (used by the fixture test).
 
 Exit codes: 0 the declarations match; 1 mismatches (printed as FILE:LINE:
 message); 2 usage or read error.
@@ -42,6 +52,7 @@ SCRIPT = Path(__file__).resolve()
 REPO_ROOT = SCRIPT.parents[2]
 HEADER = "csrc/ferrompi.h"
 RUST = "src/ffi.rs"
+BENCH = "benches/ffi_overhead.rs"
 
 # The C base types the header uses, each with the canonical name its Rust
 # spelling must reduce to. `int` corresponds only to c_int, whose width is the
@@ -283,9 +294,12 @@ def read_header(text: str, path: str, problems: list[Problem]) -> dict[str, Decl
     return protos
 
 
-def read_rust(text: str, path: str, problems: list[Problem]) -> dict[str, list[Decl]]:
-    """The extern declarations of a Rust file (every `fn` without a body), by
-    the symbol they link to; a symbol may be declared more than once."""
+def read_rust(
+    text: str, path: str, problems: list[Problem], prefix: str = ""
+) -> dict[str, list[Decl]]:
+    """The extern declarations of a Rust file (every `fn` without a body) whose
+    symbol starts with prefix, by the symbol they link to; a symbol may be
+    declared more than once."""
     text = strip_comments(text, char_literals=False)
     externs: dict[str, list[Decl]] = {}
     for m in re.finditer(r"\bfn\s+([A-Za-z_]\w*)\s*\(", text):
@@ -300,6 +314,8 @@ def read_rust(text: str, path: str, problems: list[Problem]) -> dict[str, list[D
             continue
         link = LINK_NAME.search(text[statement_start(text, m.start()) : m.start()])
         name = link.group(1) if link else m.group(1)
+        if not name.startswith(prefix):
+            continue
         tail = " ".join(text[close + 1 : end].split())
         ret: Typed
         if not tail:
@@ -340,6 +356,26 @@ def compare(proto: Decl, decl: Decl, header_path: str, rust_path: str) -> list[s
     return differences
 
 
+def check_externs(
+    protos: dict[str, Decl],
+    externs: dict[str, list[Decl]],
+    header_path: str,
+    rust_path: str,
+) -> list[Problem]:
+    """Every extern declaration in rust_path with no prototype or a mismatch."""
+    problems: list[Problem] = []
+    for name, decls in externs.items():
+        proto = protos.get(name)
+        for decl in decls:
+            if proto is None:
+                message = f"{name}: no prototype in {header_path}"
+                problems.append((rust_path, decl.line, message))
+            elif not unreadable(proto) and not unreadable(decl):
+                for difference in compare(proto, decl, header_path, rust_path):
+                    problems.append((rust_path, decl.line, f"{name}: {difference}"))
+    return problems
+
+
 def cross_check(
     protos: dict[str, Decl],
     externs: dict[str, list[Decl]],
@@ -350,15 +386,7 @@ def cross_check(
     problems: list[Problem] = []
     if not protos:
         problems.append((header_path, 0, "no ferrompi_* prototypes found"))
-    for name, decls in externs.items():
-        proto = protos.get(name)
-        for decl in decls:
-            if proto is None:
-                message = f"{name}: no prototype in {header_path}"
-                problems.append((rust_path, decl.line, message))
-            elif not unreadable(proto) and not unreadable(decl):
-                for difference in compare(proto, decl, header_path, rust_path):
-                    problems.append((rust_path, decl.line, f"{name}: {difference}"))
+    problems += check_externs(protos, externs, header_path, rust_path)
     for name, proto in protos.items():
         unbound = name in UNBOUND_PROTOTYPES
         if name in externs and unbound:
@@ -378,15 +406,16 @@ def cross_check(
 
 def main(argv: list[str]) -> int:
     if not argv:
-        header_path, rust_path, root = HEADER, RUST, REPO_ROOT
-    elif len(argv) == 2:
-        header_path, rust_path, root = argv[0], argv[1], Path()
+        header_path, rust_path, bench_path, root = HEADER, RUST, BENCH, REPO_ROOT
+    elif len(argv) == 3:
+        header_path, rust_path, bench_path, root = *argv, Path()
     else:
-        print("usage: check-ffi-signatures.py [HEADER RUST]", file=sys.stderr)
+        print("usage: check-ffi-signatures.py [HEADER RUST BENCH]", file=sys.stderr)
         return 2
     try:
         header_text = (root / header_path).read_text(encoding="utf-8")
         rust_text = (root / rust_path).read_text(encoding="utf-8")
+        bench_text = (root / bench_path).read_text(encoding="utf-8")
     except OSError as e:
         print(f"check-ffi-signatures.py: {e}", file=sys.stderr)
         return 2
@@ -394,25 +423,35 @@ def main(argv: list[str]) -> int:
     problems: list[Problem] = []
     protos = read_header(header_text, header_path, problems)
     externs = read_rust(rust_text, rust_path, problems)
+    bench_externs = read_rust(bench_text, bench_path, problems, "ferrompi_")
     problems += cross_check(protos, externs, header_path, rust_path)
+    problems += check_externs(protos, bench_externs, header_path, bench_path)
 
     if problems:
-        print(f"FAIL: {rust_path} does not declare the shims as {header_path} does:")
+        print(
+            f"FAIL: {rust_path} and {bench_path} do not declare the shims as "
+            f"{header_path} does:"
+        )
         print()
         for path, line, message in sorted(problems):
             print(f"{path}:{line}: {message}" if line else f"{path}: {message}")
         print()
-        print(f"Give each extern in {rust_path} its prototype's parameter count")
-        print("and types: int is c_int, int32_t is int32_t or i32, const T* is")
-        print("*const T, T* is *mut T. A prototype with no Rust caller by design")
-        print("goes in UNBOUND_PROTOTYPES in .github/scripts/check-ffi-signatures.py,")
-        print("with the reason.")
+        print(f"Give each extern in {rust_path} and {bench_path}")
+        print("its prototype's parameter count and types: int is c_int, int32_t is")
+        print("int32_t or i32, const T* is *const T, T* is *mut T. A prototype with no")
+        print("Rust caller by design goes in UNBOUND_PROTOTYPES in")
+        print(".github/scripts/check-ffi-signatures.py, with the reason.")
         return 1
 
     count = sum(len(decls) for decls in externs.values())
     print(
         f"OK: the {len(protos)} ferrompi_* prototypes in {header_path} match "
         f"the {count} extern declarations in {rust_path}."
+    )
+    bench_count = sum(len(decls) for decls in bench_externs.values())
+    print(
+        f"OK: the {bench_count} ferrompi_* extern declarations in {bench_path} "
+        "match their prototypes."
     )
     return 0
 
