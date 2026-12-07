@@ -15,7 +15,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 // `FERROMPI_ERR_*_FULL` defines in `csrc/ferrompi.h`.
 const FERROMPI_ERR_REQUESTS_FULL: i32 = -7001;
 const FERROMPI_ERR_COMMS_FULL: i32 = -7002;
-const FERROMPI_ERR_DATATYPES_FULL: i32 = -7003;
+// -7003 is retired: it was the datatype table's full code, removed in 0.8.0. Do
+// not reuse it.
 const FERROMPI_ERR_OPS_FULL: i32 = -7004;
 const FERROMPI_ERR_WINDOWS_FULL: i32 = -7005;
 const FERROMPI_ERR_GROUPS_FULL: i32 = -7006;
@@ -50,8 +51,8 @@ pub(crate) const FERROMPI_ERR_NOT_INITIALIZED: i32 = -7103;
 /// [`Error::ResourceExhausted`].
 ///
 /// Each variant corresponds to a fixed-size table in the C layer (e.g.
-/// `MAX_COMMS`, `MAX_DATATYPES`, `MAX_OPS`, `MAX_REQUESTS`). The `Display`
-/// form is the lowercase resource noun used in the error message.
+/// `MAX_COMMS`, `MAX_OPS`, `MAX_REQUESTS`). The `Display` form is the lowercase
+/// resource noun used in the error message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 #[non_exhaustive]
 pub enum ResourceKind {
@@ -61,9 +62,6 @@ pub enum ResourceKind {
     /// Communicator table (`MAX_COMMS`).
     #[error("communicator")]
     Communicator,
-    /// Custom datatype table (`MAX_DATATYPES`).
-    #[error("datatype")]
-    Datatype,
     /// Custom reduction-operation table (`MAX_OPS`).
     #[error("operation")]
     Operation,
@@ -82,7 +80,6 @@ impl ResourceKind {
         match code {
             FERROMPI_ERR_REQUESTS_FULL => Some(ResourceKind::Request),
             FERROMPI_ERR_COMMS_FULL => Some(ResourceKind::Communicator),
-            FERROMPI_ERR_DATATYPES_FULL => Some(ResourceKind::Datatype),
             FERROMPI_ERR_OPS_FULL => Some(ResourceKind::Operation),
             FERROMPI_ERR_WINDOWS_FULL => Some(ResourceKind::Window),
             FERROMPI_ERR_GROUPS_FULL => Some(ResourceKind::Group),
@@ -704,7 +701,6 @@ mod tests {
         let cases = [
             (-7001, ResourceKind::Request),
             (-7002, ResourceKind::Communicator),
-            (-7003, ResourceKind::Datatype),
             (-7004, ResourceKind::Operation),
             (-7005, ResourceKind::Window),
             (-7006, ResourceKind::Group),

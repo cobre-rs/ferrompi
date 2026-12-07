@@ -818,8 +818,7 @@ MPI_Finalized
 MPI_Group_free
 MPI_Init_thread
 MPI_Op_free
-MPI_Request_free
-MPI_Type_free</code></pre>
+MPI_Request_free</code></pre>
 
 <p><code>MPI_Allreduce_c</code> is there although <code>one_call</code> never
 sends two billion elements: <code>ferrompi_allreduce</code> names it, so the
@@ -888,7 +887,7 @@ few statics:</p>
     <tr><td><code>IN_FLIGHT</code></td><td><code>src/rt.rs</code></td><td>the calls in MPI at <code>Serialized</code> and <code>Multiple</code>, which finalize waits for, counted in shards so threads do not contend</td></tr>
     <tr><td><code>REGISTRY</code></td><td><code>src/op.rs</code></td><td>the closures of user-defined operations, by slot</td></tr>
     <tr><td><code>LIVE_WINDOWS</code></td><td><code>src/window.rs</code></td><td>the number of windows alive, which keeps finalize from running under one</td></tr>
-    <tr><td><code>comm_table</code>, <code>request_table</code>, <code>win_table</code>, <code>group_table</code>, <code>datatype_table</code>, <code>op_table</code></td><td><code>csrc/ferrompi.c</code></td><td>MPI’s own handles, by the index Rust holds</td></tr>
+    <tr><td><code>comm_table</code>, <code>request_table</code>, <code>win_table</code>, <code>group_table</code>, <code>op_table</code></td><td><code>csrc/ferrompi.c</code></td><td>MPI’s own handles, by the index Rust holds</td></tr>
   </tbody>
 </table>
 </div>
@@ -904,9 +903,6 @@ few statics:</p>
 /* ... */
 // Maximum number of concurrent MPI_Group objects
 #define MAX_GROUPS 64
-
-// Maximum number of concurrent custom (derived) MPI_Datatype objects
-#define MAX_DATATYPES 64
 
 // Maximum number of concurrent RMA windows
 #define MAX_WINDOWS 256

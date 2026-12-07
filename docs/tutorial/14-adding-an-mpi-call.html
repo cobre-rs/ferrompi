@@ -351,11 +351,12 @@ them: no build step compares the two numbers. A unit test in
 <code>src/error.rs</code> checks that the Rust constant maps to
 <code>Error::InvalidArgument</code>, which runs without MPI
 (<a href="13-testing.html#unit-tests">chapter 13</a>). The C layer’s
-codes run from <code>-7001</code> to <code>-7009</code>, with a gap:
-<code>-7007</code> reported a full info table, the table was removed in
-0.7.0, and the header marks the number retired, so a new code never reuses
-it. Those from <code>-7101</code> on are the guard’s, defined in Rust alone,
-since C never returns them.</p>
+codes run from <code>-7001</code> to <code>-7009</code>, with two gaps:
+<code>-7003</code> reported a full datatype table, removed in 0.8.0, and
+<code>-7007</code> a full info table, removed in 0.7.0. The header marks both
+numbers retired, so a new code never reuses them. Those from
+<code>-7101</code> on are the guard’s, defined in Rust alone, since C never
+returns them.</p>
 
 <h2 id="the-declaration">The Rust declaration</h2>
 

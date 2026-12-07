@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The deprecated `numa` feature alias is removed.** It meant `slurm` plus
   `rma` since 0.7.0. Migration: replace `features = ["numa"]` with
   `features = ["slurm", "rma"]`.
+- **A derived datatype is no longer held in a 64-slot table.** A
+  `CustomDatatype` owns its committed `MPI_Datatype` outright, so its
+  constructors never return `Error::ResourceExhausted`, and
+  `ResourceKind::Datatype` is removed. Migration: delete any match arm that
+  names `ResourceKind::Datatype`.
 
 ### Added
 
@@ -44,7 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each lives. CI builds and runs every program in it, with the `rma` and
   `slurm` features, and checks that every excerpt of ferrompi's source in it
   still matches the file it quotes. The tenth reads the C layer: the interface
-  Rust calls, the six handle tables and how threads share them, what a full
+  Rust calls, the handle tables and how threads share them, what a full
   table leaves behind, the values it translates and the codes it returns
   itself, the user-operation trampolines, finalize, and a C program that calls
   the layer without Rust. CI runs its Rust programs and checks its excerpts
@@ -77,6 +82,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`Error::Finalized` displays "MPI has been finalized or the Mpi handle
   dropped"** instead of "MPI has been finalized": it is also returned after
   a dropped `Mpi` skipped `MPI_Finalize`, when MPI is still initialized.
+- **`CustomDatatype`'s `Debug` prints `extent`, `true_lb` and `true_extent`**
+  and no longer prints the handle.
 
 ### Fixed
 

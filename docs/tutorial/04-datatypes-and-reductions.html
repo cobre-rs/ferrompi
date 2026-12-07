@@ -158,9 +158,7 @@ builds them:</p>
 <p>Every base type <code>T</code> is an <code>MpiDatatype</code>: a struct
 field cannot be another derived type. Each constructor commits the type
 (<code>MPI_Type_commit</code>) before it returns, and dropping the
-<code>CustomDatatype</code> frees it (<code>MPI_Type_free</code>). A process
-can hold 64 at a time; one more returns
-<code>Err(Error::ResourceExhausted)</code>.</p>
+<code>CustomDatatype</code> frees it (<code>MPI_Type_free</code>).</p>
 
 <p><a href="../ferrompi/struct.Communicator.html#method.send_custom"><code>send_custom(buf, &amp;dt, dest, tag)</code></a>
 and

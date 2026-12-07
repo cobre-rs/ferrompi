@@ -1007,8 +1007,10 @@ finalize. Then
 </div>
 
 <p>Those are all the cases in which <code>MPI_Finalize</code> is skipped. A
-communicator, group or datatype still alive is not one of them: the C layer’s
-finalize frees it, and its own drop later makes no MPI call. Each skip writes
+communicator or group still alive is not one of them: the C layer’s
+finalize frees it, and its own drop later makes no MPI call. Nor is a datatype
+still alive: it is in no table, so finalize leaves it, and its own drop makes no
+MPI call. Each skip writes
 one line, in a single write so that lines from several ranks cannot
 interleave, and the state stays <code>Finalizing</code> until the process
 exits. Together these give the run-time half of the model: a handle that
@@ -1042,7 +1044,7 @@ argument:</p>
 // caller must serialize its own calls (debug builds detect two overlapping
 // calls). At `Multiple`, calls from any thread may run concurrently.
 //
-// The C layer's handle tables claim slots lock-free: five with a C11
+// The C layer's handle tables claim slots lock-free: four with a C11
 // atomic compare-exchange, the request table with an atomic bitmap
 // (`fetch_or`), so there are no data races under MPI_THREAD_MULTIPLE.
 // See docs/adr/0002-handle-tables.md for the full rationale and design.

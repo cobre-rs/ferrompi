@@ -60,7 +60,8 @@ extern "C" {
  * These MUST stay in sync with the mirrored consts in src/error.rs. */
 #define FERROMPI_ERR_REQUESTS_FULL   (-7001)
 #define FERROMPI_ERR_COMMS_FULL      (-7002)
-#define FERROMPI_ERR_DATATYPES_FULL  (-7003)
+/* -7003 is retired: it was the datatype table's full code, removed in 0.8.0.
+ * Do not reuse it. */
 #define FERROMPI_ERR_OPS_FULL        (-7004)
 #define FERROMPI_ERR_WINDOWS_FULL    (-7005)
 #define FERROMPI_ERR_GROUPS_FULL     (-7006)
@@ -760,35 +761,37 @@ int ferrompi_abort(int32_t comm, int32_t errorcode);
  * ============================================================ */
 
 /**
- * ferrompi_type_contiguous, ferrompi_type_vector and ferrompi_type_create_struct
- * store the returned handle in the internal datatype table, committed on return.
+ * ferrompi_type_contiguous, ferrompi_type_vector, ferrompi_type_create_struct
+ * and ferrompi_type_create_resized return the new datatype by value, committed:
+ * the MPI_Datatype copied into *newtype. Write it only on success. The caller
+ * frees it once, with ferrompi_type_free.
  */
 int ferrompi_type_contiguous(int32_t count, int32_t basetype_tag,
-                              int32_t* newtype_handle);
+                              int64_t* newtype);
 
 int ferrompi_type_vector(int32_t count, int32_t blocklength, int32_t stride,
-                         int32_t basetype_tag, int32_t* newtype_handle);
+                         int32_t basetype_tag, int64_t* newtype);
 
 int ferrompi_type_create_struct(int32_t count,
                                 const int32_t* blocklengths,
                                 const int64_t* displacements,
                                 const int32_t* basetype_tags,
-                                int32_t* newtype_handle);
+                                int64_t* newtype);
 
-int ferrompi_type_create_resized(int32_t old_handle,
+int ferrompi_type_create_resized(int64_t old,
                                  int64_t lb,
                                  int64_t extent,
-                                 int32_t* newtype_handle);
+                                 int64_t* newtype);
 
 /**
  * Query the extent and true extent of a committed custom datatype
  * (MPI_Type_get_extent + MPI_Type_get_true_extent). Writes the three
  * outputs only on success.
  */
-int ferrompi_type_get_extents(int32_t type_handle, int64_t* extent,
+int ferrompi_type_get_extents(int64_t type, int64_t* extent,
                               int64_t* true_lb, int64_t* true_extent);
 
-int ferrompi_type_free(int32_t type_handle);
+int ferrompi_type_free(int64_t type);
 
 /* ============================================================
  * Custom-Datatype Point-to-Point
@@ -797,7 +800,7 @@ int ferrompi_type_free(int32_t type_handle);
 int ferrompi_send_custom(
     const void* buf,
     int64_t count,
-    int32_t datatype_handle,
+    int64_t datatype,
     int32_t dest,
     int32_t tag,
     int32_t comm
@@ -806,7 +809,7 @@ int ferrompi_send_custom(
 int ferrompi_recv_custom(
     void* buf,
     int64_t count,
-    int32_t datatype_handle,
+    int64_t datatype,
     int32_t source,
     int32_t tag,
     int32_t comm,
@@ -816,7 +819,7 @@ int ferrompi_recv_custom(
 int ferrompi_isend_custom(
     const void* buf,
     int64_t count,
-    int32_t datatype_handle,
+    int64_t datatype,
     int32_t dest,
     int32_t tag,
     int32_t comm,
@@ -826,7 +829,7 @@ int ferrompi_isend_custom(
 int ferrompi_irecv_custom(
     void* buf,
     int64_t count,
-    int32_t datatype_handle,
+    int64_t datatype,
     int32_t source,
     int32_t tag,
     int32_t comm,

@@ -893,14 +893,14 @@ and set the limit of sixteen operations alive at once.</p>
 <h2 id="derived-inside">Derived datatypes inside</h2>
 
 <p><a href="04-datatypes-and-reductions.html#derived-datatypes">Chapter 4</a>
-built derived datatypes. A <code>CustomDatatype</code> is an index into the C
-layer’s datatype table, which has 64 slots, and three numbers asked of MPI
-when the type is committed:</p>
+built derived datatypes. A <code>CustomDatatype</code> is the committed
+<code>MPI_Datatype</code> itself, copied into an <code>i64</code>
+(<a href="10-the-c-shim.html#by-value">chapter 10</a>), and three numbers asked
+of MPI when the type is committed:</p>
 
-<pre data-lang="rust" data-source="src/datatype_builder.rs"><code>#[derive(Debug)]
-pub struct CustomDatatype {
-    /// Index into the C-side `datatype_table`.
-    pub(crate) handle: i32,
+<pre data-lang="rust" data-source="src/datatype_builder.rs"><code>pub struct CustomDatatype {
+    /// The committed `MPI_Datatype`, copied into an `i64` by the C layer.
+    pub(crate) handle: i64,
     /// `MPI_Type_get_extent` extent, in bytes, recorded at commit.
     extent: i64,
     /// `MPI_Type_get_true_extent` true lower bound, in bytes, recorded at commit.
@@ -910,7 +910,7 @@ pub struct CustomDatatype {
 }</code></pre>
 
 <p>Each constructor calls a C function that builds the type, commits it, and
-stores it in a free slot. <code>create_struct</code> translates each field’s
+returns it by value. <code>create_struct</code> translates each field’s
 tag with the same <code>get_datatype</code> as every other call, so a field is
 always a primitive type:</p>
 
@@ -918,7 +918,7 @@ always a primitive type:</p>
                                 const int32_t* blocklengths,
                                 const int64_t* displacements,
                                 const int32_t* basetype_tags,
-                                int32_t* newtype_handle) {
+                                int64_t* newtype) {
     /* Reject an empty field list before the stack arrays are filled. */
     if (count &lt;= 0) return MPI_ERR_ARG;
     MPI_Aint stack_disp[32];
@@ -947,21 +947,16 @@ always a primitive type:</p>
         MPI_Type_free(&amp;new_t);
         return ret;
     }
-    *newtype_handle = alloc_datatype(new_t);
-    if (*newtype_handle &lt; 0) {
-        MPI_Type_free(&amp;new_t);
-        return FERROMPI_ERR_DATATYPES_FULL;
-    }
+    *newtype = datatype_to_i64(new_t);
     return MPI_SUCCESS;
 }</code></pre>
 
-<p>Up to 32 fields go in arrays on the stack, more in arrays it allocates. If
-the table is full, the committed type is freed, and the call returns
-<code>FERROMPI_ERR_DATATYPES_FULL</code>, which Rust reports as
-<code>Error::ResourceExhausted</code>. Then <code>from_committed</code> asks
-MPI for the bounds:</p>
+<p>Up to 32 fields go in arrays on the stack, more in arrays it allocates. The
+datatype is written to <code>newtype</code> only when it has been built and
+committed; a type that fails to commit is freed first. Then
+<code>from_committed</code> asks MPI for the bounds:</p>
 
-<pre data-lang="rust" data-source="src/datatype_builder.rs"><code>    fn from_committed(handle: i32) -&gt; Result&lt;Self&gt; {
+<pre data-lang="rust" data-source="src/datatype_builder.rs"><code>    fn from_committed(handle: i64) -&gt; Result&lt;Self&gt; {
         let mut dt = CustomDatatype {
             handle,
             extent: 0,
@@ -982,10 +977,9 @@ MPI for the bounds:</p>
         Ok(dt)
     }</code></pre>
 
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_type_get_extents(int32_t type_handle, int64_t* extent,
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_type_get_extents(int64_t type, int64_t* extent,
                               int64_t* true_lb, int64_t* true_extent) {
-    MPI_Datatype dt = get_datatype_committed(type_handle);
-    if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
+    MPI_Datatype dt = datatype_from_i64(type);
     MPI_Aint lb, ext;
     int ret = MPI_Type_get_extent(dt, &amp;lb, &amp;ext);
     if (ret != MPI_SUCCESS) return ret;
@@ -1230,23 +1224,18 @@ field would break the promise: a byte that arrives as 2 is not a
 <code>bool</code>.</p>
 
 <p>A <code>CustomDatatype</code> has no <code>Clone</code>, since two values
-would free one slot twice. Its drop frees the type through the lifecycle
-guard, and the C function clears the slot even when
-<code>MPI_Type_free</code> fails:</p>
+would free one datatype twice. Its drop frees the type once, through the
+lifecycle guard, and the C function hands the handle to
+<code>MPI_Type_free</code>:</p>
 
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_type_free(int32_t type_handle) {
-    if (type_handle &lt; 0 || type_handle &gt;= MAX_DATATYPES) return MPI_ERR_ARG;
-    if (!atomic_load_explicit(&amp;datatype_used[type_handle],
-                              memory_order_acquire)) return MPI_SUCCESS;  /* already freed */
-    int ret = MPI_Type_free(&amp;datatype_table[type_handle]);
-    free_datatype_slot(type_handle);  /* clears slot regardless of MPI_Type_free outcome */
-    return ret;
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_type_free(int64_t type) {
+    MPI_Datatype dt = datatype_from_i64(type);
+    return MPI_Type_free(&amp;dt);
 }</code></pre>
 
-<p>An operation’s free does the opposite, and the difference is the callback.
-MPI never calls into Rust through a datatype, so a datatype slot given back
-too early cannot lead MPI to Rust state that is gone. An operation’s slot
-can.</p>
+<p>An operation’s free is more careful, and the difference is the callback.
+MPI never calls into Rust through a datatype, so a datatype freed too early
+cannot lead MPI to Rust state that is gone. An operation’s slot can.</p>
 
 <h2 id="exercises">Exercises</h2>
 

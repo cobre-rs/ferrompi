@@ -52,7 +52,7 @@ extern "C" {
     pub fn ferrompi_get_library_version(buf: *mut c_char, len: *mut int32_t) -> c_int;
     pub fn ferrompi_get_version(version: *mut c_char, len: *mut int32_t) -> c_int;
     pub fn ferrompi_wtime() -> c_double;
-    pub fn ferrompi_type_free(type_handle: int32_t) -> c_int;
+    pub fn ferrompi_type_free(type_handle: int64_t) -> c_int;
     /// Allocate a free slot in the op-slot table.
     /// Writes the slot index to `*out_slot`.
     /// Returns MPI_SUCCESS on success, FERROMPI_ERR_OPS_FULL if the table is full.
@@ -1012,7 +1012,7 @@ guarded_extern! {
     pub fn ferrompi_type_contiguous(
         count: int32_t,
         basetype_tag: int32_t,
-        newtype_handle: *mut int32_t,
+        newtype_handle: *mut int64_t,
     ) -> c_int;
 
     pub fn ferrompi_type_vector(
@@ -1020,7 +1020,7 @@ guarded_extern! {
         blocklength: int32_t,
         stride: int32_t,
         basetype_tag: int32_t,
-        newtype_handle: *mut int32_t,
+        newtype_handle: *mut int64_t,
     ) -> c_int;
 
     pub fn ferrompi_type_create_struct(
@@ -1028,18 +1028,18 @@ guarded_extern! {
         blocklengths: *const int32_t,
         displacements: *const int64_t,
         basetype_tags: *const int32_t,
-        newtype_handle: *mut int32_t,
+        newtype_handle: *mut int64_t,
     ) -> c_int;
 
     pub fn ferrompi_type_create_resized(
-        old_handle: int32_t,
+        old_handle: int64_t,
         lb: int64_t,
         extent: int64_t,
-        newtype_handle: *mut int32_t,
+        newtype_handle: *mut int64_t,
     ) -> c_int;
 
     pub fn ferrompi_type_get_extents(
-        type_handle: int32_t,
+        type_handle: int64_t,
         extent: *mut int64_t,
         true_lb: *mut int64_t,
         true_extent: *mut int64_t,
@@ -1051,7 +1051,7 @@ guarded_extern! {
     pub fn ferrompi_send_custom(
         buf: *const c_void,
         count: int64_t,
-        datatype_handle: int32_t,
+        datatype_handle: int64_t,
         dest: int32_t,
         tag: int32_t,
         comm: int32_t,
@@ -1060,7 +1060,7 @@ guarded_extern! {
     pub fn ferrompi_recv_custom(
         buf: *mut c_void,
         count: int64_t,
-        datatype_handle: int32_t,
+        datatype_handle: int64_t,
         source: int32_t,
         tag: int32_t,
         comm: int32_t,
@@ -1070,7 +1070,7 @@ guarded_extern! {
     pub fn ferrompi_isend_custom(
         buf: *const c_void,
         count: int64_t,
-        datatype_handle: int32_t,
+        datatype_handle: int64_t,
         dest: int32_t,
         tag: int32_t,
         comm: int32_t,
@@ -1080,7 +1080,7 @@ guarded_extern! {
     pub fn ferrompi_irecv_custom(
         buf: *mut c_void,
         count: int64_t,
-        datatype_handle: int32_t,
+        datatype_handle: int64_t,
         source: int32_t,
         tag: int32_t,
         comm: int32_t,

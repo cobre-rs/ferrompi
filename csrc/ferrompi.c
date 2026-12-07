@@ -22,6 +22,32 @@
 // platforms, and MPI does not write through these IN arguments.
 
 /* ============================================================
+ * Handles Passed by Value
+ * ============================================================ */
+
+// A handle that crosses to Rust by value (a matched message, a committed
+// derived datatype) travels in an int64_t: an integer handle in MPICH, a
+// pointer in Open MPI and in the MPI 5.0 ABI. The int64_t is zero-filled
+// before the handle is copied in, and the _Static_assert stops the build
+// against a library whose handle is larger.
+#define FERROMPI_BY_VALUE(T, name)                                        \
+    _Static_assert(sizeof(T) <= sizeof(int64_t),                          \
+                   #T " must fit in the int64_t that carries it");        \
+    static inline int64_t name##_to_i64(T h) {                            \
+        int64_t v = 0;                                                    \
+        memcpy(&v, &h, sizeof h);                                         \
+        return v;                                                         \
+    }                                                                     \
+    static inline T name##_from_i64(int64_t v) {                          \
+        T h;                                                              \
+        memcpy(&h, &v, sizeof h);                                         \
+        return h;                                                         \
+    }
+
+FERROMPI_BY_VALUE(MPI_Message, message)
+FERROMPI_BY_VALUE(MPI_Datatype, datatype)
+
+/* ============================================================
  * Internal State and Handle Management
  * ============================================================ */
 
@@ -67,9 +93,6 @@ _Static_assert(MAX_REQUESTS % 64 == 0,
 
 // Maximum number of concurrent MPI_Group objects
 #define MAX_GROUPS 64
-
-// Maximum number of concurrent custom (derived) MPI_Datatype objects
-#define MAX_DATATYPES 64
 
 // Maximum number of concurrent RMA windows
 #define MAX_WINDOWS 256
@@ -174,12 +197,6 @@ static int group_calls_overlap;
         if (group_calls_overlap) pthread_mutex_unlock(&group_mutex); \
     } while (0)
 
-// Custom (derived) datatype table
-// datatype_used uses C11 atomics for the same reason as win_used above.
-static MPI_Datatype datatype_table[MAX_DATATYPES];
-static atomic_int datatype_used[MAX_DATATYPES];  // 1 if slot is in use
-static atomic_int next_datatype_hint;
-
 // Maximum number of concurrent user-defined MPI_Op objects
 #define MAX_OPS 16
 
@@ -250,11 +267,6 @@ static void init_tables(void) {
         atomic_init(&group_used[i], 0);
     }
     atomic_init(&next_group_hint, 0);
-    for (int i = 0; i < MAX_DATATYPES; i++) {
-        datatype_table[i] = MPI_DATATYPE_NULL;
-        atomic_init(&datatype_used[i], 0);
-    }
-    atomic_init(&next_datatype_hint, 0);
     for (int i = 0; i < MAX_OPS; i++) {
         atomic_init(&op_table[i], MPI_OP_NULL);
         atomic_init(&op_used[i], 0);
@@ -631,44 +643,6 @@ static void free_group(int32_t handle) {
     }
 }
 
-// Allocate a custom datatype handle (thread-safe via C11 CAS, mirrors alloc_win).
-static int32_t alloc_datatype(MPI_Datatype dtype) {
-    int hint = atomic_load_explicit(&next_datatype_hint, memory_order_relaxed);
-    for (int i = 0; i < MAX_DATATYPES; i++) {
-        int idx = (hint + i) % MAX_DATATYPES;
-        int expected = 0;
-        if (atomic_compare_exchange_strong_explicit(
-                &datatype_used[idx], &expected, 1,
-                memory_order_acq_rel, memory_order_relaxed)) {
-            datatype_table[idx] = dtype;
-            atomic_store_explicit(&next_datatype_hint,
-                (idx + 1) % MAX_DATATYPES, memory_order_relaxed);
-            return (int32_t)idx;
-        }
-    }
-    return -1;  // No space
-}
-
-// Get a committed MPI_Datatype from a custom-datatype handle (thread-safe: acquire load).
-// Named get_datatype_committed to avoid collision with the predefined-tag
-// helper get_datatype(int32_t tag) defined below.
-static MPI_Datatype get_datatype_committed(int32_t handle) {
-    if (handle < 0 || handle >= MAX_DATATYPES ||
-            !atomic_load_explicit(&datatype_used[handle], memory_order_acquire)) {
-        return MPI_DATATYPE_NULL;
-    }
-    return datatype_table[handle];
-}
-
-// Free a custom datatype handle slot (thread-safe: release store;
-// does NOT call MPI_Type_free; callers do that).
-static void free_datatype_slot(int32_t handle) {
-    if (handle >= 0 && handle < MAX_DATATYPES) {
-        datatype_table[handle] = MPI_DATATYPE_NULL;
-        atomic_store_explicit(&datatype_used[handle], 0, memory_order_release);
-    }
-}
-
 // Map operation code to MPI_Op.  A code in [FERROMPI_OP_USER_BASE,
 // FERROMPI_OP_USER_BASE + MAX_OPS) names the user op in that slot.  A slot
 // that holds MPI_OP_NULL yields MPI_OP_NULL, which MPI reports as class Op;
@@ -868,15 +842,6 @@ int ferrompi_finalize(void) {
             MPI_Group_free(&group_table[i]);
         }
         atomic_store_explicit(&group_used[i], 0, memory_order_release);
-    }
-
-    // Clean up any remaining custom datatypes
-    for (int i = 0; i < MAX_DATATYPES; i++) {
-        if (atomic_load_explicit(&datatype_used[i], memory_order_acquire) &&
-                datatype_table[i] != MPI_DATATYPE_NULL) {
-            MPI_Type_free(&datatype_table[i]);
-        }
-        atomic_store_explicit(&datatype_used[i], 0, memory_order_release);
     }
 
     // No window slot is occupied here: Mpi skips MPI_Finalize while any window
@@ -1492,23 +1457,6 @@ int ferrompi_iprobe(int32_t source, int32_t tag, int32_t comm_handle,
 /* ============================================================
  * Matched Probe and Receive
  * ============================================================ */
-
-// An MPI_Message crosses to Rust by value in an int64_t: an integer handle in
-// MPICH, a pointer in Open MPI and in the MPI 5.0 ABI.
-_Static_assert(sizeof(MPI_Message) <= sizeof(int64_t),
-               "MPI_Message must fit in the int64_t that carries it");
-
-static int64_t message_to_i64(MPI_Message m) {
-    int64_t v = 0;
-    memcpy(&v, &m, sizeof m);
-    return v;
-}
-
-static MPI_Message message_from_i64(int64_t v) {
-    MPI_Message m;
-    memcpy(&m, &v, sizeof m);
-    return m;
-}
 
 // Fills what a matched probe returns: the message, its status counted in dt
 // elements, and its length in bytes (-1 if MPI cannot report it), which a later
@@ -4610,7 +4558,7 @@ int ferrompi_abort(int32_t comm_handle, int32_t errorcode) {
  * ============================================================ */
 
 int ferrompi_type_contiguous(int32_t count, int32_t basetype_tag,
-                              int32_t* newtype_handle) {
+                              int64_t* newtype) {
     MPI_Datatype base = get_datatype(basetype_tag);
     if (base == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     MPI_Datatype new_t;
@@ -4621,17 +4569,13 @@ int ferrompi_type_contiguous(int32_t count, int32_t basetype_tag,
         MPI_Type_free(&new_t);
         return ret;
     }
-    *newtype_handle = alloc_datatype(new_t);
-    if (*newtype_handle < 0) {
-        MPI_Type_free(&new_t);
-        return FERROMPI_ERR_DATATYPES_FULL;
-    }
+    *newtype = datatype_to_i64(new_t);
     return MPI_SUCCESS;
 }
 
 int ferrompi_type_vector(int32_t count, int32_t blocklength,
                          int32_t stride, int32_t basetype_tag,
-                         int32_t* newtype_handle) {
+                         int64_t* newtype) {
     MPI_Datatype base = get_datatype(basetype_tag);
     if (base == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     MPI_Datatype new_t;
@@ -4642,11 +4586,7 @@ int ferrompi_type_vector(int32_t count, int32_t blocklength,
         MPI_Type_free(&new_t);
         return ret;
     }
-    *newtype_handle = alloc_datatype(new_t);
-    if (*newtype_handle < 0) {
-        MPI_Type_free(&new_t);
-        return FERROMPI_ERR_DATATYPES_FULL;
-    }
+    *newtype = datatype_to_i64(new_t);
     return MPI_SUCCESS;
 }
 
@@ -4654,7 +4594,7 @@ int ferrompi_type_create_struct(int32_t count,
                                 const int32_t* blocklengths,
                                 const int64_t* displacements,
                                 const int32_t* basetype_tags,
-                                int32_t* newtype_handle) {
+                                int64_t* newtype) {
     /* Reject an empty field list before the stack arrays are filled. */
     if (count <= 0) return MPI_ERR_ARG;
     MPI_Aint stack_disp[32];
@@ -4690,18 +4630,13 @@ int ferrompi_type_create_struct(int32_t count,
         MPI_Type_free(&new_t);
         return ret;
     }
-    *newtype_handle = alloc_datatype(new_t);
-    if (*newtype_handle < 0) {
-        MPI_Type_free(&new_t);
-        return FERROMPI_ERR_DATATYPES_FULL;
-    }
+    *newtype = datatype_to_i64(new_t);
     return MPI_SUCCESS;
 }
 
-int ferrompi_type_create_resized(int32_t old_h, int64_t lb,
-                                 int64_t extent, int32_t* newtype_handle) {
-    MPI_Datatype old_t = get_datatype_committed(old_h);
-    if (old_t == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
+int ferrompi_type_create_resized(int64_t old, int64_t lb,
+                                 int64_t extent, int64_t* newtype) {
+    MPI_Datatype old_t = datatype_from_i64(old);
     MPI_Datatype new_t;
     int ret = MPI_Type_create_resized(old_t, (MPI_Aint)lb,
                                       (MPI_Aint)extent, &new_t);
@@ -4711,18 +4646,13 @@ int ferrompi_type_create_resized(int32_t old_h, int64_t lb,
         MPI_Type_free(&new_t);
         return ret;
     }
-    *newtype_handle = alloc_datatype(new_t);
-    if (*newtype_handle < 0) {
-        MPI_Type_free(&new_t);
-        return FERROMPI_ERR_DATATYPES_FULL;
-    }
+    *newtype = datatype_to_i64(new_t);
     return MPI_SUCCESS;
 }
 
-int ferrompi_type_get_extents(int32_t type_handle, int64_t* extent,
+int ferrompi_type_get_extents(int64_t type, int64_t* extent,
                               int64_t* true_lb, int64_t* true_extent) {
-    MPI_Datatype dt = get_datatype_committed(type_handle);
-    if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
+    MPI_Datatype dt = datatype_from_i64(type);
     MPI_Aint lb, ext;
     int ret = MPI_Type_get_extent(dt, &lb, &ext);
     if (ret != MPI_SUCCESS) return ret;
@@ -4735,13 +4665,9 @@ int ferrompi_type_get_extents(int32_t type_handle, int64_t* extent,
     return MPI_SUCCESS;
 }
 
-int ferrompi_type_free(int32_t type_handle) {
-    if (type_handle < 0 || type_handle >= MAX_DATATYPES) return MPI_ERR_ARG;
-    if (!atomic_load_explicit(&datatype_used[type_handle],
-                              memory_order_acquire)) return MPI_SUCCESS;  /* already freed */
-    int ret = MPI_Type_free(&datatype_table[type_handle]);
-    free_datatype_slot(type_handle);  /* clears slot regardless of MPI_Type_free outcome */
-    return ret;
+int ferrompi_type_free(int64_t type) {
+    MPI_Datatype dt = datatype_from_i64(type);
+    return MPI_Type_free(&dt);
 }
 
 /* ============================================================
@@ -4751,50 +4677,50 @@ int ferrompi_type_free(int32_t type_handle) {
 int ferrompi_send_custom(
     const void* buf,
     int64_t count,
-    int32_t datatype_handle,
+    int64_t datatype,
     int32_t dest,
     int32_t tag,
     int32_t comm_handle
 ) {
-    return send_typed(buf, count, get_datatype_committed(datatype_handle), dest, tag, comm_handle);
+    return send_typed(buf, count, datatype_from_i64(datatype), dest, tag, comm_handle);
 }
 
 int ferrompi_recv_custom(
     void* buf,
     int64_t count,
-    int32_t datatype_handle,
+    int64_t datatype,
     int32_t source,
     int32_t tag,
     int32_t comm_handle,
     ferrompi_status* status
 ) {
-    return recv_typed(buf, count, get_datatype_committed(datatype_handle), source, tag, comm_handle,
+    return recv_typed(buf, count, datatype_from_i64(datatype), source, tag, comm_handle,
                        status);
 }
 
 int ferrompi_isend_custom(
     const void* buf,
     int64_t count,
-    int32_t datatype_handle,
+    int64_t datatype,
     int32_t dest,
     int32_t tag,
     int32_t comm_handle,
     int64_t* request_handle
 ) {
-    return isend_typed(buf, count, get_datatype_committed(datatype_handle), dest, tag, comm_handle,
+    return isend_typed(buf, count, datatype_from_i64(datatype), dest, tag, comm_handle,
                         request_handle);
 }
 
 int ferrompi_irecv_custom(
     void* buf,
     int64_t count,
-    int32_t datatype_handle,
+    int64_t datatype,
     int32_t source,
     int32_t tag,
     int32_t comm_handle,
     int64_t* request_handle
 ) {
-    return irecv_typed(buf, count, get_datatype_committed(datatype_handle), source, tag, comm_handle,
+    return irecv_typed(buf, count, datatype_from_i64(datatype), source, tag, comm_handle,
                         request_handle);
 }
 

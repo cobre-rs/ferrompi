@@ -1036,7 +1036,6 @@ mod tests {
         let _ = |r: ResourceKind| match r {
             ResourceKind::Request
             | ResourceKind::Communicator
-            | ResourceKind::Datatype
             | ResourceKind::Operation
             | ResourceKind::Window
             | ResourceKind::Group => {}
@@ -1156,34 +1155,31 @@ mod tests {
             assert_eq!((comms.len(), unique.len()), (200, 200));
         }
 
-        fn contiguous_handle<T: MpiDatatype>() -> i32 {
-            CustomDatatype::contiguous::<T>(4)
-                .expect("contiguous failed")
-                .handle
+        fn contiguous<T: MpiDatatype>() {
+            CustomDatatype::contiguous::<T>(4).expect("contiguous failed");
         }
-        for handle in [
-            contiguous_handle::<f32>(),
-            contiguous_handle::<f64>(),
-            contiguous_handle::<i32>(),
-            contiguous_handle::<i64>(),
-            contiguous_handle::<u8>(),
-            contiguous_handle::<u32>(),
-            contiguous_handle::<u64>(),
-        ] {
-            assert!(handle >= 0);
-        }
-        let vector = CustomDatatype::vector::<f64>(3, 2, 5).expect("vector failed");
-        assert!(vector.handle >= 0);
-        let empty_blocks = CustomDatatype::vector::<f64>(3, 0, 5).expect("vector failed");
-        assert!(empty_blocks.handle >= 0);
+        contiguous::<f32>();
+        contiguous::<f64>();
+        contiguous::<i32>();
+        contiguous::<i64>();
+        contiguous::<u8>();
+        contiguous::<u32>();
+        contiguous::<u64>();
+        let _vector = CustomDatatype::vector::<f64>(3, 2, 5).expect("vector failed");
+        let _empty_blocks = CustomDatatype::vector::<f64>(3, 0, 5).expect("vector failed");
         let s = CustomDatatype::create_struct(&[
             StructField::new::<f64>(1, 0),
             StructField::new::<i32>(1, 8),
         ])
         .expect("create_struct failed");
-        assert!(s.handle >= 0);
         let r = s.resized(0, 16).expect("resized failed");
-        assert!(r.handle >= 0 && r.handle != s.handle);
+        assert_ne!(r.handle, s.handle);
+
+        // No limit on the datatypes alive at once.
+        let many: Vec<_> = (0..65)
+            .map(|_| CustomDatatype::contiguous::<f64>(1).expect("contiguous failed"))
+            .collect();
+        drop(many);
 
         #[cfg(feature = "rma")]
         {
