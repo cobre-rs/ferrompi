@@ -15,14 +15,16 @@
 //! 2. The main thread calls `create_from_group` on the group while a second
 //!    thread calls `create` on it. `Mpi` is not `Sync`, so only the main
 //!    thread can make that call. The step is skipped on a library without
-//!    `MPI_Comm_create_from_group`, such as Open MPI 4.1; the directive
-//!    registers that skip for it.
+//!    `MPI_Comm_create_from_group`, such as Open MPI 4.1, and on Open MPI 5.0.0
+//!    through 5.0.11, whose ob1 can hold a fragment for a communicator it has
+//!    not yet added and never match it (fixed in 5.0.12); the directive
+//!    registers both skips.
 //!
 //! The ordered list matters from three members on, so the test needs at least
 //! 3 processes.
 //!
 //! Run with: mpiexec -n 4 ./target/debug/examples/test_create_threads
-// mpi-test: np=3.. timeout=60 skip-ok=openmpi-4
+// mpi-test: np=3.. timeout=60 skip-ok=openmpi-4,openmpi-5
 
 use ferrompi::{Communicator, Mpi, ReduceOp, Result, ThreadLevel};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -91,6 +93,44 @@ fn built(created: Result<Option<Communicator>>, members: &[i32], rank: i32) -> b
     }
 }
 
+/// The major, minor and patch numbers of a version such as `5.0.12rc1`, whose
+/// patch number may carry a suffix; `None` if one of the three is missing.
+fn parse_version(version: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?;
+    let digits = patch
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(patch.len());
+    Some((major, minor, patch[..digits].parse().ok()?))
+}
+
+/// The version of Open MPI named by `library` (what `Mpi::library_version`
+/// returns) if it is 5.0.0 through 5.0.11, and `None` for any other library.
+///
+/// Those releases can hang step 2. ob1 holds a fragment that arrives for a
+/// communicator it has not yet added, with its extra communicator-id header in
+/// front, and never matches it once the activation of `create_from_group`
+/// races the progress another thread drives. Open MPI fixed the matching of
+/// such a fragment in 5.0.12 (open-mpi/ompi PR #14805), so the gate stops
+/// firing from 5.0.12.
+///
+/// # Panics
+///
+/// Panics if `library` names Open MPI but its version does not parse: a failed
+/// parse must not turn into a silent skip.
+fn open_mpi_5_before_fix(library: &str) -> Option<&str> {
+    let rest = library.strip_prefix("Open MPI v")?;
+    let version = rest
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .next()
+        .unwrap_or(rest);
+    let (major, minor, patch) = parse_version(version)
+        .unwrap_or_else(|| panic!("cannot parse the Open MPI version in {library:?}"));
+    (major == 5 && minor == 0 && patch <= 11).then_some(version)
+}
+
 fn main() {
     let mpi = Mpi::init_thread(ThreadLevel::Multiple).expect("MPI init failed");
     let world = mpi.world();
@@ -130,7 +170,9 @@ fn main() {
     );
 
     // 2. `create_from_group` on the main thread, `create` on a second one.
-    if common::has_mpi4_collectives() {
+    let library = Mpi::library_version().expect("library_version failed");
+    let hang = open_mpi_5_before_fix(&library);
+    if common::has_mpi4_collectives() && hang.is_none() {
         let mut ok = true;
         for round in 0..FROM_GROUP_ROUNDS {
             let members = rotated(round, size);
@@ -156,6 +198,14 @@ fn main() {
             &world,
             ok,
             "create_from_group while another thread creates from the same group",
+        );
+    } else if let Some(version) = hang {
+        common::skip(
+            &world,
+            &format!(
+                "Open MPI {version} can hang while create_from_group races another \
+                 thread (fixed in 5.0.12, open-mpi/ompi PR #14805); step 2 skipped"
+            ),
         );
     } else {
         common::skip(
