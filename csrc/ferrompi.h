@@ -4,8 +4,8 @@
  * groups, windows and user operations cross the FFI by value, as an int64_t
  * holding the MPI object itself (FERROMPI_BY_VALUE). Every status-returning
  * function returns an MPI error code (MPI_SUCCESS = 0) or one of the negative
- * ferrompi sentinels below. MPI 4.0 operations are compiled only where the library
- * provides them. Fixed-width types are used at the FFI boundary.
+ * ferrompi sentinels below. MPI 4.0 operations are compiled only where the
+ * library provides them. Fixed-width types are used at the FFI boundary.
  */
 
 #ifndef ferrompi_H

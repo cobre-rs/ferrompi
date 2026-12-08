@@ -236,9 +236,10 @@ static void abort_if_pending_after_failure(int err) {
 }
 
 // Map a predefined operation code to MPI_Op.  Any other code, FERROMPI_OP_USER
-// included, yields MPI_OP_NULL, which MPI reports as class Op: that is how
-// the one-sided accumulate calls refuse a user op, which MPI-4.1 section 12.3.4
-// does not allow there.
+// included, yields MPI_OP_NULL.  Each of the four one-sided accumulate shims
+// tests for MPI_OP_NULL and returns MPI_ERR_OP itself, before any MPI call:
+// MPI does not refuse a user op there, the shims do (MPI-4.1 section 12.3.4
+// allows only predefined ops).
 static MPI_Op get_op(int32_t op) {
     switch (op) {
         case 0: return MPI_SUM;

@@ -472,7 +472,8 @@ pub unsafe extern "C" fn rust_user_op_invoke(
 /// finalizing or finalized, where no MPI call is made.
 ///
 /// Swaps the slot to null and, if it held a pointer, drops the boxed
-/// closure.  Idempotent: a second call on the same slot is a no-op.
+/// closure.  Call it once per claim: a second call after another claim of the
+/// slot would drop that claim's closure.
 ///
 /// # Safety
 ///
@@ -853,7 +854,7 @@ mod tests {
     /// A user op is a classic `MPI_User_function` with an `int` length, so every
     /// reduction shim refuses a count above `i32::MAX` for it, before any MPI
     /// call or request allocation. Needs no MPI runtime: the refusal returns
-    /// ahead of every MPI function, and the lookups before it are table reads.
+    /// ahead of every MPI function, and the lookups before it are a switch and a decode.
     /// The calls go to the unguarded declarations, because the lifecycle guard
     /// refuses every wrapper before `Mpi::init`; the second assertion fails if
     /// a call is routed through a wrapper again.

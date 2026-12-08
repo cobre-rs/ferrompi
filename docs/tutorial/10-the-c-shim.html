@@ -104,8 +104,8 @@ both languages.</p>
  * groups, windows and user operations cross the FFI by value, as an int64_t
  * holding the MPI object itself (FERROMPI_BY_VALUE). Every status-returning
  * function returns an MPI error code (MPI_SUCCESS = 0) or one of the negative
- * ferrompi sentinels below. MPI 4.0 operations are compiled only where the library
- * provides them. Fixed-width types are used at the FFI boundary.
+ * ferrompi sentinels below. MPI 4.0 operations are compiled only where the
+ * library provides them. Fixed-width types are used at the FFI boundary.
  */</code></pre>
 
 <p>Everything that crosses the boundary is one of a few kinds of value:</p>
@@ -668,8 +668,8 @@ of the entry, leaving null, and only then drops the closure:</p>
     drop(unsafe { Box::from_raw(ptr) });
 }</code></pre>
 
-<p>Because the swap leaves null, a second release of the same slot finds
-nothing and does nothing. When it may run is the rule that keeps a closure
+<p>Call the release once per claim: a second call after another claim of the
+slot would drop that claim’s closure. When it may run is the rule that keeps a closure
 alive for as long as MPI can call it: after <code>MPI_Op_free</code> has
 returned success, after a failed <code>MPI_Op_create</code>, which made no
 operation, and when MPI is finalizing or finalized, which makes no MPI call.
@@ -1115,7 +1115,7 @@ ABI invariants</a>:</p>
   features are on.</li>
   <li>A new communicator gets <code>MPI_ERRORS_RETURN</code> before Rust sees
   it.</li>
-  <li>The operation table takes no lock, and the one mutex is held around a
+  <li>The C layer keeps no mutable table, and the one mutex is held around a
   single local group call, never across a collective or blocking call.</li>
   <li>An MPI 4.0 call compiles under the version test, with a fallback that
   returns <code>MPI_ERR_COUNT</code> or ferrompi’s code for an unsupported
