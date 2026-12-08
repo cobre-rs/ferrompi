@@ -704,7 +704,8 @@ int ferrompi_waitall(int64_t count, int64_t* requests, uint8_t* done,
 /* Returns MPI_SUCCESS for FERROMPI_HANDLE_NULL without calling MPI. */
 int ferrompi_request_free(int64_t request);
 
-/** Non-destructive status query (MPI_Request_get_status). Does not free the request handle. */
+/** Non-destructive status query (MPI_Request_get_status). Does not free the request handle.
+ *  Writes *flag only when it returns MPI_SUCCESS. */
 int ferrompi_request_get_status(int64_t request, int32_t* flag);
 
 /** Request cancellation of a pending operation (MPI_Cancel). Does not free the request handle. */

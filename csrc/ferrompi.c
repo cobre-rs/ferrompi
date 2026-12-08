@@ -301,7 +301,9 @@ static MPI_Datatype get_datatype(int32_t tag) {
  * creates or adopts an MPI_Comm before handing it to Rust, and also on
  * MPI_COMM_SELF at init, since MPI 4 delivers errors that are not
  * associated with any object (e.g. group construction) through
- * MPI_COMM_SELF's handler. */
+ * MPI_COMM_SELF's handler. MPICH 4.2 falls back to MPI_COMM_WORLD's handler
+ * while MPI_COMM_SELF's is unset, and Open MPI 5 uses MPI_COMM_WORLD's unless
+ * its mpi_compat_mpi3 parameter is false; both hide a missing install here. */
 static int install_errors_return(MPI_Comm comm) {
     return MPI_Comm_set_errhandler(comm, MPI_ERRORS_RETURN);
 }
@@ -338,12 +340,16 @@ int ferrompi_init_thread(int required, int* provided) {
         default: mpi_required = MPI_THREAD_SINGLE; break;
     }
     
-    int mpi_provided;
+    int mpi_provided = MPI_THREAD_SINGLE;
     int ret = MPI_Init_thread(NULL, NULL, mpi_required, &mpi_provided);
     
     // Install the error handler on COMM_WORLD and COMM_SELF after MPI_Init
     if (ret == MPI_SUCCESS) {
         group_calls_overlap = mpi_provided >= MPI_THREAD_SERIALIZED;
+        /* ferrompi_comm_world installs the handler on MPI_COMM_WORLD again,
+         * and Mpi::init_thread calls it before any other MPI call, so this
+         * first install decides only the failure mode: if it fails, the
+         * process aborts instead of returning an error to Rust. */
         int eh_ret = install_errors_return(MPI_COMM_WORLD);
         if (eh_ret == MPI_SUCCESS) {
             eh_ret = install_errors_return(MPI_COMM_SELF);
@@ -360,7 +366,7 @@ int ferrompi_init_thread(int required, int* provided) {
         }
     }
 
-    if (provided) {
+    if (provided && ret == MPI_SUCCESS) {
         switch (mpi_provided) {
             case MPI_THREAD_SINGLE: *provided = 0; break;
             case MPI_THREAD_FUNNELED: *provided = 1; break;
@@ -375,7 +381,7 @@ int ferrompi_init_thread(int required, int* provided) {
 
 int ferrompi_finalize(void) {
     // The shim frees nothing: an object still alive is left to MPI_Finalize,
-    // which MPI-4.1 section 11.2.2 does not require to free it.
+    // which does not free it (MPI-4.1 section 11.2.2, "Finalizing MPI").
     return MPI_Finalize();
 }
 
