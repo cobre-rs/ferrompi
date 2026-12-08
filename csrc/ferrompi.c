@@ -603,12 +603,12 @@ int ferrompi_comm_world(ferrompi_comm_info* out) {
     return store_comm(MPI_COMM_WORLD, out);
 }
 
-int ferrompi_comm_dup(int64_t comm_handle, ferrompi_comm_info* newcomm_handle) {
+int ferrompi_comm_dup(int64_t comm_handle, ferrompi_comm_info* newcomm) {
     MPI_Comm comm = comm_in(comm_handle);
-    MPI_Comm newcomm;
-    int ret = MPI_Comm_dup(comm, &newcomm);
+    MPI_Comm new_comm;
+    int ret = MPI_Comm_dup(comm, &new_comm);
     if (ret != MPI_SUCCESS) return ret;
-    return store_comm(newcomm, newcomm_handle);
+    return store_comm(new_comm, newcomm);
 }
 
 int ferrompi_comm_free(int64_t comm_handle) {
@@ -616,16 +616,16 @@ int ferrompi_comm_free(int64_t comm_handle) {
     return MPI_Comm_free(&comm);
 }
 
-int ferrompi_comm_split(int64_t comm_handle, int32_t color, int32_t key, ferrompi_comm_info* newcomm_handle) {
+int ferrompi_comm_split(int64_t comm_handle, int32_t color, int32_t key, ferrompi_comm_info* newcomm) {
     MPI_Comm comm = comm_in(comm_handle);
     int mpi_color = (color == -1) ? MPI_UNDEFINED : color;
-    MPI_Comm newcomm;
-    int ret = MPI_Comm_split(comm, mpi_color, key, &newcomm);
+    MPI_Comm new_comm;
+    int ret = MPI_Comm_split(comm, mpi_color, key, &new_comm);
     if (ret != MPI_SUCCESS) return ret;
-    return store_comm(newcomm, newcomm_handle);
+    return store_comm(new_comm, newcomm);
 }
 
-int ferrompi_comm_split_type(int64_t comm_handle, int32_t split_type, int32_t key, ferrompi_comm_info* newcomm_handle) {
+int ferrompi_comm_split_type(int64_t comm_handle, int32_t split_type, int32_t key, ferrompi_comm_info* newcomm) {
     MPI_Comm comm = comm_in(comm_handle);
     int mpi_split_type;
     switch (split_type) {
@@ -635,10 +635,10 @@ int ferrompi_comm_split_type(int64_t comm_handle, int32_t split_type, int32_t ke
         default:
             return MPI_ERR_ARG;
     }
-    MPI_Comm newcomm;
-    int ret = MPI_Comm_split_type(comm, mpi_split_type, key, MPI_INFO_NULL, &newcomm);
+    MPI_Comm new_comm;
+    int ret = MPI_Comm_split_type(comm, mpi_split_type, key, MPI_INFO_NULL, &new_comm);
     if (ret != MPI_SUCCESS) return ret;
-    return store_comm(newcomm, newcomm_handle);
+    return store_comm(new_comm, newcomm);
 }
 
 /* MPI_SUCCESS if every member of `group` is in `comm`, FERROMPI_ERR_GROUP_NOT_IN_COMM
@@ -670,7 +670,7 @@ static int check_group_in_comm(MPI_Comm comm, MPI_Group group) {
 
 int ferrompi_comm_create(int64_t comm_h,
                          int32_t group_h,
-                         ferrompi_comm_info* out_h) {
+                         ferrompi_comm_info* out) {
     MPI_Comm parent = comm_in(comm_h);
     MPI_Group g = get_group(group_h);
     if (parent == MPI_COMM_NULL || g == MPI_GROUP_NULL) return MPI_ERR_ARG;
@@ -679,7 +679,7 @@ int ferrompi_comm_create(int64_t comm_h,
     MPI_Comm new_comm = MPI_COMM_NULL;
     int ret = MPI_Comm_create(parent, g, &new_comm);
     if (ret != MPI_SUCCESS) return ret;
-    return store_comm(new_comm, out_h);
+    return store_comm(new_comm, out);
 }
 
 /* MPI_ERR_TAG for a tag below 0 or above the MPI_TAG_UB attribute, which has the
@@ -698,7 +698,7 @@ static int check_tag_bound(int32_t tag) {
 int ferrompi_comm_create_group(int64_t comm_h,
                                int32_t group_h,
                                int32_t tag,
-                               ferrompi_comm_info* out_h) {
+                               ferrompi_comm_info* out) {
     MPI_Comm parent = comm_in(comm_h);
     MPI_Group g = get_group(group_h);
     if (parent == MPI_COMM_NULL || g == MPI_GROUP_NULL) return MPI_ERR_ARG;
@@ -714,12 +714,12 @@ int ferrompi_comm_create_group(int64_t comm_h,
          * 6.0.0rc4). The tag is checked as MPI checks it for a member. */
         int tag_ret = check_tag_bound(tag);
         if (tag_ret != MPI_SUCCESS) return tag_ret;
-        return store_comm(MPI_COMM_NULL, out_h);
+        return store_comm(MPI_COMM_NULL, out);
     }
     MPI_Comm new_comm = MPI_COMM_NULL;
     int ret = MPI_Comm_create_group(parent, g, tag, &new_comm);
     if (ret != MPI_SUCCESS) return ret;
-    return store_comm(new_comm, out_h);
+    return store_comm(new_comm, out);
 }
 
 #ifdef FERROMPI_HAVE_MPI4_COLLECTIVES
@@ -743,7 +743,7 @@ static int order_group_for_world(MPI_Group group) {
 
 int ferrompi_comm_create_from_group(int32_t group_h,
                                     const char* stringtag,
-                                    ferrompi_comm_info* out_h) {
+                                    ferrompi_comm_info* out) {
 #ifdef FERROMPI_HAVE_MPI4_COLLECTIVES
     MPI_Group g = get_group(group_h);
     if (g == MPI_GROUP_NULL) return MPI_ERR_ARG;
@@ -755,7 +755,7 @@ int ferrompi_comm_create_from_group(int32_t group_h,
          * MPI_GROUP_EMPTY, the call is local and returns MPI_COMM_NULL. It is
          * answered here without calling MPI, which also avoids MPI defects on
          * that path (MPICH 5.0.x; Open MPI 6.0.0rc4). */
-        return store_comm(MPI_COMM_NULL, out_h);
+        return store_comm(MPI_COMM_NULL, out);
     }
     int order_ret = order_group_for_world(g);
     if (order_ret != MPI_SUCCESS) return order_ret;
@@ -763,9 +763,9 @@ int ferrompi_comm_create_from_group(int32_t group_h,
     int ret = MPI_Comm_create_from_group(g, stringtag, MPI_INFO_NULL,
                                          MPI_ERRORS_RETURN, &new_comm);
     if (ret != MPI_SUCCESS) return ret;
-    return store_comm(new_comm, out_h);
+    return store_comm(new_comm, out);
 #else
-    (void)group_h; (void)stringtag; (void)out_h;
+    (void)group_h; (void)stringtag; (void)out;
     return FERROMPI_ERR_NOT_SUPPORTED;  /* needs MPI 4.0, or Open MPI 5 */
 #endif
 }

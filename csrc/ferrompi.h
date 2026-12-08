@@ -139,10 +139,13 @@ typedef struct {
     int32_t size;
 } ferrompi_comm_info;
 
+/* _Static_assert is not C++; the shim's C build still checks the layout. */
+#ifndef __cplusplus
 _Static_assert(sizeof(ferrompi_comm_info) == 16, "ferrompi_comm_info size");
 _Static_assert(offsetof(ferrompi_comm_info, handle) == 0, "handle offset");
 _Static_assert(offsetof(ferrompi_comm_info, rank) == 8, "rank offset");
 _Static_assert(offsetof(ferrompi_comm_info, size) == 12, "size offset");
+#endif
 
 /* ferrompi_comm_world and the constructors below (dup, split, split_type,
  * create, create_group, create_from_group) write their ferrompi_comm_info
@@ -152,8 +155,8 @@ _Static_assert(offsetof(ferrompi_comm_info, size) == 12, "size offset");
  * communicator is not freed: MPI_Comm_free is collective, and freeing it on
  * this rank alone can hang or mismatch collectives. */
 
-/* MPI_COMM_WORLD. Legal while MPI is being initialized, before any other call
- * is admitted from another thread. */
+/* MPI_COMM_WORLD. Called once, after ferrompi_init_thread returns and before
+ * the Rust lifecycle guard admits any other thread. */
 int ferrompi_comm_world(ferrompi_comm_info* out);
 
 int ferrompi_comm_dup(int64_t comm, ferrompi_comm_info* newcomm);
@@ -172,19 +175,19 @@ int ferrompi_comm_split_type(int64_t comm, int32_t split_type, int32_t key, ferr
  * Create a sub-communicator from a parent communicator and a group (MPI_Comm_create).
  * Collective over comm_handle: every rank in comm_handle must call, even ranks
  * not in group_handle. Ranks not in group_handle receive
- * newcomm_handle->handle = FERROMPI_HANDLE_NULL.
+ * out->handle = FERROMPI_HANDLE_NULL.
  * Returns FERROMPI_ERR_GROUP_NOT_IN_COMM, before the MPI call, when group_handle
  * has a member that is not in comm_handle.
  */
 int ferrompi_comm_create(int64_t comm_handle,
                          int32_t group_handle,
-                         ferrompi_comm_info* newcomm_handle);
+                         ferrompi_comm_info* out);
 
 /**
  * Create a sub-communicator from a parent communicator and a group
  * (MPI_Comm_create_group). Collective over group_handle only: its members
  * call with the same group and tag. For a rank not in group_handle the call
- * is local and newcomm_handle->handle is FERROMPI_HANDLE_NULL. A tag below 0
+ * is local and out->handle is FERROMPI_HANDLE_NULL. A tag below 0
  * or above MPI_TAG_UB returns MPI_ERR_TAG on every rank, one not in
  * group_handle included.
  * Returns FERROMPI_ERR_GROUP_NOT_IN_COMM, before the MPI call, when group_handle
@@ -193,21 +196,21 @@ int ferrompi_comm_create(int64_t comm_handle,
 int ferrompi_comm_create_group(int64_t comm_handle,
                                int32_t group_handle,
                                int32_t tag,
-                               ferrompi_comm_info* newcomm_handle);
+                               ferrompi_comm_info* out);
 
 /**
  * Create a communicator from a group without a parent communicator
  * (MPI_Comm_create_from_group, MPI 4.0, or Open MPI 5). Collective only over the processes
  * sharing the same group and stringtag, not over an existing communicator.
  * For the empty group, and for a caller that is not in group_handle, the call
- * is local: it makes no MPI call and newcomm_handle->handle is
+ * is local: it makes no MPI call and out->handle is
  * FERROMPI_HANDLE_NULL.
  * Returns FERROMPI_ERR_NOT_SUPPORTED when built against a library without
  * MPI_Comm_create_from_group.
  */
 int ferrompi_comm_create_from_group(int32_t group_handle,
                                     const char* stringtag,
-                                    ferrompi_comm_info* newcomm_handle);
+                                    ferrompi_comm_info* out);
 
 /**
  * The most bytes the stringtag of ferrompi_comm_create_from_group may take,

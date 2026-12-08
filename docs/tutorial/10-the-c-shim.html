@@ -183,7 +183,8 @@ _Static_assert(offsetof(ferrompi_status, error) == 16, "ferrompi_status.error of
 <p>The second struct is a communicator by value, with this process’s rank and
 size in it, so that <code>Communicator::rank</code> and
 <code>Communicator::size</code> never call MPI. The header declares it and
-asserts its layout in the same place:</p>
+asserts its layout in the same place, for C only, because C++ has no
+<code>_Static_assert</code>:</p>
 
 <pre data-lang="c" data-source="csrc/ferrompi.h"><code>/* A communicator by value, with this process's rank and size in it, as the
  * calls below write it. handle is the MPI_Comm in an int64_t, or
@@ -195,10 +196,13 @@ typedef struct {
     int32_t size;
 } ferrompi_comm_info;
 
+/* _Static_assert is not C++; the shim's C build still checks the layout. */
+#ifndef __cplusplus
 _Static_assert(sizeof(ferrompi_comm_info) == 16, "ferrompi_comm_info size");
 _Static_assert(offsetof(ferrompi_comm_info, handle) == 0, "handle offset");
 _Static_assert(offsetof(ferrompi_comm_info, rank) == 8, "rank offset");
-_Static_assert(offsetof(ferrompi_comm_info, size) == 12, "size offset");</code></pre>
+_Static_assert(offsetof(ferrompi_comm_info, size) == 12, "size offset");
+#endif</code></pre>
 
 <p>and <code>src/ffi.rs</code> declares and asserts it again:</p>
 
@@ -207,11 +211,24 @@ _Static_assert(offsetof(ferrompi_comm_info, size) == 12, "size offset");</code><
 /// `int64_t`, or `NULL_HANDLE` (with rank and size 0) when MPI gave this
 /// process no communicator.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct FerrompiComm {
     pub handle: int64_t,
     pub rank: int32_t,
     pub size: int32_t,
+}
+
+/// What an out-parameter holds until a shim writes it: the null handle, with a
+/// rank and size no communicator has, so a call that returns success without
+/// writing gives no communicator rather than handle 0.
+impl Default for FerrompiComm {
+    fn default() -&gt; Self {
+        FerrompiComm {
+            handle: NULL_HANDLE,
+            rank: -1,
+            size: -1,
+        }
+    }
 }
 
 const _: () = assert!(std::mem::size_of::&lt;FerrompiComm&gt;() == 16);
@@ -869,13 +886,13 @@ C layer turns it into −1 on the way out, as the count of a status and a rank
 that <code>translate_ranks</code> cannot find, and −1 into it on the way in,
 as the colour of a split:</p>
 
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_comm_split(int64_t comm_handle, int32_t color, int32_t key, ferrompi_comm_info* newcomm_handle) {
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_comm_split(int64_t comm_handle, int32_t color, int32_t key, ferrompi_comm_info* newcomm) {
     MPI_Comm comm = comm_in(comm_handle);
     int mpi_color = (color == -1) ? MPI_UNDEFINED : color;
-    MPI_Comm newcomm;
-    int ret = MPI_Comm_split(comm, mpi_color, key, &amp;newcomm);
+    MPI_Comm new_comm;
+    int ret = MPI_Comm_split(comm, mpi_color, key, &amp;new_comm);
     if (ret != MPI_SUCCESS) return ret;
-    return store_comm(newcomm, newcomm_handle);
+    return store_comm(new_comm, newcomm);
 }</code></pre>
 
 <p>Rust turns the null handle into <code>None</code>, so

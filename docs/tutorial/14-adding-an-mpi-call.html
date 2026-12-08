@@ -187,7 +187,7 @@ other functions that create a communicator:</p>
  * Create a sub-communicator from a parent communicator and a group
  * (MPI_Comm_create_group). Collective over group_handle only: its members
  * call with the same group and tag. For a rank not in group_handle the call
- * is local and newcomm_handle-&gt;handle is FERROMPI_HANDLE_NULL. A tag below 0
+ * is local and out-&gt;handle is FERROMPI_HANDLE_NULL. A tag below 0
  * or above MPI_TAG_UB returns MPI_ERR_TAG on every rank, one not in
  * group_handle included.
  * Returns FERROMPI_ERR_GROUP_NOT_IN_COMM, before the MPI call, when group_handle
@@ -196,7 +196,7 @@ other functions that create a communicator:</p>
 int ferrompi_comm_create_group(int64_t comm_handle,
                                int32_t group_handle,
                                int32_t tag,
-                               ferrompi_comm_info* newcomm_handle);</code></pre>
+                               ferrompi_comm_info* out);</code></pre>
 
 <p>It keeps the header’s rules
 (<a href="10-the-c-shim.html#the-contract">chapter 10</a>): a communicator
@@ -217,7 +217,7 @@ that comes after it:</p>
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_comm_create_group(int64_t comm_h,
                                int32_t group_h,
                                int32_t tag,
-                               ferrompi_comm_info* out_h) {
+                               ferrompi_comm_info* out) {
     MPI_Comm parent = comm_in(comm_h);
     MPI_Group g = get_group(group_h);
     if (parent == MPI_COMM_NULL || g == MPI_GROUP_NULL) return MPI_ERR_ARG;
@@ -227,7 +227,7 @@ that comes after it:</p>
     MPI_Comm new_comm = MPI_COMM_NULL;
     int ret = MPI_Comm_create_group(parent, g, tag, &amp;new_comm);
     if (ret != MPI_SUCCESS) return ret;
-    return store_comm(new_comm, out_h);
+    return store_comm(new_comm, out);
 }</code></pre>
 
 <p>It turns the two handles into MPI objects: <code>comm_in</code> rebuilds the
@@ -269,7 +269,7 @@ calling MPI:</p>
          * 6.0.0rc4). The tag is checked as MPI checks it for a member. */
         int tag_ret = check_tag_bound(tag);
         if (tag_ret != MPI_SUCCESS) return tag_ret;
-        return store_comm(MPI_COMM_NULL, out_h);
+        return store_comm(MPI_COMM_NULL, out);
     }</code></pre>
 
 <p>Answering it here keeps the call away from two defects: in MPICH 5.0.x the
@@ -766,11 +766,11 @@ for an unsupported call, and Rust maps it to
 
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_comm_create_from_group(int32_t group_h,
                                     const char* stringtag,
-                                    ferrompi_comm_info* out_h) {
+                                    ferrompi_comm_info* out) {
 #ifdef FERROMPI_HAVE_MPI4_COLLECTIVES
     /* ... */
 #else
-    (void)group_h; (void)stringtag; (void)out_h;
+    (void)group_h; (void)stringtag; (void)out;
     return FERROMPI_ERR_NOT_SUPPORTED;  /* needs MPI 4.0, or Open MPI 5 */
 #endif
 }</code></pre>

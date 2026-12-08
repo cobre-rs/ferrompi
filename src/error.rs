@@ -350,6 +350,17 @@ pub enum Error {
     },
 
     /// MPI error with class, code, descriptive message, and optional operation name.
+    ///
+    /// A communicator constructor ([`duplicate`](crate::Communicator::duplicate),
+    /// [`split`](crate::Communicator::split),
+    /// [`split_type`](crate::Communicator::split_type),
+    /// [`create`](crate::Communicator::create),
+    /// [`create_group`](crate::Communicator::create_group) or
+    /// [`Mpi::create_from_group`](crate::Mpi::create_from_group)) can return this
+    /// error after its collective call succeeded, when installing the error
+    /// handler on the new communicator or reading its rank or size then fails:
+    /// this rank leaks the communicator, and the caller must not retry the
+    /// collective, because peers whose call succeeded hold theirs.
     #[error("{}", fmt_mpi(.class, .code, .message, .operation))]
     #[non_exhaustive]
     Mpi {

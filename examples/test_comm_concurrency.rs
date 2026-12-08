@@ -94,6 +94,22 @@ fn main() {
         collected.len()
     );
 
+    // A duplicate has the rank and size of the communicator it copies, and a
+    // rank inside it.
+    for dup in collected.iter() {
+        assert!(
+            (0..dup.size()).contains(&dup.rank()),
+            "duplicate rank {} is outside 0..{}",
+            dup.rank(),
+            dup.size()
+        );
+        assert_eq!(
+            (dup.rank(), dup.size()),
+            (world.rank(), world.size()),
+            "a duplicate must keep the rank and size of its parent"
+        );
+    }
+
     // Release the lock. The communicators are freed when `comms` drops at the
     // end of `main`.
     drop(collected);

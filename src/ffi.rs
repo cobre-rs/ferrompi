@@ -37,11 +37,24 @@ const _: () = assert!(std::mem::offset_of!(FerrompiStatus, error) == 16);
 /// `int64_t`, or `NULL_HANDLE` (with rank and size 0) when MPI gave this
 /// process no communicator.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct FerrompiComm {
     pub handle: int64_t,
     pub rank: int32_t,
     pub size: int32_t,
+}
+
+/// What an out-parameter holds until a shim writes it: the null handle, with a
+/// rank and size no communicator has, so a call that returns success without
+/// writing gives no communicator rather than handle 0.
+impl Default for FerrompiComm {
+    fn default() -> Self {
+        FerrompiComm {
+            handle: NULL_HANDLE,
+            rank: -1,
+            size: -1,
+        }
+    }
 }
 
 const _: () = assert!(std::mem::size_of::<FerrompiComm>() == 16);
