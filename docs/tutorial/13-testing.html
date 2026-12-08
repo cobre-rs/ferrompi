@@ -132,7 +132,7 @@ need:</p>
   <tbody>
     <tr><td>Unit tests</td><td><code>cargo test --lib --features slurm,rma</code></td><td>213, or 184 without the features</td><td>one, tests on threads</td><td>never started</td></tr>
     <tr><td>The singleton</td><td><code>cargo test --lib -- --ignored</code></td><td>1</td><td>one</td><td>started once, in a world of one</td></tr>
-    <tr><td>Doctests</td><td><code>cargo test --doc --all-features</code></td><td>320, of which 70 must fail to compile</td><td>one per doctest that runs</td><td>never started</td></tr>
+    <tr><td>Doctests</td><td><code>cargo test --doc --all-features</code></td><td>322, of which 72 must fail to compile</td><td>one per doctest that runs</td><td>never started</td></tr>
     <tr><td>MPI tests</td><td><code>tests/run_mpi_tests.sh</code></td><td>122 examples: 103 tests and 19 programs</td><td>a job of <code>np</code> processes per run</td><td>started once in each process</td></tr>
     <tr><td>The tools’ own tests</td><td><code>tests/runner_selftest.sh</code>, <code>tests/build_probe.sh</code></td><td>77 runner cases, and the build script’s cases</td><td>shell</td><td>none, or a build of <code>hello_world</code></td></tr>
   </tbody>
@@ -275,13 +275,13 @@ to run the two commands apart and never pass
 <h2 id="doctests">Doctests that must not compile</h2>
 
 <p>rustdoc builds every Rust code block in the API documentation as a
-program of its own. Of the 320, 220 are marked <code>no_run</code>: they are compiled and
+program of its own. Of the 322, 220 are marked <code>no_run</code>: they are compiled and
 never run, since running one would start MPI, and most need more than one
 process. Five run, and none of them starts MPI. 25 are ignored, all in the
 design records and guides that <code>src/doc.rs</code> pulls into the
 documentation.</p>
 
-<p>The other 70 are marked <code>compile_fail</code>. Each is a program that
+<p>The other 72 are marked <code>compile_fail</code>. Each is a program that
 must not compile, because the type system is what keeps it from being unsafe.
 They test the claims of chapters 11 and 12, such as a request that cannot
 leave its scope:</p>
@@ -304,7 +304,7 @@ leave its scope:</p>
 /// ```</code></pre>
 
 <p>A <code>compile_fail</code> doctest passes on any compile error, a typo
-included, so 67 of the 70 also name the error they expect:</p>
+included, so 69 of the 72 also name the error they expect:</p>
 
 <div class="table-scroll">
 <table>
@@ -312,8 +312,8 @@ included, so 67 of the 70 also name the error they expect:</p>
   <tbody>
     <tr><td>a borrow that MPI’s use of a buffer needs, broken</td><td>E0499, E0500, E0502, E0503, E0505, E0521, E0597</td><td>31</td><td>reading a window inside the epoch that exposes it (E0503)</td></tr>
     <tr><td>a trait bound that does not hold</td><td>E0277</td><td>12</td><td>a request moved to another thread</td></tr>
-    <tr><td>a method that the type does not have</td><td>E0599</td><td>14</td><td><code>MAX_LOC</code> on a primitive type</td></tr>
-    <tr><td>a value used after it was moved</td><td>E0382</td><td>8</td><td>a matched message received twice</td></tr>
+    <tr><td>a method that the type does not have</td><td>E0599</td><td>15</td><td><code>MAX_LOC</code> on a primitive type</td></tr>
+    <tr><td>a value used after it was moved</td><td>E0382</td><td>9</td><td>a matched message received twice</td></tr>
     <tr><td>a name that is not public</td><td>E0432</td><td>1</td><td>the datatype tag the C layer dispatches on</td></tr>
     <tr><td>a type that does not match</td><td>E0308</td><td>1</td><td>a borrowed buffer lent to <code>Win::create</code></td></tr>
   </tbody>
@@ -898,7 +898,7 @@ MPI_NP_LIST="2 3 4" ./tests/run_mpi_tests.sh rma</code></pre>
   <li>The one test that starts MPI is ignored and runs alone with
   <code>cargo test --lib -- --ignored</code>. Run with the other tests in one
   process, it makes them pass or fail by timing.</li>
-  <li>70 doctests must fail to compile, and 67 name their error. Stable
+  <li>72 doctests must fail to compile, and 69 name their error. Stable
   rustdoc ignores the code, so CI runs them again on a dated nightly.</li>
   <li>MPI tests are examples with a directive. <code>common::check</code>
   takes the <code>Min</code> of every process’s verdict, so every process

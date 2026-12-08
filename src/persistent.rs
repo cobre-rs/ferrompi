@@ -229,6 +229,29 @@ pub(crate) fn vec_buf_mut<T: MpiDatatype>(v: &mut Vec<T>) -> (*mut c_void, i64, 
 /// - A request MPI freed during a failed wait or test holds the null handle,
 ///   and the drop frees nothing: Open MPI 4.1 and 5.0 free a failed persistent
 ///   request, Open MPI 6 leaves it inactive.
+///
+/// Only that drop frees the MPI request, so nothing may copy the request: a
+/// copy would free it a second time.
+///
+/// ```compile_fail,E0599
+/// # fn f(world: &ferrompi::Communicator) -> ferrompi::Result<()> {
+/// let p = world.recv_init(vec![0u64; 4], 1, 9)?;
+/// let _q = p.clone();
+/// # Ok(())
+/// # }
+/// ```
+///
+/// `into_buffer` consumes the request, so a request whose buffer was taken back
+/// cannot be started:
+///
+/// ```compile_fail,E0382
+/// # fn f(world: &ferrompi::Communicator) -> ferrompi::Result<()> {
+/// let mut p = world.recv_init(vec![0u64; 4], 1, 9)?;
+/// let _buf = p.into_buffer()?;
+/// p.start()?;
+/// # Ok(())
+/// # }
+/// ```
 pub struct PersistentRequest<T> {
     handle: i64,
     /// The datatype of a `recv_init` request's receive, the null handle for

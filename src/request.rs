@@ -432,6 +432,17 @@ impl Request<'_> {
     /// class and code. When the MPI library reports which request failed
     /// (MPICH and Open MPI do), the message also ends with `(request N)`,
     /// `N` being its index in `requests`.
+    ///
+    /// # Portability
+    ///
+    /// On Open MPI, when `requests` holds more than one failed request, this
+    /// call may complete the failed requests it does not report as well, and
+    /// their errors are lost: the next [`test`](Request::test) on such a request
+    /// returns `Ok` with no error. This was run on Open MPI 5.0.7 and read in the
+    /// source of 4.1. MPICH leaves them pending and reports each error on a later
+    /// call. Use [`wait_some`](Request::wait_some),
+    /// [`test_some`](Request::test_some) or [`wait_all`](Request::wait_all) when
+    /// every error matters.
     pub fn wait_any(requests: &mut [Request<'_>]) -> Result<Option<(usize, Status)>> {
         if requests.is_empty() {
             return Ok(None);
@@ -561,6 +572,17 @@ impl Request<'_> {
     /// class and code. When the MPI library reports which request failed
     /// (MPICH and Open MPI do), the message also ends with `(request N)`,
     /// `N` being its index in `requests`.
+    ///
+    /// # Portability
+    ///
+    /// On Open MPI, when `requests` holds more than one failed request, this
+    /// call may complete the failed requests it does not report as well, and
+    /// their errors are lost: the next [`test`](Request::test) on such a request
+    /// returns `Ok` with no error. This was run on Open MPI 5.0.7 and read in the
+    /// source of 4.1. MPICH leaves them pending and reports each error on a later
+    /// call. Use [`wait_some`](Request::wait_some),
+    /// [`test_some`](Request::test_some) or [`wait_all`](Request::wait_all) when
+    /// every error matters.
     pub fn test_any(requests: &mut [Request<'_>]) -> Result<Option<(usize, Status)>> {
         if requests.is_empty() {
             return Ok(None);
@@ -801,6 +823,7 @@ pub(crate) mod tests {
         some_results, with_handles, with_index_buf, Request, RequestKind, HANDLE_STACK_CAP,
     };
     use crate::error::Error;
+    use crate::ffi;
     use crate::ffi::FerrompiStatus;
     use crate::scope::Registry;
     use crate::status::{Source, Status, Tag};
@@ -986,6 +1009,18 @@ pub(crate) mod tests {
         assert_cancel_not_supported(RequestKind::Rma);
     }
 
+    fn spin(what: &str, mut done: impl FnMut() -> bool) {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        while !done() {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "{what} did not complete"
+            );
+        }
+    }
+
     /// Called by the one test that initializes MPI, in a world of one process.
     /// Whichever call completed a request, the request then reports itself
     /// completed and a `test` on it returns at once, so a completed request's
@@ -994,20 +1029,9 @@ pub(crate) mod tests {
     /// by the scope.
     pub(crate) fn completed_requests_report_completed(world: &Communicator) {
         use crate::MpiErrorClass;
-        use std::time::{Duration, Instant};
 
         const N: usize = 3;
         let me = world.rank();
-
-        fn spin(what: &str, mut done: impl FnMut() -> bool) {
-            let start = Instant::now();
-            while !done() {
-                assert!(
-                    start.elapsed() < Duration::from_secs(30),
-                    "{what} did not complete"
-                );
-            }
-        }
 
         // Posts N receives and N sends of one `i32` to this rank, lets `drive`
         // complete them, and checks every request `drive` left in the vector.
@@ -1135,6 +1159,140 @@ pub(crate) mod tests {
             Ok(())
         })
         .expect("truncation scope failed");
+    }
+
+    /// Called by the one test that initializes MPI, in a world of one process.
+    /// Two receives that overflow their buffers are complete in MPI, and
+    /// `ferrompi_testany` and `ferrompi_waitany` run over both. Open MPI frees
+    /// every failed request of the array, not only the one the call reports, so
+    /// the shim must write each request MPI freed back as completed, or the
+    /// caller keeps a value MPI freed and hands it back to MPI. MPICH frees only
+    /// the request it reports and leaves the other one pending, so the assertion
+    /// holds there with nothing to see: it can fail on Open MPI only.
+    pub(crate) fn any_calls_mark_a_request_mpi_freed_unreported_as_done(world: &Communicator) {
+        use crate::datatype::{buf, buf_mut};
+        use crate::MpiErrorClass;
+
+        let me = world.rank();
+        let truncate = |ret: i32| {
+            matches!(
+                Error::from_code(ret),
+                Error::Mpi {
+                    class: MpiErrorClass::Truncate,
+                    ..
+                }
+            )
+        };
+
+        for call in ["testany", "waitany"] {
+            let sent = [[1i32, 2], [3, 4]];
+            let mut got = [[0i32; 1]; 2];
+            let mut sends = [ffi::NULL_HANDLE; 2];
+            let mut recvs = [ffi::NULL_HANDLE; 2];
+            let mut recv_types = [ffi::NULL_HANDLE; 2];
+            for tag in 0..2 {
+                let (p, n, dt) = buf(&sent[tag]);
+                // SAFETY: p is valid for reading n elements of sent[tag], which
+                // outlives the send: it is waited below, before this iteration
+                // of the outer loop ends. The request is a valid out-parameter.
+                let ret = unsafe {
+                    ffi::ferrompi_isend(p, n, dt, me, tag as i32, world.handle, &mut sends[tag])
+                };
+                Error::check_with_op(ret, "isend").expect("isend failed");
+                let (p, n, dt) = buf_mut(&mut got[tag]);
+                // SAFETY: p is valid for writing n elements of got[tag], which
+                // outlives the receive: the call under test or the wait below
+                // completes it before this iteration of the outer loop ends, and
+                // nothing else touches got. The request and the receive type are
+                // valid out-parameters.
+                let ret = unsafe {
+                    ffi::ferrompi_irecv(
+                        p,
+                        n,
+                        dt,
+                        me,
+                        tag as i32,
+                        world.handle,
+                        &mut recvs[tag],
+                        &mut recv_types[tag],
+                    )
+                };
+                Error::check_with_op(ret, "irecv").expect("irecv failed");
+            }
+
+            // The status probe frees nothing. MPICH returns the overflow from
+            // it and leaves flag alone; Open MPI returns success with flag set.
+            for recv in recvs {
+                spin("an overflowing receive", || {
+                    let mut flag = 0;
+                    // SAFETY: recv is a request posted above and not yet freed,
+                    // and flag is a valid out-parameter.
+                    let ret = unsafe { ffi::ferrompi_request_get_status(recv, &mut flag) };
+                    assert!(ret == 0 || truncate(ret), "get_status returned {ret}");
+                    ret != 0 || flag != 0
+                });
+            }
+            for send in &mut sends {
+                // SAFETY: send is a request posted above and not yet freed; the
+                // null status is allowed.
+                let ret =
+                    unsafe { ffi::ferrompi_wait(send, ffi::NULL_HANDLE, std::ptr::null_mut()) };
+                Error::check_with_op(ret, "wait").expect("wait of a send failed");
+            }
+
+            let before = recvs;
+            let mut done = [0u8; 2];
+            let mut index = 0;
+            let mut flag = 0;
+            let mut status = FerrompiStatus::default();
+            let ret = if call == "testany" {
+                // SAFETY: recvs, recv_types and done each hold the two entries
+                // the count names; index, flag and status are valid out-parameters.
+                unsafe {
+                    ffi::ferrompi_testany(
+                        2,
+                        recvs.as_mut_ptr(),
+                        recv_types.as_ptr(),
+                        &mut index,
+                        &mut flag,
+                        done.as_mut_ptr(),
+                        &mut status,
+                    )
+                }
+            } else {
+                // SAFETY: as for testany, without flag.
+                unsafe {
+                    ffi::ferrompi_waitany(
+                        2,
+                        recvs.as_mut_ptr(),
+                        recv_types.as_ptr(),
+                        &mut index,
+                        done.as_mut_ptr(),
+                        &mut status,
+                    )
+                }
+            };
+            assert_ne!(ret, 0, "{call}: two overflowing receives reported success");
+            for i in 0..2 {
+                if before[i] != ffi::NULL_HANDLE && recvs[i] == ffi::NULL_HANDLE {
+                    assert_eq!(
+                        done[i], 1,
+                        "{call}: request {i} was freed by MPI but is written back as not completed"
+                    );
+                }
+            }
+
+            for i in 0..2 {
+                if recvs[i] != ffi::NULL_HANDLE {
+                    // SAFETY: recvs[i] is a request posted above that MPI did
+                    // not free; the null status is allowed.
+                    let ret = unsafe {
+                        ffi::ferrompi_wait(&mut recvs[i], recv_types[i], std::ptr::null_mut())
+                    };
+                    assert!(truncate(ret), "{call}: wait of request {i} returned {ret}");
+                }
+            }
+        }
     }
 
     /// Called by the one test that initializes MPI. An `rput` request the

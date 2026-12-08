@@ -1175,6 +1175,7 @@ mod tests {
         drop(many);
 
         crate::request::tests::completed_requests_report_completed(&world);
+        crate::request::tests::any_calls_mark_a_request_mpi_freed_unreported_as_done(&world);
 
         #[cfg(feature = "rma")]
         {
