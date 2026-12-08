@@ -812,12 +812,10 @@ impl Drop for Mpi {
         // Finalizing for the rest of the process and MPI stays initialized.
         // Otherwise rt::end_finalize() stores Finalized, waits for the
         // completion calls admitted meanwhile, and only then does
-        // ferrompi_finalize run, so a handle whose drop is nested inside the
-        // finalize sweep (a closure captured by a request/op that the sweep
-        // drops) observes Finalized and makes no MPI call. begin_finalize
-        // returns false for a stub Mpi built without init (Uninit) and for a
-        // second call on an already-finalized state, so this runs
-        // ferrompi_finalize at most once.
+        // ferrompi_finalize run, so a handle dropped from then on observes
+        // Finalized and makes no MPI call. begin_finalize returns false for a
+        // stub Mpi built without init (Uninit) and for a second call on an
+        // already-finalized state, so this runs ferrompi_finalize at most once.
         if !rt::begin_finalize() {
             return;
         }

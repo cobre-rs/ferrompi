@@ -31,7 +31,8 @@
 //! two failed persistent requests alive (never dropped) and drops `Mpi` while
 //! both are still alive. `MPI_Finalize` must run: the runner fails the example
 //! if it prints the skip marker, which it does when a request still holds its
-//! token. The sweep then frees both.
+//! token. ferrompi frees neither request: their own drops, after `Mpi`'s, make no
+//! MPI call.
 //!
 //! Run with: mpiexec -n 2 ./target/debug/examples/test_persistent_error
 // mpi-test: np=2 valgrind

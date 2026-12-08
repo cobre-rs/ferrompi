@@ -196,7 +196,7 @@ over one process is still a call to the library:</p>
 
 <pre class="output"><code>Thread 1 "one_call" hit Breakpoint 1, 0x… in PMPI_Allreduce () from $PREFIX/lib/libmpi.so.12
 #0  0x… in PMPI_Allreduce () from $PREFIX/lib/libmpi.so.12
-#1  0x… in ferrompi_allreduce (sendbuf=0x…, recvbuf=0x…, count=4, datatype_tag=1, op=0, user_op=-1, comm_handle=1140850688) at csrc/ferrompi.c:1140
+#1  0x… in ferrompi_allreduce (sendbuf=0x…, recvbuf=0x…, count=4, datatype_tag=1, op=0, user_op=-1, comm_handle=1140850688) at csrc/ferrompi.c:1127
 #2  0x… in ferrompi::ffi::ferrompi_allreduce (sendbuf=0x…, recvbuf=0x…, count=4, datatype_tag=1, op=0, user_op=-1, comm=1140850688) at …/ferrompi/src/ffi.rs:262
 #3  ferrompi::comm::Communicator::allreduce&lt;f64, ferrompi::op::ReduceOp&gt; (self=0x…, send=..., recv=..., op=ferrompi::op::ReduceOp::Sum) at …/ferrompi/src/comm/blocking.rs:281
 #4  0x… in one_call::main () at examples/one_call.rs:11</code></pre>
@@ -946,7 +946,7 @@ search finds them all:</p>
 
 <pre data-lang="bash"><code>git grep -n 'ferrompi_barrier\b' -- src csrc</code></pre>
 
-<pre class="output"><code>csrc/ferrompi.c:618:int ferrompi_barrier(int64_t comm_handle) {
+<pre class="output"><code>csrc/ferrompi.c:605:int ferrompi_barrier(int64_t comm_handle) {
 csrc/ferrompi.h:228:int ferrompi_barrier(int64_t comm);
 src/comm/blocking.rs:27:        // ferrompi_barrier delegates to MPI_Barrier which requires no buffers; only a
 src/comm/blocking.rs:29:        let ret = unsafe { ffi::ferrompi_barrier(self.handle) };

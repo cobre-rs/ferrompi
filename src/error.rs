@@ -52,11 +52,12 @@ pub(crate) const FERROMPI_ERR_FINALIZED: i32 = -7101;
 pub(crate) const FERROMPI_ERR_THREAD_LEVEL: i32 = -7102;
 pub(crate) const FERROMPI_ERR_NOT_INITIALIZED: i32 = -7103;
 
-/// Identifies which internal ferrompi handle table was exhausted in an
+/// Identifies which fixed-capacity resource of ferrompi was exhausted in an
 /// [`Error::ResourceExhausted`].
 ///
-/// Each variant corresponds to a fixed-size table of ferrompi. The `Display`
-/// form is the lowercase resource noun used in the error message.
+/// Each variant names a fixed number of slots that ferrompi itself owns; none
+/// is a table of MPI handles, which ferrompi does not keep. The `Display` form
+/// is the lowercase resource noun used in the error message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 #[non_exhaustive]
 pub enum ResourceKind {
@@ -372,16 +373,18 @@ pub enum Error {
     #[error("Operation not supported: {0}")]
     NotSupported(String),
 
-    /// An internal ferrompi handle table is full (too many concurrently live
-    /// operations).
+    /// A fixed-capacity resource of ferrompi is exhausted. For
+    /// [`ResourceKind::Operation`] it is the 16 user-op slots, all taken by
+    /// concurrently live [`UserOp`](crate::UserOp)s. It is not a table of MPI
+    /// handles, which ferrompi does not keep.
     ///
     /// Distinct from a genuine MPI fault ([`Error::Mpi`] with class
     /// `ERR_OTHER`) so a long-running caller can recognize an internal cap,
-    /// release handles, back off, or retry rather than treating it as fatal.
+    /// drop a `UserOp`, back off, or retry rather than treating it as fatal.
     #[error("ferrompi {resource} table is full")]
     #[non_exhaustive]
     ResourceExhausted {
-        /// Which internal handle table overflowed.
+        /// Which fixed-capacity resource ran out.
         resource: ResourceKind,
     },
 

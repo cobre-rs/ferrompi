@@ -485,9 +485,10 @@ pub(crate) fn open_handle_tokens(n: usize) -> std::result::Result<HandleTokens, 
 ///   cause a skip that was not needed, never a missed one. So can a start or a
 ///   probe the guarded call refuses after the open succeeded, and a probe that
 ///   failed or matched nothing, each of which gives the count back after its
-///   call returned, and a `wait`, a `test`, an `mrecv` or the discard of a
-///   dropped message racing `Mpi::drop`, which releases its token after its own
-///   call returned.
+///   call returned, and a `wait`, a `test`, a `PersistentRequest::wait_all`, an
+///   `mrecv` or the discard of a dropped message racing `Mpi::drop`, which
+///   releases its token after its own call returned (`wait_all` releases its
+///   tokens in one batch, after `MPI_Waitall` returned).
 /// - Every write to a shard is a read-modify-write, so each Release decrement
 ///   heads a release sequence holding all later writes, whichever thread made
 ///   them. A load that sees a shard without a request's count read that

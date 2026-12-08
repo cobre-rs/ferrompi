@@ -9,7 +9,6 @@
 
 #include <string.h>
 #include <stdlib.h>
-#include <stdatomic.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -122,7 +121,7 @@ static inline int64_t op_out(MPI_Op o) {
 }
 
 /* ============================================================
- * Internal State and Handle Management
+ * Internal State and Translation Helpers
  * ============================================================ */
 
 // Element count at or below which the batch wait/test/start helpers
@@ -194,20 +193,6 @@ static int group_calls_overlap;
 // Number of user-op trampolines, hence of concurrent user-defined MPI_Op
 // objects. src/op.rs mirrors it as MAX_OPS and owns which of the slots is taken.
 #define MAX_OPS 16
-
-// Initialization guard.  CAS-based: a later call, which can follow only a
-// failed MPI_Init_thread, returns.  No table is left to initialise: every
-// handle crosses by value, and the user-op slots are Rust's.
-static atomic_int tables_initialized;
-
-static void init_tables(void) {
-    int expected = 0;
-    if (!atomic_compare_exchange_strong_explicit(
-            &tables_initialized, &expected, 1,
-            memory_order_acq_rel, memory_order_acquire)) {
-        return;  /* another thread already initialized */
-    }
-}
 
 #if defined(MPIX_ERR_PROC_FAILED_PENDING)
 #define FERROMPI_PROC_FAILED_PENDING MPIX_ERR_PROC_FAILED_PENDING
@@ -344,7 +329,6 @@ static void install_errors_return_win(MPI_Win win) {
  * ============================================================ */
 
 int ferrompi_init_thread(int required, int* provided) {
-    init_tables();
     int mpi_required;
     switch (required) {
         case 0: mpi_required = MPI_THREAD_SINGLE; break;
@@ -390,6 +374,8 @@ int ferrompi_init_thread(int required, int* provided) {
 }
 
 int ferrompi_finalize(void) {
+    // The shim frees nothing: an object still alive is left to MPI_Finalize,
+    // which MPI-4.1 section 11.2.2 does not require to free it.
     return MPI_Finalize();
 }
 
@@ -3076,9 +3062,9 @@ int ferrompi_request_free(int64_t request) {
 }
 
 int ferrompi_request_get_status(int64_t request, int32_t* flag) {
-    int f;
+    int f = 0;
     int ret = MPI_Request_get_status(request_in(request), &f, MPI_STATUS_IGNORE);
-    *flag = (int32_t)f;
+    if (ret == MPI_SUCCESS) *flag = (int32_t)f;
     return ret;
 }
 

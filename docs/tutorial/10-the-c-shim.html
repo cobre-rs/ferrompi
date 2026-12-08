@@ -898,7 +898,6 @@ back. Chapter 9 showed the switches for the datatype tag and the operation
 code; the thread level is one more:</p>
 
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_init_thread(int required, int* provided) {
-    init_tables();
     int mpi_required;
     switch (required) {
         case 0: mpi_required = MPI_THREAD_SINGLE; break;
@@ -1082,6 +1081,8 @@ only gives the slot back.
 else, because the C layer has no table to empty first:</p>
 
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_finalize(void) {
+    // The shim frees nothing: an object still alive is left to MPI_Finalize,
+    // which MPI-4.1 section 11.2.2 does not require to free it.
     return MPI_Finalize();
 }</code></pre>
 

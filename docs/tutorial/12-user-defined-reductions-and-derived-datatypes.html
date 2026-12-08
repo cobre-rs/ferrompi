@@ -836,6 +836,8 @@ operation still alive when <code>Mpi</code> drops keeps its closure until its
 last holder goes, and that drop makes no MPI call:</p>
 
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_finalize(void) {
+    // The shim frees nothing: an object still alive is left to MPI_Finalize,
+    // which MPI-4.1 section 11.2.2 does not require to free it.
     return MPI_Finalize();
 }</code></pre>
 
