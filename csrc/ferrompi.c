@@ -158,8 +158,10 @@ static inline int64_t win_out(MPI_Win w) {
 //    object with the window and its osc dup. It writes that object only
 //    through atomic refcounts and an idempotent CAS that resolves proc
 //    entries, so no lock is needed.
-//  - The copy MPI_Win_get_group returns never leaves Win::group_access, which
-//    frees it.
+//  - The group handle MPI_Win_get_group returns is not a copy. MPICH and
+//    Open MPI both return another reference to the window's own group
+//    object. The handle never leaves Win::group_access, which frees it, so
+//    no user thread can run a group call on that object.
 //  - Win is !Sync, so two threads never use one window at once. Being !Send
 //    alone would not be enough.
 // MPI_Win_complete blocks, so it cannot take the lock. Any accessor that hands

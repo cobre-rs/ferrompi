@@ -4037,8 +4037,11 @@ impl<T: MpiDatatype> Win<T> {
     /// `MPI_Win_complete` could not hold because it blocks. MPICH 4.2 writes a
     /// group lazily in each of them. That is safe because no other thread
     /// reaches the group they write:
-    /// - The window's group copy never leaves this function: `win_group` owns
-    ///   it and frees it on drop.
+    /// - The group handle `MPI_Win_get_group` returns is not a copy: MPICH and
+    ///   Open MPI both return another reference to the window's own group
+    ///   object. The handle never leaves this function: `win_group` owns it
+    ///   and frees it on drop, so no user thread can run a group call on that
+    ///   object.
     /// - `Win` is `!Sync`, so two threads never use one window at once. Being
     ///   `!Send` alone would not be enough.
     /// - In MPICH the window's communicator is a private duplicate. Open MPI
@@ -4054,7 +4057,7 @@ impl<T: MpiDatatype> Win<T> {
         // a valid out-parameter.
         let ret = unsafe { ffi::ferrompi_win_get_group(self.win_handle, &mut win_group) };
         Error::check_with_op(ret, "win_get_group")?;
-        // The Group owns the duplicate the call made, and frees it.
+        // The Group owns the handle the call returned, and frees it.
         let win_group = Group { handle: win_group };
         let members: Vec<i32> = (0..group.size()?).collect();
         let mut access = vec![false; self.words.len()];
