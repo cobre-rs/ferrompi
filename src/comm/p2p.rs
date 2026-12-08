@@ -138,7 +138,7 @@ impl Communicator {
         let ret =
             unsafe { ffi::ferrompi_isend(p, n, dt, dest, tag, self.handle, &mut request_handle) };
         Error::check_with_op(ret, "isend")?;
-        Ok(s.request(request_handle, RequestKind::PointToPoint))
+        Ok(s.request(request_handle, RequestKind::Send))
     }
 
     /// Nonblocking receive.
@@ -186,14 +186,25 @@ impl Communicator {
         let source = source.into().source_code("source")?;
         let tag = tag.into().tag_code("tag")?;
         let mut request_handle: i64 = 0;
+        let mut recv_type: i64 = ffi::NULL_HANDLE;
         let (p, n, dt) = buf_mut(data);
         // SAFETY: data is borrowed mutably for 's, and the scope completes every request it
         // holds before 's ends, so the buffer outlives the span in which MPI may write it and
         // nothing reads it meanwhile.
-        let ret =
-            unsafe { ffi::ferrompi_irecv(p, n, dt, source, tag, self.handle, &mut request_handle) };
+        let ret = unsafe {
+            ffi::ferrompi_irecv(
+                p,
+                n,
+                dt,
+                source,
+                tag,
+                self.handle,
+                &mut request_handle,
+                &mut recv_type,
+            )
+        };
         Error::check_with_op(ret, "irecv")?;
-        Ok(s.request(request_handle, RequestKind::PointToPoint))
+        Ok(s.recv_request(request_handle, recv_type))
     }
 
     /// Blocking send-receive.
@@ -821,15 +832,25 @@ impl Communicator {
         let source = source.into().source_code("source")?;
         let tag = tag.into().tag_code("tag")?;
         let mut request_handle: i64 = 0;
+        let mut recv_type: i64 = ffi::NULL_HANDLE;
         let (p, n, dt) = vec_buf_mut(&mut data);
         // SAFETY: `p` and `n` describe `data`'s heap allocation, taken from the `Vec` by
         // `vec_buf_mut`. The request built below owns `data` under the ownership invariant
         // documented on `PersistentRequest::new_pair`.
         let ret = unsafe {
-            ffi::ferrompi_recv_init(p, n, dt, source, tag, self.handle, &mut request_handle)
+            ffi::ferrompi_recv_init(
+                p,
+                n,
+                dt,
+                source,
+                tag,
+                self.handle,
+                &mut request_handle,
+                &mut recv_type,
+            )
         };
         Error::check_with_op(ret, "recv_init")?;
-        Ok(PersistentRequest::new(request_handle, data))
+        Ok(PersistentRequest::new_recv(request_handle, recv_type, data))
     }
 
     /// Send a slice of values to another process using a committed custom datatype.
@@ -1061,7 +1082,7 @@ impl Communicator {
             )
         };
         Error::check_with_op(ret, "isend_custom")?;
-        Ok(s.request(request_handle, RequestKind::PointToPoint))
+        Ok(s.request(request_handle, RequestKind::Send))
     }
 
     /// Nonblocking receive using a committed custom datatype.
@@ -1149,6 +1170,6 @@ impl Communicator {
             )
         };
         Error::check_with_op(ret, "irecv_custom")?;
-        Ok(s.request(request_handle, RequestKind::PointToPoint))
+        Ok(s.recv_request(request_handle, datatype.handle))
     }
 }

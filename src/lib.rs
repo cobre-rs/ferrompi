@@ -1034,8 +1034,7 @@ mod tests {
             | MpiErrorClass::Raw(_) => {}
         };
         let _ = |r: ResourceKind| match r {
-            ResourceKind::Request
-            | ResourceKind::Communicator
+            ResourceKind::Communicator
             | ResourceKind::Operation
             | ResourceKind::Window
             | ResourceKind::Group => {}
@@ -1104,12 +1103,12 @@ mod tests {
         );
 
         // A count above INT_MAX is refused before either array is read.
-        let handle: i64 = -1;
+        let mut handle = crate::ffi::NULL_HANDLE;
         let mut done: u8 = 0;
         let mut failed: i64 = -1;
         // SAFETY: the count guard returns before the two arrays are read or written.
         let ret =
-            unsafe { crate::ffi::ferrompi_waitall(i64::MAX, &handle, &mut done, &mut failed) };
+            unsafe { crate::ffi::ferrompi_waitall(i64::MAX, &mut handle, &mut done, &mut failed) };
         assert!(
             matches!(
                 Error::from_code(ret),
@@ -1133,8 +1132,6 @@ mod tests {
             ret != 0 && out == -2,
             "create_from_group(999) returned {ret}, handle {out}"
         );
-
-        crate::request::tests::stale_handle_is_rejected(&world);
 
         // Four threads duplicate the world communicator at once: every handle
         // names its own table slot.

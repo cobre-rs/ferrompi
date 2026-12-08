@@ -370,19 +370,28 @@ impl<'s> Scope<'s, '_> {
     pub(crate) fn request(&'s self, handle: i64, kind: RequestKind) -> Request<'s> {
         self.registry.request(handle, kind)
     }
+
+    #[inline]
+    pub(crate) fn recv_request(&'s self, handle: i64, recv_type: i64) -> Request<'s> {
+        self.registry.recv_request(handle, recv_type)
+    }
 }
 
-/// The handles of a scope's pending requests, one slot each. A slot is a
-/// position: handles are never searched or compared. The `MPI_Request` values
-/// behind two handles can be equal (a send to `MPI_PROC_NULL` returns the same
-/// builtin request every time), which needs no special case.
+/// The handles of a scope's pending requests, one slot each, and for a receive
+/// the datatype it was posted with. A slot is a position: handles are never
+/// searched or compared. The `MPI_Request` values behind two handles can be
+/// equal (a send to `MPI_PROC_NULL` returns the same builtin request every
+/// time), which needs no special case.
 pub(crate) struct Registry {
     /// Written by `register` and read only for a set bit of `used`.
     inline: [Cell<MaybeUninit<i64>>; INLINE],
+    /// Written by `recv_request`, read only for a set bit of `used` whose
+    /// request is a receive.
+    recv_type: [Cell<MaybeUninit<i64>>; INLINE],
     /// Bit `i` set: `inline[i]` is live.
     used: Cell<u64>,
-    /// `-1` marks a free entry.
-    spill: RefCell<Vec<i64>>,
+    /// Handle and receive datatype; the null handle marks a free entry.
+    spill: RefCell<Vec<(i64, i64)>>,
 }
 
 impl Registry {
@@ -390,6 +399,7 @@ impl Registry {
     pub(crate) fn new() -> Self {
         Registry {
             inline: [const { Cell::new(MaybeUninit::uninit()) }; INLINE],
+            recv_type: [const { Cell::new(MaybeUninit::uninit()) }; INLINE],
             used: Cell::new(0),
             spill: RefCell::new(Vec::new()),
         }
@@ -403,6 +413,32 @@ impl Registry {
         Request::scoped(handle, kind, self, slot)
     }
 
+    /// Registers the receive `handle`, posted with datatype `recv_type`, and
+    /// returns the request that completes it through this registry.
+    #[inline]
+    pub(crate) fn recv_request<'s>(&'s self, handle: i64, recv_type: i64) -> Request<'s> {
+        let slot = self.register(handle);
+        if (slot as usize) < INLINE {
+            self.recv_type[slot as usize].set(MaybeUninit::new(recv_type));
+        } else {
+            self.spill.borrow_mut()[slot as usize - INLINE].1 = recv_type;
+        }
+        Request::scoped(handle, RequestKind::Recv, self, slot)
+    }
+
+    /// The datatype the receive in `slot` was posted with. `slot` must be live
+    /// and registered by `recv_request`.
+    pub(crate) fn recv_type(&self, slot: u32) -> i64 {
+        if (slot as usize) < INLINE {
+            // SAFETY: `slot` is the live slot of a receive. `recv_request`
+            // writes the column before it returns the request that names the
+            // slot, and nothing else writes it.
+            unsafe { self.recv_type[slot as usize].get().assume_init() }
+        } else {
+            self.spill.borrow()[slot as usize - INLINE].1
+        }
+    }
+
     fn register(&self, handle: i64) -> u32 {
         let used = self.used.get();
         if used != u64::MAX {
@@ -412,13 +448,16 @@ impl Registry {
             return slot;
         }
         let mut spill = self.spill.borrow_mut();
-        let index = match spill.iter().position(|&entry| entry == -1) {
+        let index = match spill
+            .iter()
+            .position(|&(entry, _)| entry == ffi::NULL_HANDLE)
+        {
             Some(index) => {
-                spill[index] = handle;
+                spill[index] = (handle, ffi::NULL_HANDLE);
                 index
             }
             None => {
-                spill.push(handle);
+                spill.push((handle, ffi::NULL_HANDLE));
                 spill.len() - 1
             }
         };
@@ -429,12 +468,17 @@ impl Registry {
         if (slot as usize) < INLINE {
             self.used.set(self.used.get() & !(1 << slot));
         } else {
-            self.spill.borrow_mut()[slot as usize - INLINE] = -1;
+            self.spill.borrow_mut()[slot as usize - INLINE].0 = ffi::NULL_HANDLE;
         }
     }
 
     fn live(&self) -> usize {
-        let spilled = self.spill.borrow().iter().filter(|&&e| e != -1).count();
+        let spilled = self
+            .spill
+            .borrow()
+            .iter()
+            .filter(|&&(handle, _)| handle != ffi::NULL_HANDLE)
+            .count();
         self.used.get().count_ones() as usize + spilled
     }
 
@@ -453,8 +497,8 @@ impl Registry {
             handles[n] = unsafe { self.inline[slot as usize].get().assume_init() };
             n += 1;
         }
-        for (index, &entry) in self.spill.borrow().iter().enumerate() {
-            if entry != -1 {
+        for (index, &(entry, _)) in self.spill.borrow().iter().enumerate() {
+            if entry != ffi::NULL_HANDLE {
                 slots[n] = (INLINE + index) as u32;
                 handles[n] = entry;
                 n += 1;
@@ -467,13 +511,14 @@ impl Registry {
     fn wait_pass(&self, slots: &mut [u32], handles: &mut [i64], done: &mut [u8]) -> (c_int, bool) {
         self.snapshot(slots, handles);
         let mut failed: i64 = -1;
-        // SAFETY: handles holds one registered request handle per live slot
-        // and done is zeroed and as long, which is the count passed; failed is
-        // a valid output parameter.
+        // SAFETY: handles holds one registered request handle per live slot, a
+        // snapshot the call may write back and this pass discards, and done is
+        // zeroed and as long, which is the count passed; failed is a valid
+        // output parameter.
         let ret = unsafe {
             ffi::ferrompi_waitall(
                 handles.len() as i64,
-                handles.as_ptr(),
+                handles.as_mut_ptr(),
                 done.as_mut_ptr(),
                 &mut failed,
             )
@@ -572,10 +617,12 @@ mod tests {
     fn registry_reuses_released_inline_slots() {
         let registry = Registry::new();
         assert_eq!(registry.register(10), 0);
-        assert_eq!(registry.register(11), 1);
+        let _ = registry.recv_request(11, 41);
+        assert_eq!(registry.recv_type(1), 41);
         assert_eq!(registry.register(12), 2);
         registry.release(1);
-        assert_eq!(registry.register(13), 1);
+        let _ = registry.recv_request(13, 42);
+        assert_eq!(registry.recv_type(1), 42);
         assert_eq!(registry.register(14), 3);
         assert_eq!(registry.live(), 4);
     }
@@ -591,7 +638,8 @@ mod tests {
         assert_eq!(registry.live(), INLINE + 2);
 
         registry.release(INLINE as u32);
-        assert_eq!(registry.register(202), INLINE as u32);
+        let _ = registry.recv_request(202, 302);
+        assert_eq!(registry.recv_type(INLINE as u32), 302);
         registry.release(5);
         assert_eq!(registry.register(203), 5);
         assert_eq!(registry.register(204), INLINE as u32 + 2);
@@ -609,17 +657,18 @@ mod tests {
     #[test]
     fn registry_never_dedupes_equal_handles() {
         let registry = Registry::new();
-        let first = registry.register(7);
-        let second = registry.register(7);
-        assert_ne!(first, second);
+        let _ = registry.recv_request(7, 7);
+        let _ = registry.recv_request(7, 8);
         assert_eq!(registry.live(), 2);
+        assert_eq!((registry.recv_type(0), registry.recv_type(1)), (7, 8));
 
-        registry.release(first);
+        registry.release(0);
         assert_eq!(registry.live(), 1);
         let mut slots = [0];
         let mut handles = [0];
         registry.snapshot(&mut slots, &mut handles);
-        assert_eq!((slots[0], handles[0]), (second, 7));
+        assert_eq!((slots[0], handles[0]), (1, 7));
+        assert_eq!(registry.recv_type(1), 8);
     }
 
     #[test]

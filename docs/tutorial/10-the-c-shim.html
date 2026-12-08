@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>10. The C shim · ferrompi tutorial</title>
-<meta name="description" content="A reading of csrc/ferrompi.c, the only part of ferrompi that sees mpi.h: why it exists, the interface Rust calls, the five tables that hold MPI’s handles, how threads share them, what happens when one is full, the values it translates, the codes it returns itself, the user-operation trampolines, finalize, and the rules a change to it follows.">
+<meta name="description" content="A reading of csrc/ferrompi.c, the only part of ferrompi that sees mpi.h: why it exists, the interface Rust calls, the four tables that hold MPI’s handles, how threads share them, what happens when one is full, the values it translates, the codes it returns itself, the user-operation trampolines, finalize, and the rules a change to it follows.">
 <link rel="stylesheet" href="tutorial.css">
 </head>
 <body>
@@ -24,8 +24,7 @@
     <ol>
       <li><a href="#why-c">Why a C layer</a></li>
       <li><a href="#the-contract">The contract</a></li>
-      <li><a href="#six-tables">Five tables</a></li>
-      <li><a href="#request-table">The request table</a></li>
+      <li><a href="#six-tables">Four tables</a></li>
       <li><a href="#threads">Threads and the tables</a></li>
       <li><a href="#table-full">When a table is full</a></li>
       <li><a href="#translating">Translating values</a></li>
@@ -115,7 +114,7 @@ both languages.</p>
   <thead><tr><th>What</th><th>C type</th><th>Example</th></tr></thead>
   <tbody>
     <tr><td>a communicator, group, window or user operation</td><td><code>int32_t</code> handle</td><td><code>0</code> is <code>MPI_COMM_WORLD</code></td></tr>
-    <tr><td>a request</td><td><code>int64_t</code> handle</td><td>a slot and a generation, below</td></tr>
+    <tr><td>a request</td><td><code>int64_t</code></td><td>the <code>MPI_Request</code> itself, and <code>-1</code> for <code>MPI_REQUEST_NULL</code></td></tr>
     <tr><td>a matched message or a derived datatype</td><td><code>int64_t</code></td><td>the <code>MPI_Message</code> or <code>MPI_Datatype</code> itself</td></tr>
     <tr><td>a buffer</td><td><code>const void*</code>, <code>void*</code></td><td>a null send buffer means in place</td></tr>
     <tr><td>an element count</td><td><code>int64_t</code></td><td>above <code>INT_MAX</code>, a <code>_c</code> call</td></tr>
@@ -198,15 +197,15 @@ pub(crate) const USER_OP_CODE_BASE: i32 = 64;</code></pre>
 
 <h3 id="by-value">Handles that cross by value</h3>
 
-<p>A matched message and a derived datatype are the exceptions to the tables
-below. Each crosses as the MPI handle itself, copied into an
+<p>A matched message, a derived datatype and a request are the exceptions to
+the tables below. Each crosses as the MPI handle itself, copied into an
 <code>int64_t</code> by a macro that has one instantiation for each kind:</p>
 
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>// A handle that crosses to Rust by value (a matched message, a committed
-// derived datatype) travels in an int64_t: an integer handle in MPICH, a
-// pointer in Open MPI and in the MPI 5.0 ABI. The int64_t is zero-filled
-// before the handle is copied in, and the _Static_assert stops the build
-// against a library whose handle is larger.
+// derived datatype, a request) travels in an int64_t: an integer handle in
+// MPICH, a pointer in Open MPI and in the MPI 5.0 ABI. The int64_t is
+// zero-filled before the handle is copied in, and the _Static_assert stops
+// the build against a library whose handle is larger.
 #define FERROMPI_BY_VALUE(T, name)                                        \
     _Static_assert(sizeof(T) &lt;= sizeof(int64_t),                          \
                    #T " must fit in the int64_t that carries it");        \
@@ -222,15 +221,132 @@ below. Each crosses as the MPI handle itself, copied into an
     }
 
 FERROMPI_BY_VALUE(MPI_Message, message)
-FERROMPI_BY_VALUE(MPI_Datatype, datatype)</code></pre>
+FERROMPI_BY_VALUE(MPI_Datatype, datatype)
+FERROMPI_BY_VALUE(MPI_Request, request)</code></pre>
 
 <p>The <code>_Static_assert</code> stops the build against a library whose
-<code>MPI_Message</code> or <code>MPI_Datatype</code> is larger.
+<code>MPI_Message</code>, <code>MPI_Datatype</code> or <code>MPI_Request</code>
+is larger.
 <a href="https://github.com/cobre-rs/ferrompi/blob/main/docs/adr/0006-mpi5-abi-direction.md">ADR
 0006</a> makes storing every handle this way, instead of in the tables, the
 condition for testing ferrompi at run time against the MPI 5.0 ABI.</p>
 
-<h2 id="six-tables">Five tables</h2>
+<p>A request also has a null. <code>-1</code>, <code>FERROMPI_HANDLE_NULL</code>
+in the header, stands for <code>MPI_REQUEST_NULL</code>, and two small
+functions translate it:</p>
+
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>// MPI_REQUEST_NULL crosses as FERROMPI_HANDLE_NULL, the one null handle of the
+// FFI. A posting shim never returns it: only completion write-back does.
+static inline MPI_Request request_in(int64_t v) {
+    return v == FERROMPI_HANDLE_NULL ? MPI_REQUEST_NULL : request_from_i64(v);
+}
+
+static inline int64_t request_out(MPI_Request r) {
+    return r == MPI_REQUEST_NULL ? FERROMPI_HANDLE_NULL : request_to_i64(r);
+}</code></pre>
+
+<p>A call that posts a request never returns <code>-1</code>. A call that
+completes one takes it by address, passes MPI a copy, and writes back what MPI
+left in the copy, whatever the call returned. A wait also takes
+<code>recv_type</code>, the datatype a receive was posted with, which it needs
+to read the status’s count, and <code>-1</code> for a request that is not a
+receive:</p>
+
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_wait(int64_t* request, int64_t recv_type, ferrompi_status* status) {
+    MPI_Request req = request_in(*request);
+    MPI_Status st;
+    int ret = MPI_Wait(&amp;req, status ? &amp;st : MPI_STATUS_IGNORE);
+    abort_if_pending_after_failure(ret);
+    if (status &amp;&amp; ret == MPI_SUCCESS) {
+        completion_status(recv_type_in(recv_type), &amp;st, status);
+    }
+    // MPI_Wait completed the request whatever it returned: a nonblocking
+    // request is null; a persistent one is inactive, or null too where the
+    // library frees a failed persistent request (Open MPI 4.1 and 5.0; Open
+    // MPI 6 leaves it inactive). The caller's copy follows either way.
+    *request = request_out(req);
+    return ret;
+}</code></pre>
+
+<p>After a wait that completed a nonblocking request, the caller’s value is
+<code>-1</code>, so a request that has completed cannot reach MPI again: a wait
+on it returns at once with success. A persistent request stays valid, because
+MPI only makes it inactive. The comment in the source gives the case of a
+failed persistent request, which some libraries free.</p>
+
+<h3 id="calling-c-alone">Calling the C layer from C</h3>
+
+<p>Request handles never reach your program, but the C layer can be called
+without Rust. The build leaves it in a static library,
+<code>libferrompi.a</code>, which a C program can link. This one posts a
+message to itself, shows its two requests before and after their waits, and
+waits on the receive again:</p>
+
+<pre data-lang="c"><code>/* Calls ferrompi's C layer with no Rust in the program. */
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include "ferrompi.h"
+
+/* The two functions the C layer calls back into Rust. This program makes no
+ * user-defined operation, so neither is ever called. */
+void rust_user_op_invoke(int32_t slot, void* in, void* inout, int len) {
+    (void)slot; (void)in; (void)inout; (void)len;
+    abort();
+}
+void ferrompi_op_drop_closure(int32_t slot) { (void)slot; }
+
+static void show(const char* what, int64_t h) {
+    printf("  %s: %s\n", what,
+           h == FERROMPI_HANDLE_NULL ? "FERROMPI_HANDLE_NULL" : "a live handle");
+}
+
+int main(void) {
+    int provided;
+    ferrompi_init_thread(0, &amp;provided);
+    int32_t out = 42, in = 0;
+    int64_t recv, send, recv_type;
+    /* A message to this process itself: datatype tag 2 is i32, comm 0 is
+     * MPI_COMM_WORLD. */
+    ferrompi_irecv(&amp;in, 1, 2, 0, 0, 0, &amp;recv, &amp;recv_type);
+    ferrompi_isend(&amp;out, 1, 2, 0, 0, 0, &amp;send);
+    printf("posted\n");
+    show("receive", recv);
+    show("send   ", send);
+    ferrompi_wait(&amp;recv, recv_type, NULL);
+    ferrompi_wait(&amp;send, FERROMPI_HANDLE_NULL, NULL);
+    printf("waited, and received %d\n", in);
+    show("receive", recv);
+    show("send   ", send);
+
+    int ret = ferrompi_wait(&amp;recv, recv_type, NULL);
+    printf("a second wait on the receive returned %d\n", ret);
+    return ferrompi_finalize();
+}</code></pre>
+
+<p>Built in ferrompi’s directory, against the library <code>cargo
+build</code> left:</p>
+
+<pre data-lang="bash"><code>cargo build
+mpicc -I csrc -o probe probe.c "$(find target/debug/build -name libferrompi.a | head -n 1)"
+mpiexec -n 1 ./probe</code></pre>
+
+<pre class="output"><code>posted
+  receive: a live handle
+  send   : a live handle
+waited, and received 42
+  receive: FERROMPI_HANDLE_NULL
+  send   : FERROMPI_HANDLE_NULL
+a second wait on the receive returned 0</code></pre>
+
+<p>Each wait wrote <code>FERROMPI_HANDLE_NULL</code> over its request, and the
+second wait on the null receive returned success without waiting for anything.
+Nothing between the program and the C layer checks the thread or the
+lifecycle: the guard is Rust. The two stub functions stand in for the Rust
+functions the C layer calls back, which a program without user operations
+never reaches. A program like this is the quickest way to try a change to the
+C layer on its own.</p>
+
+<h2 id="six-tables">Four tables</h2>
 
 <p>Every other MPI object that outlives a call is kept in a table in
 <code>csrc/ferrompi.c</code>: an array of MPI handles, an array of flags that
@@ -300,7 +416,7 @@ hint, the slot after the last one claimed, so it takes slot 5 before slot
 3.</figcaption>
 </figure>
 
-<p>The five tables differ in size, and in the slot each keeps for itself:</p>
+<p>The four tables differ in size, and in the slot each keeps for itself:</p>
 
 <div class="table-scroll">
 <table>
@@ -310,7 +426,6 @@ hint, the slot after the last one claimed, so it takes slot 5 before slot
     <tr><td><code>group_table</code></td><td>64</td><td>handle 0 is <code>MPI_GROUP_EMPTY</code>, and slot 0 is never used</td><td><code>Group</code></td></tr>
     <tr><td><code>win_table</code></td><td>256</td><td></td><td><code>Win</code></td></tr>
     <tr><td><code>op_table</code></td><td>16</td><td></td><td><code>UserOp</code></td></tr>
-    <tr><td><code>request_table</code></td><td>16,384</td><td></td><td><code>Request</code>, <code>PersistentRequest</code></td></tr>
   </tbody>
 </table>
 </div>
@@ -380,7 +495,7 @@ growing.</p>
 
 <h3 id="claiming-a-slot">Claiming and freeing a slot</h3>
 
-<p>Four of the tables work alike; <code>alloc_comm</code> shows how a slot is
+<p>The four tables work alike; <code>alloc_comm</code> shows how a slot is
 claimed:</p>
 
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>static int32_t alloc_comm(MPI_Comm comm) {
@@ -441,245 +556,13 @@ handle 0 stands for <code>MPI_GROUP_EMPTY</code>, a predefined group the
 program must not free, which <code>get_group</code> returns without looking at
 a slot.</p>
 
-<h2 id="request-table">The request table</h2>
-
-<p>Requests are made and freed far more often than anything else: every
-nonblocking call makes one and every completion frees it. Their table has
-16,384 slots and keeps them apart from the other four in two ways.</p>
-
-<p>Its flags are bits. Each 64-bit word of <code>request_bits</code> holds
-the flags of 64 consecutive slots, and <code>alloc_request</code> finds a free
-one with a single instruction:</p>
-
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>static int64_t alloc_request(MPI_Request req, int persistent) {
-    unsigned hint = (unsigned)atomic_load_explicit(&amp;next_request_hint,
-                                                    memory_order_relaxed);
-    for (int w = 0; w &lt; REQUEST_BITS_WORDS; w++) {
-        unsigned widx = (hint + (unsigned)w) % REQUEST_BITS_WORDS;
-        uint64_t cur = atomic_load_explicit(&amp;request_bits[widx],
-                                            memory_order_relaxed);
-        while (cur != UINT64_MAX) {
-            int bit = __builtin_ctzll(~cur);  // lowest free slot in this word
-            uint64_t mask = (uint64_t)1 &lt;&lt; bit;
-            uint64_t old = atomic_fetch_or_explicit(&amp;request_bits[widx], mask,
-                                                    memory_order_acq_rel);
-            if ((old &amp; mask) == 0) {
-                int64_t idx = (int64_t)widx * 64 + bit;
-                request_table[idx] = req;
-                request_state[idx] = persistent ? REQUEST_PERSISTENT : 0;
-                request_dtype[idx] = MPI_DATATYPE_NULL;
-                /* ... */
-                uint32_t gen = atomic_load_explicit(&amp;request_gen[idx],
-                                                    memory_order_relaxed);
-                /* ... */
-                return ((int64_t)gen &lt;&lt; 32) | idx;
-            }
-            cur = old;  // lost the race for that bit; retry the next free one
-        }
-    }
-    return -1;  /* No space */
-}</code></pre>
-
-<p><code>__builtin_ctzll(~cur)</code> counts the trailing zeros of the
-word’s complement, which is the position of the lowest 0 bit: the first free
-slot in the word. <code>atomic_fetch_or_explicit</code> sets the bit and
-returns the word as it was before. If the bit was already set, another thread
-took the slot in between, and the loop tries the next free bit.</p>
-
-<p>And its handles carry a <em>generation</em>. The return value puts the
-slot in the low 32 bits and, above them, the slot’s count of past frees:</p>
-
-<figure>
-<div class="canvas">
-<svg viewBox="0 0 900 300" role="img" aria-label="A request handle is a 64-bit integer: bit 63 is always 0, bits 62 to 32 hold a 31-bit generation, and bits 31 to 0 hold the slot. Below it, slots 0 to 3 of the request table during round 3 of the probe: request_bits word 0 has bits 0 and 1 set, request_gen holds 2, 2, 0 and 0, and request_table holds round 3’s receive and send in slots 0 and 1, and MPI_REQUEST_NULL in slots 2 and 3. request_slot accepts round 3’s receive handle, 0x200000000: bit 0 is set and its generation, 2, matches request_gen[0], so it returns slot 0. It refuses round 1’s receive handle, 0x000000000: bit 0 is set but its generation, 0, does not match 2, so it returns -1 and ferrompi_wait returns MPI_ERR_REQUEST." style="min-width: 44rem">
-  <defs>
-    <marker id="req-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M0 0L10 5L0 10z" class="f-accent"/>
-    </marker>
-  </defs>
-  <text x="40" y="52" class="t-head">a handle</text>
-  <rect x="180" y="30" width="28" height="34" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
-  <text x="194" y="51" text-anchor="middle" class="t-mono">0</text>
-  <rect x="212" y="30" width="320" height="34" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
-  <text x="372" y="51" text-anchor="middle" class="t-mono">generation</text>
-  <rect x="536" y="30" width="324" height="34" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
-  <text x="698" y="51" text-anchor="middle" class="t-mono">slot</text>
-  <text x="194" y="80" text-anchor="middle" class="t-small f-muted">63</text>
-  <text x="216" y="80" class="t-small f-muted">62</text>
-  <text x="528" y="80" text-anchor="end" class="t-small f-muted">32</text>
-  <text x="540" y="80" class="t-small f-muted">31</text>
-  <text x="856" y="80" text-anchor="end" class="t-small f-muted">0</text>
-  <text x="372" y="80" text-anchor="middle" class="t-small f-muted">31 bits, bumped on every free</text>
-  <text x="698" y="80" text-anchor="middle" class="t-small f-muted">the index into the arrays below</text>
-  <text x="226" y="124" text-anchor="middle" class="t-small f-muted">slot 0</text>
-  <text x="326" y="124" text-anchor="middle" class="t-small f-muted">slot 1</text>
-  <text x="426" y="124" text-anchor="middle" class="t-small f-muted">slot 2</text>
-  <text x="526" y="124" text-anchor="middle" class="t-small f-muted">slot 3</text>
-  <text x="40" y="158" class="t-mono">request_bits[0]</text>
-  <rect x="180" y="138" width="92" height="32" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
-  <text x="226" y="158" text-anchor="middle" class="t-mono">1</text>
-  <rect x="280" y="138" width="92" height="32" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
-  <text x="326" y="158" text-anchor="middle" class="t-mono">1</text>
-  <rect x="380" y="138" width="92" height="32" rx="4" fill="none" class="s-rule" stroke-width="1.2" stroke-dasharray="3 3"/>
-  <text x="426" y="158" text-anchor="middle" class="t-mono f-muted">0</text>
-  <rect x="480" y="138" width="92" height="32" rx="4" fill="none" class="s-rule" stroke-width="1.2" stroke-dasharray="3 3"/>
-  <text x="526" y="158" text-anchor="middle" class="t-mono f-muted">0</text>
-  <text x="584" y="158" class="t-mono f-muted">…</text>
-  <text x="40" y="198" class="t-mono">request_gen</text>
-  <rect x="180" y="178" width="92" height="32" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
-  <text x="226" y="198" text-anchor="middle" class="t-mono">2</text>
-  <rect x="280" y="178" width="92" height="32" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
-  <text x="326" y="198" text-anchor="middle" class="t-mono">2</text>
-  <rect x="380" y="178" width="92" height="32" rx="4" fill="none" class="s-rule" stroke-width="1.2" stroke-dasharray="3 3"/>
-  <text x="426" y="198" text-anchor="middle" class="t-mono f-muted">0</text>
-  <rect x="480" y="178" width="92" height="32" rx="4" fill="none" class="s-rule" stroke-width="1.2" stroke-dasharray="3 3"/>
-  <text x="526" y="198" text-anchor="middle" class="t-mono f-muted">0</text>
-  <text x="584" y="198" class="t-mono f-muted">…</text>
-  <text x="40" y="238" class="t-mono">request_table</text>
-  <rect x="180" y="218" width="92" height="32" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
-  <text x="226" y="238" text-anchor="middle" class="t-mono">a receive</text>
-  <rect x="280" y="218" width="92" height="32" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
-  <text x="326" y="238" text-anchor="middle" class="t-mono">a send</text>
-  <rect x="380" y="218" width="92" height="32" rx="4" fill="none" class="s-rule" stroke-width="1.2" stroke-dasharray="3 3"/>
-  <text x="426" y="238" text-anchor="middle" class="t-mono f-muted">NULL</text>
-  <rect x="480" y="218" width="92" height="32" rx="4" fill="none" class="s-rule" stroke-width="1.2" stroke-dasharray="3 3"/>
-  <text x="526" y="238" text-anchor="middle" class="t-mono f-muted">NULL</text>
-  <text x="584" y="238" class="t-mono f-muted">…</text>
-  <text x="620" y="132" class="t-head">request_slot(h)</text>
-  <text x="620" y="162" class="t-mono">0x200000000</text>
-  <text x="716" y="162" class="t-small f-muted">round 3’s receive</text>
-  <text x="620" y="180" class="t-small">bit set, generation 2 = 2</text>
-  <text x="620" y="198" class="t-mono">→ slot 0</text>
-  <text x="620" y="232" class="t-mono">0x000000000</text>
-  <text x="716" y="232" class="t-small f-muted">round 1’s receive</text>
-  <text x="620" y="250" class="t-small">bit set, generation 0 ≠ 2</text>
-  <text x="620" y="268" class="t-mono">→ −1: MPI_ERR_REQUEST</text>
-  <line x1="600" y1="118" x2="600" y2="282" class="s-rule" stroke-width="1.2"/>
-</svg>
-</div>
-<figcaption>A request handle and the table it refers to, during round 3 of
-the probe below. <code>request_slot</code> accepts a handle only if its slot’s
-bit is set and its generation is the slot’s current one. Round 3’s receive
-handle passes; round 1’s names the same slot and fails.</figcaption>
-</figure>
-
-<p><code>request_slot</code> does the checking:</p>
-
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>static int64_t request_slot(int64_t handle) {
-    if (handle &lt; 0) {
-        return -1;
-    }
-    uint64_t slot = (uint64_t)handle &amp; 0xffffffffu;
-    if (slot &gt;= (uint64_t)MAX_REQUESTS) {
-        return -1;
-    }
-    unsigned widx = (unsigned)(slot / 64);
-    uint64_t mask = (uint64_t)1 &lt;&lt; (slot % 64);
-    if ((atomic_load_explicit(&amp;request_bits[widx], memory_order_acquire)
-            &amp; mask) == 0) {
-        return -1;
-    }
-    /* ... */
-    uint32_t gen = atomic_load_explicit(&amp;request_gen[slot], memory_order_relaxed);
-    if (gen != (uint32_t)((uint64_t)handle &gt;&gt; 32)) {
-        return -1;
-    }
-    return (int64_t)slot;
-}</code></pre>
-
-<p>Without the generation, a handle kept after its request completed would
-name whatever request took the slot next, and a wait on it would complete
-someone else’s request. The Rust side never passes a completed request’s
-handle: it marks the request and passes −1 in its place. The generation makes
-the C layer refuse one that reaches it anyway. It was added after that
-mistake had happened; <code>examples/test_request_aba.rs</code> is the
-regression test.</p>
-
-<h3 id="calling-c-alone">Calling the C layer from C</h3>
-
-<p>Request handles never reach your program, but the C layer can be called
-without Rust. The build leaves it in a static library,
-<code>libferrompi.a</code>, which a C program can link. This one makes three
-rounds of a message to itself and prints each handle, then waits on round 1’s
-receive again:</p>
-
-<pre data-lang="c"><code>/* Calls ferrompi's C layer with no Rust in the program. */
-#include &lt;stdio.h&gt;
-#include &lt;stdlib.h&gt;
-#include "ferrompi.h"
-
-/* The two functions the C layer calls back into Rust. This program makes no
- * user-defined operation, so neither is ever called. */
-void rust_user_op_invoke(int32_t slot, void* in, void* inout, int len) {
-    (void)slot; (void)in; (void)inout; (void)len;
-    abort();
-}
-void ferrompi_op_drop_closure(int32_t slot) { (void)slot; }
-
-static void show(const char* what, int64_t h) {
-    printf("  %s handle 0x%09llx: slot %lld, generation %lld\n", what,
-           (unsigned long long)h, (long long)(h &amp; 0xffffffff), (long long)(h &gt;&gt; 32));
-}
-
-int main(void) {
-    int provided;
-    ferrompi_init_thread(0, &amp;provided);
-    int64_t first_recv = -1;
-    for (int round = 1; round &lt;= 3; round++) {
-        int32_t out = round, in = 0;
-        int64_t recv, send;
-        /* A message to this process itself: datatype tag 2 is i32, comm 0 is
-         * MPI_COMM_WORLD. */
-        ferrompi_irecv(&amp;in, 1, 2, 0, 0, 0, &amp;recv);
-        ferrompi_isend(&amp;out, 1, 2, 0, 0, 0, &amp;send);
-        printf("round %d\n", round);
-        show("receive", recv);
-        show("send   ", send);
-        ferrompi_wait(recv, NULL);
-        ferrompi_wait(send, NULL);
-        if (round == 1) first_recv = recv;
-    }
-
-    int ret = ferrompi_wait(first_recv, NULL);
-    int32_t cls, len;
-    char msg[512];
-    ferrompi_error_info(ret, &amp;cls, msg, &amp;len);
-    printf("wait on round 1's receive handle: %s\n", msg);
-    return ferrompi_finalize();
-}</code></pre>
-
-<p>Built in ferrompi’s directory, against the library <code>cargo
-build</code> left:</p>
-
-<pre data-lang="bash"><code>cargo build
-mpicc -I csrc -o probe probe.c "$(find target/debug/build -name libferrompi.a | head -n 1)"
-mpiexec -n 1 ./probe</code></pre>
-
-<pre class="output"><code>round 1
-  receive handle 0x000000000: slot 0, generation 0
-  send    handle 0x000000001: slot 1, generation 0
-round 2
-  receive handle 0x100000000: slot 0, generation 1
-  send    handle 0x100000001: slot 1, generation 1
-round 3
-  receive handle 0x200000000: slot 0, generation 2
-  send    handle 0x200000001: slot 1, generation 2
-wait on round 1's receive handle: Invalid MPI_Request</code></pre>
-
-<p>Each round takes slots 0 and 1 again, under a new generation, and the stale
-handle gets <code>MPI_ERR_REQUEST</code>, whose message is MPICH’s. Nothing
-between the program and the C layer checks the thread or the lifecycle: the
-guard is Rust. The two stub functions stand in for the Rust functions the C
-layer calls back, which a program without user operations never reaches. A
-program like this is the quickest way to try a change to the C layer on its
-own.</p>
-
 <h2 id="threads">Threads and the tables</h2>
 
 <p>At <code>ThreadLevel::Multiple</code>, any thread can call into the C layer
 at any time
 (<a href="06-threads-and-hybrid-mpi.html#multiple">chapter 6</a>), and every
-nonblocking call claims a slot. The tables take no lock for that. Each
+call that makes a communicator, group, window or user operation claims a slot.
+The tables take no lock for that. Each
 operation on a slot uses one atomic access, with the ordering that makes the
 others safe:</p>
 
@@ -687,32 +570,13 @@ others safe:</p>
 <table>
   <thead><tr><th>Step</th><th>Atomic access</th><th>Ordering</th><th>What it guarantees</th></tr></thead>
   <tbody>
-    <tr><td>claim a slot</td><td>compare and swap the flag, or <code>fetch_or</code> the bit</td><td>acquire and release</td><td>one thread wins the slot, and sees everything the thread that freed it last wrote</td></tr>
-    <tr><td>look up a handle</td><td>load the flag or the bit</td><td>acquire</td><td>a lookup that comes after a free sees the slot free, and for a request the new generation</td></tr>
-    <tr><td>free a slot</td><td>store the flag, or <code>fetch_and</code> the bit</td><td>release</td><td>the null handle, and for a request the new generation, are written before the slot looks free</td></tr>
+    <tr><td>claim a slot</td><td>compare and swap the flag</td><td>acquire and release</td><td>one thread wins the slot, and sees everything the thread that freed it last wrote</td></tr>
+    <tr><td>look up a handle</td><td>load the flag</td><td>acquire</td><td>a lookup that comes after a free sees the slot free</td></tr>
+    <tr><td>free a slot</td><td>store the flag</td><td>release</td><td>the null handle is written before the slot looks free</td></tr>
     <tr><td>move the hint</td><td>load or store</td><td>relaxed</td><td>nothing: a stale hint only makes the scan longer</td></tr>
   </tbody>
 </table>
 </div>
-
-<p><code>free_request</code> shows the order of a free: the slot first, then
-the generation, then the bit, with release:</p>
-
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>static void free_request(int64_t handle) {
-    int64_t slot = request_slot(handle);
-    if (slot &lt; 0) {
-        return;
-    }
-    request_table[slot] = MPI_REQUEST_NULL;
-    /* ... */
-    uint32_t gen = atomic_load_explicit(&amp;request_gen[slot], memory_order_relaxed);
-    atomic_store_explicit(&amp;request_gen[slot], (gen + 1) &amp; REQUEST_GEN_MASK,
-                          memory_order_relaxed);
-    unsigned widx = (unsigned)(slot / 64);
-    uint64_t mask = (uint64_t)1 &lt;&lt; (slot % 64);
-    atomic_fetch_and_explicit(&amp;request_bits[widx], ~mask,
-                              memory_order_release);
-}</code></pre>
 
 <p>One ordering the tables do not give. A slot’s MPI handle is written
 <em>after</em> the claim, so a thread that receives a ferrompi handle from
@@ -726,8 +590,8 @@ to check by reading.</p>
 
 <p>This program runs four threads in each of two processes. Thread
 <em>t</em> of one process exchanges a thousand messages with thread
-<em>t</em> of the other, under tag <em>t</em>, so the request table sees
-eight threads claiming and freeing slots at once:</p>
+<em>t</em> of the other, under tag <em>t</em>, so eight threads post and
+complete requests at once:</p>
 
 <pre data-lang="rust" data-run="2" id="thread-exchange"><code>use ferrompi::{Error, Mpi, ThreadLevel};
 
@@ -743,7 +607,7 @@ fn main() -&gt; ferrompi::Result&lt;()&gt; {
     let peer = 1 - world.rank();
 
     // Thread t of each process exchanges with thread t of the other, under
-    // tag t. Every round claims two request slots and frees them, on four
+    // tag t. Every round posts two requests and completes them, on four
     // threads at once.
     let matched = std::thread::scope(|threads| {
         let workers: Vec&lt;_&gt; = (0..THREADS)
@@ -786,7 +650,7 @@ fn main() -&gt; ferrompi::Result&lt;()&gt; {
 rank 1: 4 threads, 4000 of 4000 exchanges matched</code></pre>
 
 <p>Nothing in the program locks anything. The repository’s
-<code>test_request_table_concurrency</code> and
+<code>test_request_concurrency</code> and
 <code>test_comm_table_concurrency</code> examples do the same with more
 threads, in every CI test job.</p>
 
@@ -818,84 +682,9 @@ call at a time, never across a collective.</p>
 
 <p>By the time the C layer learns a table is full, MPI has usually done its
 part. The object exists, and the C layer has to decide what to do with an
-object it cannot hand back. For a nonblocking call, the operation is already
-running against your buffer:</p>
-
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>    if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle &lt; 0) {
-            complete_unregistered_request(&amp;req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
-    }</code></pre>
-
-<p>with <code>complete_unregistered_request</code>:</p>
-
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>static void complete_unregistered_request(MPI_Request* req) {
-    abort_if_pending_after_failure(MPI_Wait(req, MPI_STATUS_IGNORE));
-}</code></pre>
-
-<p>It waits. The comment above it in the source gives the reasons: freeing
-the request would let the transfer go on against a buffer Rust is about to
-give back, and cancelling is not allowed for every kind of request, which
-<code>MPI_Wait</code> is. So the call returns the error only after the
-operation is done. This program sends one message more than the table holds
-requests, to a process that receives them all:</p>
-
-<pre data-lang="rust" data-run="2" id="full-requests"><code>use ferrompi::{Error, Mpi};
-
-/// The request table's size, MAX_REQUESTS in csrc/ferrompi.c.
-const SLOTS: u32 = 16384;
-
-fn main() -&gt; ferrompi::Result&lt;()&gt; {
-    let mpi = Mpi::init()?;
-    let world = mpi.world();
-    if world.size() != 2 {
-        return Err(Error::Internal("run with -n 2".into()));
-    }
-    // One value more than the table holds requests.
-    let values: Vec&lt;u32&gt; = (0..=SLOTS).collect();
-
-    if world.rank() == 0 {
-        let mut registered = 0;
-        let refused = ferrompi::scope(|s| {
-            for v in &amp;values {
-                match world.isend(s, std::slice::from_ref(v), 1, 0) {
-                    Ok(_) =&gt; registered += 1,
-                    Err(err) =&gt; return Ok(Some((*v, err))),
-                }
-            }
-            Ok(None)
-        })?;
-        println!("rank 0: {registered} sends registered");
-        if let Some((v, err)) = refused {
-            println!("rank 0: the send of {v} returned: {err}");
-        }
-    } else {
-        let mut count = 0;
-        let mut last = [0u32];
-        for _ in &amp;values {
-            world.recv(&amp;mut last, 0, 0)?;
-            count += 1;
-        }
-        println!(
-            "rank 1: {count} messages received, the last holding {}",
-            last[0]
-        );
-    }
-    Ok(())
-}</code></pre>
-
-<pre class="output" data-output-of="full-requests"><code>rank 0: 16384 sends registered
-rank 0: the send of 16384 returned: ferrompi request table is full
-rank 1: 16385 messages received, the last holding 16384</code></pre>
-
-<p>The send that returned <code>ResourceExhausted</code> was delivered. An
-error from a nonblocking call on a full table means the call did not give
-you a request; it does not mean the operation did not happen. A receive in its
-place would have waited for its message before returning the error.</p>
-
-<p>A communicator gets the opposite treatment:</p>
+object it cannot hand back. A request never meets this case: it is not kept in
+a table, so no nonblocking or persistent call returns
+<code>ResourceExhausted</code>. A communicator is kept:</p>
 
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>/* Hand a communicator that MPI returned to Rust: -1 for MPI_COMM_NULL (this
  * process is not in it), otherwise a table slot, after MPI_ERRORS_RETURN is
@@ -940,8 +729,6 @@ C layer leaves it allocated. A group is local to the process, so
 <table>
   <thead><tr><th>Table full when</th><th>The C layer</th><th>Left behind</th></tr></thead>
   <tbody>
-    <tr><td>a nonblocking call starts</td><td>waits for the operation</td><td>nothing; the operation has completed</td></tr>
-    <tr><td>a persistent request is made</td><td>frees the inactive request</td><td>nothing</td></tr>
     <tr><td>a communicator is made</td><td>leaves it</td><td>the communicator, until <code>MPI_Finalize</code></td></tr>
     <tr><td>a window is made</td><td>leaves it</td><td>the window and its memory; <code>Mpi</code> then skips <code>MPI_Finalize</code></td></tr>
     <tr><td>a group is made</td><td>frees it</td><td>nothing</td></tr>
@@ -1030,12 +817,11 @@ main ones:</p>
     <tr><td><code>MPI_ERR_COUNT</code></td><td>a count above <code>INT_MAX</code> where the large-count call is missing, for a v-collective, or for a user operation</td><td><code>Error::Mpi</code>, class <code>Count</code></td></tr>
     <tr><td><code>MPI_ERR_TYPE</code></td><td>a datatype tag that names no datatype</td><td><code>Error::Mpi</code>, class <code>Type</code></td></tr>
     <tr><td><code>MPI_ERR_OP</code></td><td>an operation code that names no operation, in a one-sided call</td><td><code>Error::Mpi</code>, class <code>Op</code></td></tr>
-    <tr><td><code>MPI_ERR_REQUEST</code></td><td>a request handle <code>request_slot</code> refuses</td><td><code>Error::Mpi</code>, class <code>Request</code></td></tr>
     <tr><td><code>MPI_ERR_WIN</code></td><td>a window handle that names no window</td><td><code>Error::Mpi</code>, class <code>Win</code></td></tr>
     <tr><td><code>MPI_ERR_COMM</code></td><td>freeing handle 0, or a handle out of range</td><td><code>Error::Mpi</code>, class <code>Comm</code></td></tr>
     <tr><td><code>MPI_ERR_ARG</code></td><td>an argument it checks itself, such as a freed group or a negative length</td><td><code>Error::Mpi</code>, class <code>Arg</code></td></tr>
     <tr><td><code>MPI_ERR_NO_MEM</code></td><td>a scratch array it cannot allocate, for a batch of more than 64 requests or a struct datatype</td><td><code>Error::Mpi</code>, class <code>Raw</code>, since ferrompi names no class for it</td></tr>
-    <tr><td>−7001, −7002, −7004 to −7006</td><td>a full table</td><td><code>Error::ResourceExhausted</code></td></tr>
+    <tr><td>−7002, −7004 to −7006</td><td>a full table</td><td><code>Error::ResourceExhausted</code></td></tr>
     <tr><td>−7008</td><td>an MPI 4.0 call the library lacks</td><td><code>Error::NotSupported</code></td></tr>
     <tr><td>−7009</td><td>a group with a member outside the communicator</td><td><code>Error::InvalidArgument</code></td></tr>
   </tbody>
@@ -1108,7 +894,6 @@ it may refer to:</p>
 <table>
   <thead><tr><th>Table</th><th>At finalize</th></tr></thead>
   <tbody>
-    <tr><td>requests</td><td>frees each inactive persistent request, the only kind that can be left, and clears every bit</td></tr>
     <tr><td>user operations</td><td>frees each with <code>ferrompi_op_free</code>, which drops its closure</td></tr>
     <tr><td>groups</td><td><code>MPI_Group_free</code> on each</td></tr>
     <tr><td>windows</td><td>nothing: <code>Mpi</code> skips finalize while one is alive</td></tr>
@@ -1144,8 +929,8 @@ ABI invariants</a>:</p>
 <ul>
   <li>Only fixed-width integers and addresses cross. A new kind of MPI object
   gets a table, or crosses by value through <code>FERROMPI_BY_VALUE</code>,
-  which asserts its size, as <code>MPI_Message</code> and <code>MPI_Datatype</code>
-  do.</li>
+  which asserts its size, as <code>MPI_Message</code>, <code>MPI_Datatype</code>
+  and <code>MPI_Request</code> do.</li>
   <li>Every function that can fail returns an <code>int</code>: an MPI code or
   a negative ferrompi code that <code>src/error.rs</code> knows.</li>
   <li>A value MPI does not fix, such as <code>MPI_UNDEFINED</code>, a wildcard
@@ -1171,19 +956,14 @@ each place.</p>
 <h2 id="exercises">Exercises</h2>
 
 <ol>
-  <li>Make the probe wait on round 1’s receive handle while round 2’s receive
-  is still pending, before round 2’s waits, and explain which request it
-  would have completed without the generation.</li>
+  <li>Print <code>recv</code> in hexadecimal after the post and after the
+  wait. The first value depends on the MPI library; why is the second the same
+  on every library?</li>
   <li>In the limits program, make the groups before the communicators.
   Do the numbers change? Then make each group from <code>world.group()</code>
   and <code>include(&amp;[0])</code>, and count again.</li>
-  <li>Change the full-requests program so that rank 0 receives and rank 1
-  sends, with <code>irecv</code> in place of <code>isend</code>. What does the
-  16,385th <code>irecv</code> wait for, and what happens if rank 1 sends one
-  message fewer? Run it under <code>timeout 20</code>.</li>
-  <li>Read the comment above <code>REQUEST_BITS_WORDS</code> in
-  <code>csrc/ferrompi.c</code>, and the measured numbers in ADR 0002. Run the
-  threads program with one, two and four threads, and time it.</li>
+  <li>Run the threads program with one, two and four threads, and time
+  it.</li>
   <li>Find every call to <code>GROUP_CALL</code>, and say why the calls that
   create a communicator from a group are not among them.</li>
   <li>Count the <code>switch</code> statements in the C layer, and name the
@@ -1200,18 +980,18 @@ each place.</p>
   addresses in, an <code>int</code> code out. The status struct is checked on
   both sides at compile time; the other shared numbers rely on a comment
   naming their mirror.</li>
-  <li>Five fixed tables hold MPI’s handles, and Rust holds slot numbers.
+  <li>Four fixed tables hold MPI’s handles, and Rust holds slot numbers.
   <code>MPI_COMM_WORLD</code> and <code>MPI_GROUP_EMPTY</code> have handle 0.
-  Only a matched message and a derived datatype cross by value.</li>
-  <li>The request table tracks slots in bits and gives each handle a
-  generation, so a handle kept past its request’s completion is refused
-  instead of acting on another request.</li>
-  <li>Slots are claimed with a compare-and-swap or a <code>fetch_or</code>,
-  freed with a release store, and looked up with an acquire load. The tables
-  take no lock; the one mutex is for MPI’s group calls.</li>
+  A matched message, a derived datatype and a request cross by value.</li>
+  <li>A request is the <code>MPI_Request</code> itself, with <code>-1</code>
+  for the null request. Every call that completes one writes back what MPI
+  left, so a request that has completed is never passed to MPI again.</li>
+  <li>Slots are claimed with a compare-and-swap, freed with a release store,
+  and looked up with an acquire load. The tables take no lock; the one mutex
+  is for MPI’s group calls.</li>
   <li>A full table returns <code>ResourceExhausted</code> after MPI has done
-  its part: a nonblocking operation has completed, and a communicator or a
-  window is left behind on every process that made it.</li>
+  its part: a communicator or a window is left behind on every process that
+  made it.</li>
   <li>Sixteen generated functions let MPI call sixteen Rust closures, and
   finalize frees what is left in each table before <code>MPI_Finalize</code>.
   A C program can link <code>libferrompi.a</code> and call the C layer with

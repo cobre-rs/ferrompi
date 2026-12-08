@@ -1,7 +1,7 @@
-//! Regression example for the request-handle ABA bug: a completed request's
-//! table slot is freed and can be reused by the next nonblocking call, so a
-//! stale handle left in a slice or held past completion must not act on
-//! whatever request now occupies the reused slot.
+//! Regression example for the request-handle ABA bug: MPI can hand a
+//! completed request's handle value to the next nonblocking call, so a stale
+//! handle left in a slice or held past completion must not act on whatever
+//! request now carries the same value.
 //!
 //! Four parts, each ending in a `common::check`:
 //!
@@ -9,12 +9,12 @@
 //!    slice without removing completed entries reaches `Ok(None)`, and
 //!    `test_any`/`wait_some`/`test_some` agree once every entry is done.
 //! 2. `wait_all` on a slice that is already fully completed is a no-op and
-//!    does not disturb new requests that reused the freed slots.
+//!    does not disturb new requests that reused the completed handles' values.
 //! 3. A completed entry left in a slice does not alias a newer request that
-//!    reused its slot when a later batch call runs on the same slice.
+//!    reused its handle value when a later batch call runs on the same slice.
 //! 4. A `test()` that fails with a truncation error still marks the request
 //!    completed, so dropping it does not disturb a newer request that
-//!    reused its slot.
+//!    reused its handle value.
 //!
 //! Run with: mpiexec -n 2 ./target/debug/examples/test_request_aba
 // mpi-test: np=2
@@ -172,7 +172,7 @@ fn part3_stale_wait_any_entry(world: &Communicator, rank: i32) {
     common::check(
         world,
         ok,
-        "part 3: stale wait_any entry does not alias a reused slot",
+        "part 3: stale wait_any entry does not alias a reused handle",
     );
 }
 

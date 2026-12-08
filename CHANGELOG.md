@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   constructors never return `Error::ResourceExhausted`, and
   `ResourceKind::Datatype` is removed. Migration: delete any match arm that
   names `ResourceKind::Datatype`.
+- **Requests are no longer held in a 16,384-slot table.** A request is the
+  `MPI_Request` the library returned, passed by value, so no nonblocking or
+  persistent call returns `Error::ResourceExhausted`, and
+  `ResourceKind::Request` is removed. Migration: delete any match arm that
+  names `ResourceKind::Request`.
 
 ### Added
 

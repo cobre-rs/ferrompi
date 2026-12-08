@@ -351,9 +351,10 @@ them: no build step compares the two numbers. A unit test in
 <code>src/error.rs</code> checks that the Rust constant maps to
 <code>Error::InvalidArgument</code>, which runs without MPI
 (<a href="13-testing.html#unit-tests">chapter 13</a>). The C layer’s
-codes run from <code>-7001</code> to <code>-7009</code>, with two gaps:
+codes run from <code>-7002</code> to <code>-7009</code>, with two gaps:
 <code>-7003</code> reported a full datatype table, removed in 0.8.0, and
-<code>-7007</code> a full info table, removed in 0.7.0. The header marks both
+<code>-7007</code> a full info table, removed in 0.7.0. <code>-7001</code>
+reported a full table of requests, removed in 0.8.0 too. The header marks all three
 numbers retired, so a new code never reuses them. Those from
 <code>-7101</code> on are the guard’s, defined in Rust alone, since C never
 returns them.</p>
@@ -750,8 +751,8 @@ it first, with the validators of <code>src/comm/mod.rs</code> and
 
 <p>The operation is checked too: <code>code</code> refuses a predefined
 operation that MPI does not define on the element type, such as a bitwise one
-on <code>f64</code>. A nonblocking call adds a slot in the request table and a
-buffer that must outlive the request, which is what the scopes of
+on <code>f64</code>. A nonblocking call adds a request and a buffer that must
+outlive it, which is what the scopes of
 <a href="11-the-safety-model.html#the-scope">chapter 11</a> are for.</p>
 
 <p>A call that MPI 4.0 added compiles only where the library has it. The C

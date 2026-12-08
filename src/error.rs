@@ -13,7 +13,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 // return codes (which are non-negative); intercepted in [`Error::from_code`]
 // and mapped to [`Error::ResourceExhausted`]. These MUST match the
 // `FERROMPI_ERR_*_FULL` defines in `csrc/ferrompi.h`.
-const FERROMPI_ERR_REQUESTS_FULL: i32 = -7001;
+// -7001 is retired: it was the request table's full code, removed in 0.8.0. Do
+// not reuse it.
 const FERROMPI_ERR_COMMS_FULL: i32 = -7002;
 // -7003 is retired: it was the datatype table's full code, removed in 0.8.0. Do
 // not reuse it.
@@ -51,14 +52,11 @@ pub(crate) const FERROMPI_ERR_NOT_INITIALIZED: i32 = -7103;
 /// [`Error::ResourceExhausted`].
 ///
 /// Each variant corresponds to a fixed-size table in the C layer (e.g.
-/// `MAX_COMMS`, `MAX_OPS`, `MAX_REQUESTS`). The `Display` form is the lowercase
+/// `MAX_COMMS`, `MAX_OPS`). The `Display` form is the lowercase
 /// resource noun used in the error message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 #[non_exhaustive]
 pub enum ResourceKind {
-    /// Nonblocking / persistent request table (`MAX_REQUESTS`).
-    #[error("request")]
-    Request,
     /// Communicator table (`MAX_COMMS`).
     #[error("communicator")]
     Communicator,
@@ -78,7 +76,6 @@ impl ResourceKind {
     /// `None` if `code` is not one of the `FERROMPI_ERR_*_FULL` sentinels.
     fn from_sentinel(code: i32) -> Option<Self> {
         match code {
-            FERROMPI_ERR_REQUESTS_FULL => Some(ResourceKind::Request),
             FERROMPI_ERR_COMMS_FULL => Some(ResourceKind::Communicator),
             FERROMPI_ERR_OPS_FULL => Some(ResourceKind::Operation),
             FERROMPI_ERR_WINDOWS_FULL => Some(ResourceKind::Window),
@@ -263,9 +260,7 @@ fn fmt_mpi(
 /// - under a fault-tolerant MPI, a receive from any source that a process
 ///   failure leaves pending (`MPI_ERR_PROC_FAILED_PENDING`) makes the
 ///   completion call that reports it print a message and abort the
-///   process, since no `ferrompi` call can complete it; so does the
-///   nonblocking receive call itself when the request table was full,
-///   since it then waits for the receive before returning;
+///   process, since no `ferrompi` call can complete it;
 /// - in a debug build at
 ///   [`ThreadLevel::Serialized`](crate::ThreadLevel::Serialized), a
 ///   [`Request::wait`](crate::Request::wait), the final wait of a nonblocking
@@ -391,7 +386,7 @@ pub enum Error {
     NotSupported(String),
 
     /// An internal ferrompi handle table is full (too many concurrently live
-    /// requests / communicators / datatypes / etc.).
+    /// communicators / operations / windows / groups).
     ///
     /// Distinct from a genuine MPI fault ([`Error::Mpi`] with class
     /// `ERR_OTHER`) so a long-running caller can recognize an internal cap,
@@ -699,7 +694,6 @@ mod tests {
         // Sentinels are intercepted before any MPI FFI call, so this is safe
         // to run without an initialized MPI runtime.
         let cases = [
-            (-7001, ResourceKind::Request),
             (-7002, ResourceKind::Communicator),
             (-7004, ResourceKind::Operation),
             (-7005, ResourceKind::Window),
@@ -780,9 +774,9 @@ mod tests {
     #[test]
     fn resource_exhausted_display() {
         let err = Error::ResourceExhausted {
-            resource: ResourceKind::Request,
+            resource: ResourceKind::Operation,
         };
-        assert_eq!(format!("{err}"), "ferrompi request table is full");
+        assert_eq!(format!("{err}"), "ferrompi operation table is full");
         let err = Error::ResourceExhausted {
             resource: ResourceKind::Window,
         };

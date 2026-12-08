@@ -333,14 +333,15 @@ impl Communicator {
             p.cast_const()
         };
         // SAFETY: `p` and `n` describe `data`'s heap allocation, taken from the `Vec` by
-        // `vec_buf_mut`. At root, NULL sendbuf is the in-place marker (a Vec's pointer is
-        // never null, so this NULL is unambiguous); ferrompi_reduce_init maps it to
-        // MPI_IN_PLACE, so data is both input and output there. At every other rank data is
-        // the send buffer, and it is passed as recvbuf too, as reduce_inplace does: recvbuf
-        // is significant only at the root (MPI-4.1 section 6.9.1), so a non-root rank's data
-        // is only read. The request built below owns `data` under the ownership invariant
-        // documented on `PersistentRequest::new_pair`, and a user op is cloned into it, so
-        // its closure outlives every start.
+        // `vec_buf_mut`. At root, NULL sendbuf is the in-place marker (vec_buf_mut's
+        // pointer is non-null for every buffer, an empty one included, so this NULL is
+        // unambiguous); ferrompi_reduce_init maps it to MPI_IN_PLACE, so data is both
+        // input and output there. At every other rank data is the send buffer, and it is
+        // passed as recvbuf too, as reduce_inplace does: recvbuf is significant only at
+        // the root (MPI-4.1 section 6.9.1), so a non-root rank's data is only read. The
+        // request built below owns `data` under the ownership invariant documented on
+        // `PersistentRequest::new_pair`, and a user op is cloned into it, so its closure
+        // outlives every start.
         let ret = unsafe {
             ffi::ferrompi_reduce_init(
                 sendbuf,
@@ -1036,9 +1037,9 @@ impl Communicator {
         // SAFETY: `p` describes `data`'s heap allocation, taken from the `Vec` by
         // `vec_buf_mut`; the pointers scatter_inplace_args derived from a slice reborrow
         // are discarded, and only its counts and tag are used. At root, recvbuf is NULL,
-        // the in-place marker (a Vec's pointer is never null, so this NULL is
-        // unambiguous); ferrompi_scatter_init maps it to MPI_IN_PLACE so root's own slot is
-        // retained, and sendbuf is `data`. The one `vec_buf_mut` pointer serves both
+        // the in-place marker (vec_buf_mut's pointer is non-null for every buffer, an
+        // empty one included, so this NULL is unambiguous); ferrompi_scatter_init maps it
+        // to MPI_IN_PLACE so root's own slot is retained, and sendbuf is `data`. The one `vec_buf_mut` pointer serves both
         // branches: it is recvbuf at non-root and, cast to const, sendbuf at root.
         // scatter_inplace_args checks that the block size evenly divides data.len(). At
         // non-root, sendbuf is null, which the MPI standard ignores on non-root scatter.

@@ -162,11 +162,12 @@ extern "C" {
         tag: i32,
         comm: i32,
         request: *mut i64,
+        recv_type: *mut i64,
     ) -> c_int;
-    fn ferrompi_wait(request: i64, status: *mut FerrompiStatus) -> c_int;
+    fn ferrompi_wait(request: *mut i64, recv_type: i64, status: *mut FerrompiStatus) -> c_int;
     fn ferrompi_waitall(
         count: i64,
-        requests: *const i64,
+        requests: *mut i64,
         done: *mut u8,
         failed_index: *mut i64,
     ) -> c_int;
@@ -176,6 +177,8 @@ extern "C" {
 /// the `f64` datatype tag.
 const SHIM_WORLD: i32 = 0;
 const SHIM_F64: i32 = 1;
+/// `FERROMPI_HANDLE_NULL`: the receive datatype a send passes to `ferrompi_wait`.
+const SHIM_NULL: i64 = -1;
 
 /// MPICH's `MPI_STATUS_IGNORE` and `MPI_STATUSES_IGNORE` are both `(MPI_Status *)1`.
 fn status_ignore() -> *mut c_void {
@@ -319,37 +322,47 @@ fn check_shim_arm() {
     let (sp, rp1, rp8) = (send.as_ptr(), recv1.as_mut_ptr(), recv8.as_mut_ptr());
     let status = std::ptr::null_mut();
 
-    let (mut rreq, mut sreq) = (0i64, 0i64);
+    let (mut rreq, mut sreq, mut rtype) = (0i64, 0i64, 0i64);
     // SAFETY: sp/rp1 point into send/recv1, which outlive rreq/sreq; the two
-    // ferrompi_wait calls complete both requests, and free their table slots, before
-    // the block ends.
+    // ferrompi_wait calls complete both requests before the block ends.
     unsafe {
-        let rc = ferrompi_irecv(rp1.cast(), 1, SHIM_F64, 0, 0, SHIM_WORLD, &mut rreq);
+        let rc = ferrompi_irecv(
+            rp1.cast(),
+            1,
+            SHIM_F64,
+            0,
+            0,
+            SHIM_WORLD,
+            &mut rreq,
+            &mut rtype,
+        );
         ok("ferrompi_irecv", rc);
         let rc = ferrompi_isend(sp.cast(), 1, SHIM_F64, 0, 0, SHIM_WORLD, &mut sreq);
         ok("ferrompi_isend", rc);
-        ok("ferrompi_wait", ferrompi_wait(rreq, status));
-        ok("ferrompi_wait", ferrompi_wait(sreq, status));
+        ok("ferrompi_wait", ferrompi_wait(&mut rreq, rtype, status));
+        ok("ferrompi_wait", ferrompi_wait(&mut sreq, SHIM_NULL, status));
     }
     assert_eq!(recv1[0], send[0], "isend+irecv+wait received {}", recv1[0]);
 
     let mut reqs = [0i64; 2 * BATCH];
     let (mut done, mut failed) = ([0u8; 2 * BATCH], -1i64);
+    let mut rtypes = [0i64; BATCH];
     let n = reqs.len() as i64;
     let (rreqs, sreqs) = reqs.split_at_mut(BATCH);
     // SAFETY: sp/rp8 point into send/recv8, which outlive reqs; done and failed are
-    // the sizes ferrompi_waitall writes; it completes every request this block posts,
-    // and frees their table slots, before the block ends.
+    // the sizes ferrompi_waitall writes; it completes every request this block posts
+    // before the block ends.
     unsafe {
-        for (i, req) in rreqs.iter_mut().enumerate() {
-            let rc = ferrompi_irecv(rp8.add(i).cast(), 1, SHIM_F64, 0, i as i32, SHIM_WORLD, req);
+        for (i, (req, rtype)) in rreqs.iter_mut().zip(&mut rtypes).enumerate() {
+            let buf = rp8.add(i).cast();
+            let rc = ferrompi_irecv(buf, 1, SHIM_F64, 0, i as i32, SHIM_WORLD, req, rtype);
             ok("ferrompi_irecv", rc);
         }
         for (i, req) in sreqs.iter_mut().enumerate() {
             let rc = ferrompi_isend(sp.add(i).cast(), 1, SHIM_F64, 0, i as i32, SHIM_WORLD, req);
             ok("ferrompi_isend", rc);
         }
-        let rc = ferrompi_waitall(n, reqs.as_ptr(), done.as_mut_ptr(), &mut failed);
+        let rc = ferrompi_waitall(n, reqs.as_mut_ptr(), done.as_mut_ptr(), &mut failed);
         ok("ferrompi_waitall", rc);
     }
     assert_eq!(recv8, send, "8x(isend+irecv)+waitall received {recv8:?}");
@@ -903,16 +916,16 @@ fn main() {
         let (send_s, mut recv_s) = ([1.0f64], [0.0f64]);
         let (sp_s, rp_s) = (send_s.as_ptr(), recv_s.as_mut_ptr());
         let shim1 = move || {
-            let (mut rreq, mut sreq) = (0i64, 0i64);
+            let (mut rreq, mut sreq, mut rtype) = (0i64, 0i64, 0i64);
             let (rbuf, sbuf) = (black_box(rp_s).cast(), black_box(sp_s).cast());
             // SAFETY: sp_s/rp_s point into send_s/recv_s, which outlive this closure;
-            // the two ferrompi_wait calls below complete both requests, and free their
-            // table slots, before it returns. Nothing frees them again.
+            // the two ferrompi_wait calls below complete both requests before it
+            // returns, and write back the null handle, so nothing frees them again.
             unsafe {
-                ferrompi_irecv(rbuf, 1, SHIM_F64, 0, 0, SHIM_WORLD, &mut rreq);
+                ferrompi_irecv(rbuf, 1, SHIM_F64, 0, 0, SHIM_WORLD, &mut rreq, &mut rtype);
                 ferrompi_isend(sbuf, 1, SHIM_F64, 0, 0, SHIM_WORLD, &mut sreq);
-                ferrompi_wait(rreq, std::ptr::null_mut());
-                ferrompi_wait(sreq, std::ptr::null_mut());
+                ferrompi_wait(&mut rreq, rtype, std::ptr::null_mut());
+                ferrompi_wait(&mut sreq, SHIM_NULL, std::ptr::null_mut());
             }
         };
 
@@ -954,23 +967,24 @@ fn main() {
         let (sp_s8, rp_s8) = (send_s8.as_ptr(), recv_s8.as_mut_ptr());
         let shim8 = move || {
             let mut reqs = [0i64; 2 * BATCH];
+            let mut rtypes = [0i64; BATCH];
             let (mut done, mut failed) = ([0u8; 2 * BATCH], -1i64);
             let n = reqs.len() as i64;
             let (rreqs, sreqs) = reqs.split_at_mut(BATCH);
             // SAFETY: sp_s8/rp_s8 point into send_s8/recv_s8, which outlive this
             // closure; done and failed are the sizes ferrompi_waitall writes; it
-            // completes every request this loop posts, and frees their table slots,
-            // before the closure returns. Nothing frees them again.
+            // completes every request this loop posts before the closure returns,
+            // and writes back the null handle, so nothing frees them again.
             unsafe {
-                for (i, req) in rreqs.iter_mut().enumerate() {
+                for (i, (req, rtype)) in rreqs.iter_mut().zip(&mut rtypes).enumerate() {
                     let buf = rp_s8.add(i).cast();
-                    ferrompi_irecv(buf, 1, SHIM_F64, 0, i as i32, SHIM_WORLD, req);
+                    ferrompi_irecv(buf, 1, SHIM_F64, 0, i as i32, SHIM_WORLD, req, rtype);
                 }
                 for (i, req) in sreqs.iter_mut().enumerate() {
                     let buf = sp_s8.add(i).cast();
                     ferrompi_isend(buf, 1, SHIM_F64, 0, i as i32, SHIM_WORLD, req);
                 }
-                ferrompi_waitall(n, reqs.as_ptr(), done.as_mut_ptr(), &mut failed);
+                ferrompi_waitall(n, reqs.as_mut_ptr(), done.as_mut_ptr(), &mut failed);
             }
         };
 

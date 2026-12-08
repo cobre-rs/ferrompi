@@ -55,10 +55,12 @@ extern "C" {
  * ============================================================ */
 
 /* Internal resource-exhaustion sentinels, returned when a fixed-size handle
- * table is full. Negative so they never collide with MPI return codes (which
- * are non-negative); src/error.rs maps each to a typed Error::ResourceExhausted.
+ * table is full: the communicator, op, window and group tables. Negative so
+ * they never collide with MPI return codes (which are non-negative);
+ * src/error.rs maps each to a typed Error::ResourceExhausted.
  * These MUST stay in sync with the mirrored consts in src/error.rs. */
-#define FERROMPI_ERR_REQUESTS_FULL   (-7001)
+/* -7001 is retired: it was the request table's full code, removed in 0.8.0.
+ * Do not reuse it. */
 #define FERROMPI_ERR_COMMS_FULL      (-7002)
 /* -7003 is retired: it was the datatype table's full code, removed in 0.8.0.
  * Do not reuse it. */
@@ -87,6 +89,13 @@ extern "C" {
 #define FERROMPI_ANY_SOURCE (-1)
 #define FERROMPI_PROC_NULL  (-2)
 #define FERROMPI_ANY_TAG    (-1)
+
+/* The one null handle of the FFI, for every handle that crosses by value (a
+ * request, a receive datatype). A completion shim writes it back into a
+ * request MPI nulled, and takes it for MPI_REQUEST_NULL and, as a receive
+ * datatype, for MPI_DATATYPE_NULL. A posting shim never returns it. Compare it
+ * only with == and !=. */
+#define FERROMPI_HANDLE_NULL (-1)
 
 /* Op codes at or above FERROMPI_OP_USER_BASE name the user op in slot
  * (code - FERROMPI_OP_USER_BASE); smaller codes are the predefined ops get_op
@@ -232,6 +241,9 @@ int ferrompi_isend(
     int64_t* request
 );
 
+/* *request and *recv_type are written only on success: the MPI_Request by value
+ * and the datatype the receive was posted with, which the completion calls
+ * take back. */
 int ferrompi_irecv(
     void* buf,
     int64_t count,
@@ -239,7 +251,8 @@ int ferrompi_irecv(
     int32_t source,
     int32_t tag,
     int32_t comm,
-    int64_t* request
+    int64_t* request,
+    int64_t* recv_type
 );
 
 int ferrompi_sendrecv(
@@ -451,6 +464,7 @@ int ferrompi_send_init(
     int64_t* request_handle
 );
 
+/* *request_handle and *recv_type as for ferrompi_irecv. */
 int ferrompi_recv_init(
     void* buf,
     int64_t count,
@@ -458,7 +472,8 @@ int ferrompi_recv_init(
     int32_t source,
     int32_t tag,
     int32_t comm_handle,
-    int64_t* request_handle
+    int64_t* request_handle,
+    int64_t* recv_type
 );
 
 int ferrompi_rsend_init(
@@ -604,17 +619,39 @@ int32_t ferrompi_error_class_index(int error_class);
  * Request Management
  * ============================================================ */
 
-/* status may be NULL (MPI_STATUS_IGNORE) in the four single-completion calls
+/* A request crosses the FFI by value: the MPI_Request copied into an int64_t,
+ * written by the posting call on success only. A completion call that takes
+ * int64_t* requests writes every request back after the MPI call, whatever it
+ * returns (a call that fails before MPI is called, on a count or an
+ * allocation, writes nothing): FERROMPI_HANDLE_NULL where MPI nulled the
+ * request, MPI's own value otherwise (a persistent request MPI completed stays
+ * valid and inactive). Open MPI 4.1 and 5.0 free a failed persistent request,
+ * which then comes back as FERROMPI_HANDLE_NULL; Open MPI 6 leaves it
+ * inactive. A request holding FERROMPI_HANDLE_NULL is MPI_REQUEST_NULL, which
+ * a wait or test completes at once and a start or cancel refuses with
+ * MPI_ERR_REQUEST, before MPI is called.
+ *
+ * recv_type is the datatype a receive was posted with (written by
+ * ferrompi_irecv and ferrompi_recv_init; ferrompi_irecv_custom takes its
+ * datatype from the caller), FERROMPI_HANDLE_NULL for any other request, which
+ * has no source, tag or count to report. The batch calls take one per request;
+ * ferrompi_waitall returns no status and takes none.
+ *
+ * status may be NULL (MPI_STATUS_IGNORE) in the four single-completion calls
  * below (wait, test, waitany, testany). It is filled only when the call
  * returns MPI_SUCCESS and completes a request: for waitany and testany, with
  * the status of the returned index. */
-int ferrompi_wait(int64_t request, ferrompi_status* status);
+int ferrompi_wait(int64_t* request, int64_t recv_type, ferrompi_status* status);
 
-int ferrompi_test(int64_t request, int32_t* flag, ferrompi_status* status);
+int ferrompi_test(int64_t* request, int64_t recv_type, int32_t* flag,
+                  ferrompi_status* status);
 
-int ferrompi_waitall(int64_t count, const int64_t* requests, uint8_t* done,
+/* done[i] is set only for a request that was not FERROMPI_HANDLE_NULL on entry
+ * and that MPI completed. */
+int ferrompi_waitall(int64_t count, int64_t* requests, uint8_t* done,
                       int64_t* failed_index);
 
+/* Returns MPI_SUCCESS for FERROMPI_HANDLE_NULL without calling MPI. */
 int ferrompi_request_free(int64_t request);
 
 /** Non-destructive status query (MPI_Request_get_status). Does not free the request handle. */
@@ -623,28 +660,33 @@ int ferrompi_request_get_status(int64_t request, int32_t* flag);
 /** Request cancellation of a pending operation (MPI_Cancel). Does not free the request handle. */
 int ferrompi_cancel(int64_t request);
 
-int ferrompi_waitany(int64_t count, const int64_t* requests, int32_t* index, uint8_t* done,
-                      ferrompi_status* status);
+int ferrompi_waitany(int64_t count, int64_t* requests, const int64_t* recv_types,
+                      int32_t* index, uint8_t* done, ferrompi_status* status);
 
 /* statuses has count entries; entry k belongs to indices[k] and is filled for
  * k < *outcount when the call returns MPI_SUCCESS. A request that MPI reported
  * through MPI_ERR_IN_STATUS has its class in statuses[k].error, and the call
  * returns MPI_SUCCESS. Every other return, MPI_ERR_IN_STATUS with no reported
  * request failed included, passes through unchanged. */
-int ferrompi_waitsome(int64_t count, const int64_t* requests, int64_t* outcount,
-                       int32_t* indices, uint8_t* done, ferrompi_status* statuses);
+int ferrompi_waitsome(int64_t count, int64_t* requests, const int64_t* recv_types,
+                       int64_t* outcount, int32_t* indices, uint8_t* done,
+                       ferrompi_status* statuses);
 
-int ferrompi_testany(int64_t count, const int64_t* requests, int32_t* index,
-                      int32_t* flag, uint8_t* done, ferrompi_status* status);
+int ferrompi_testany(int64_t count, int64_t* requests, const int64_t* recv_types,
+                      int32_t* index, int32_t* flag, uint8_t* done,
+                      ferrompi_status* status);
 
 /* statuses as for ferrompi_waitsome. */
-int ferrompi_testsome(int64_t count, const int64_t* requests, int64_t* outcount,
-                       int32_t* indices, uint8_t* done, ferrompi_status* statuses);
+int ferrompi_testsome(int64_t count, int64_t* requests, const int64_t* recv_types,
+                       int64_t* outcount, int32_t* indices, uint8_t* done,
+                       ferrompi_status* statuses);
 
 int ferrompi_start(int64_t request);
 
-/** started[i] is set to 1 for every request passed to MPI_Startall, whatever it returns; left untouched when the shim fails before calling it. */
-int ferrompi_startall(int64_t count, const int64_t* requests, uint8_t* started);
+/** started[i] is set to 1 for every request passed to MPI_Startall, whatever it
+ * returns; left untouched when the shim fails before calling it. The requests
+ * are written back after the call. */
+int ferrompi_startall(int64_t count, int64_t* requests, uint8_t* started);
 
 /* ============================================================
  * RMA Window Operations (MPI 3.0+)

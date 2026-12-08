@@ -1,7 +1,7 @@
 //! Regression example for write-back on every batch completion: a failed
 //! `wait_all`/`wait_any`/`test_any` (and the persistent `wait_all`), and a
 //! `wait_some`/`test_some` that reports a failed request, must still write
-//! MPI's own completion state back into the request table, whatever the
+//! MPI's own completion state back into the caller's requests, whatever the
 //! return code. Part 7 covers a persistent `wait_all` whose failing request
 //! had already finished inside MPI before the call returned.
 //!

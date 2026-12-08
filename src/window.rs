@@ -2560,9 +2560,6 @@ impl<'s, T: MpiDatatype> PassiveEpoch<'s, '_, T> {
     ///   (`arg: "target_rank"`), `target_disp` is negative, or the access does
     ///   not fit in the target rank's window; no MPI call is made.
     /// * [`Error::Finalized`] — once [`Mpi`](crate::Mpi) is being dropped.
-    /// * [`Error::ResourceExhausted`] with resource
-    ///   [`ResourceKind::Request`](crate::ResourceKind::Request) — if the
-    ///   internal request table is full.
     /// * [`Error::Mpi`] — if `MPI_Rput` fails; on MPI before 4.0 this includes
     ///   class `Count` for an `origin` of more than `i32::MAX` elements.
     ///
@@ -2633,9 +2630,6 @@ impl<'s, T: MpiDatatype> PassiveEpoch<'s, '_, T> {
     ///   (`arg: "target_rank"`), `target_disp` is negative, or the access does
     ///   not fit in the target rank's window; no MPI call is made.
     /// * [`Error::Finalized`] — once [`Mpi`](crate::Mpi) is being dropped.
-    /// * [`Error::ResourceExhausted`] with resource
-    ///   [`ResourceKind::Request`](crate::ResourceKind::Request) — if the
-    ///   internal request table is full.
     /// * [`Error::Mpi`] — if `MPI_Rget` fails; on MPI before 4.0 this includes
     ///   class `Count` for an `origin` of more than `i32::MAX` elements.
     ///
@@ -2718,9 +2712,6 @@ impl<'s, T: MpiDatatype> PassiveEpoch<'s, '_, T> {
     ///   (`arg: "target_rank"`), `target_disp` is negative, or the access does
     ///   not fit in the target rank's window; no MPI call is made.
     /// * [`Error::Finalized`] — once [`Mpi`](crate::Mpi) is being dropped.
-    /// * [`Error::ResourceExhausted`] with resource
-    ///   [`ResourceKind::Request`](crate::ResourceKind::Request) — if the
-    ///   internal request table is full.
     /// * [`Error::Mpi`] — if `MPI_Raccumulate` fails for any other reason; on
     ///   MPI before 4.0 this includes class `Count` for an `origin` of more
     ///   than `i32::MAX` elements.

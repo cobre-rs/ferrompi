@@ -861,9 +861,9 @@ instructions. A message between two processes takes far longer, as
 <a href="07-implementations-networks-and-abi.html#measuring">chapter 7</a>’s
 ping-pong measured, so in a real job the layers vanish in the call’s own
 time. The nonblocking pair costs more because
-ferrompi does more for it: the C layer keeps each <code>MPI_Request</code> in a
-table and returns its index, each wait looks it up, fills a
-<code>Status</code> and frees the slot, and the
+ferrompi does more for it: the C layer passes each <code>MPI_Request</code> to
+Rust by value, each wait writes back what MPI left in it and fills a
+<code>Status</code>, and the
 <a href="02-point-to-point.html#requests-and-scopes">scope</a> keeps track of
 the requests so that none outlives its buffer. The
 <a href="https://github.com/cobre-rs/ferrompi/blob/main/benches/README.md">benches
@@ -887,7 +887,7 @@ few statics:</p>
     <tr><td><code>IN_FLIGHT</code></td><td><code>src/rt.rs</code></td><td>the calls in MPI at <code>Serialized</code> and <code>Multiple</code>, which finalize waits for, counted in shards so threads do not contend</td></tr>
     <tr><td><code>REGISTRY</code></td><td><code>src/op.rs</code></td><td>the closures of user-defined operations, by slot</td></tr>
     <tr><td><code>LIVE_WINDOWS</code></td><td><code>src/window.rs</code></td><td>the number of windows alive, which keeps finalize from running under one</td></tr>
-    <tr><td><code>comm_table</code>, <code>request_table</code>, <code>win_table</code>, <code>group_table</code>, <code>op_table</code></td><td><code>csrc/ferrompi.c</code></td><td>MPI’s own handles, by the index Rust holds</td></tr>
+    <tr><td><code>comm_table</code>, <code>win_table</code>, <code>group_table</code>, <code>op_table</code></td><td><code>csrc/ferrompi.c</code></td><td>MPI’s own handles, by the index Rust holds</td></tr>
   </tbody>
 </table>
 </div>
@@ -897,9 +897,6 @@ few statics:</p>
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>// Communicator table size, COMM_WORLD included: it holds slot 0, so at most
 // MAX_COMMS - 1 other communicators can exist at once
 #define MAX_COMMS 256
-
-// Maximum number of concurrent requests
-#define MAX_REQUESTS 16384
 /* ... */
 // Maximum number of concurrent MPI_Group objects
 #define MAX_GROUPS 64
@@ -1026,7 +1023,7 @@ them.</p>
   collective.</li>
   <li>A program links only the C functions it uses. The layers add a few
   nanoseconds to a blocking call, and more to a nonblocking one, for the
-  request table and the scope.</li>
+  scope that tracks its requests.</li>
 </ul>
 
 <nav class="pager" aria-label="Chapters">

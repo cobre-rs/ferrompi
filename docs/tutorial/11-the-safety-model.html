@@ -384,15 +384,19 @@ exchange</a> does.</p>
 <pre data-lang="rust" data-source="src/scope.rs"><code>pub(crate) struct Registry {
     /// Written by `register` and read only for a set bit of `used`.
     inline: [Cell&lt;MaybeUninit&lt;i64&gt;&gt;; INLINE],
+    /// Written by `recv_request`, read only for a set bit of `used` whose
+    /// request is a receive.
+    recv_type: [Cell&lt;MaybeUninit&lt;i64&gt;&gt;; INLINE],
     /// Bit `i` set: `inline[i]` is live.
     used: Cell&lt;u64&gt;,
-    /// `-1` marks a free entry.
-    spill: RefCell&lt;Vec&lt;i64&gt;&gt;,
+    /// Handle and receive datatype; the null handle marks a free entry.
+    spill: RefCell&lt;Vec&lt;(i64, i64)&gt;&gt;,
 }</code></pre>
 
 <p>It keeps up to 64 handles inline, one bit of <code>used</code> per slot,
-and spills to a <code>Vec</code> past that, so a scope with few requests
-allocates nothing. Registering a handle takes the lowest free bit:</p>
+and beside each the datatype of a receive, which the completion call needs. It
+spills to a <code>Vec</code> past that, so a scope with few requests allocates
+nothing. Registering a handle takes the lowest free bit:</p>
 
 <pre data-lang="rust" data-source="src/scope.rs"><code>    fn register(&amp;self, handle: i64) -&gt; u32 {
         let used = self.used.get();
@@ -403,13 +407,16 @@ allocates nothing. Registering a handle takes the lowest free bit:</p>
             return slot;
         }
         let mut spill = self.spill.borrow_mut();
-        let index = match spill.iter().position(|&amp;entry| entry == -1) {
+        let index = match spill
+            .iter()
+            .position(|&amp;(entry, _)| entry == ffi::NULL_HANDLE)
+        {
             Some(index) =&gt; {
-                spill[index] = handle;
+                spill[index] = (handle, ffi::NULL_HANDLE);
                 index
             }
             None =&gt; {
-                spill.push(handle);
+                spill.push((handle, ffi::NULL_HANDLE));
                 spill.len() - 1
             }
         };
@@ -602,6 +609,9 @@ instead:</p>
 
 <pre data-lang="rust" data-source="src/persistent.rs"><code>pub struct PersistentRequest&lt;T&gt; {
     handle: i64,
+    /// The datatype of a `recv_init` request's receive, the null handle for
+    /// every other request.
+    recv_type: i64,
     token: Option&lt;rt::HandleToken&gt;,
     send: Vec&lt;T&gt;,
     buffer: Vec&lt;T&gt;,
@@ -1044,9 +1054,8 @@ argument:</p>
 // caller must serialize its own calls (debug builds detect two overlapping
 // calls). At `Multiple`, calls from any thread may run concurrently.
 //
-// The C layer's handle tables claim slots lock-free: four with a C11
-// atomic compare-exchange, the request table with an atomic bitmap
-// (`fetch_or`), so there are no data races under MPI_THREAD_MULTIPLE.
+// The C layer's handle tables claim slots lock-free with a C11 atomic
+// compare-exchange, so there are no data races under MPI_THREAD_MULTIPLE.
 // See docs/adr/0002-handle-tables.md for the full rationale and design.
 unsafe impl Send for Communicator {}
 // SAFETY: &amp;Communicator exposes only reads of immutable fields and FFI calls

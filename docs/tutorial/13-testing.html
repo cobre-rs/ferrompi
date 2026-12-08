@@ -220,14 +220,18 @@ one test:</p>
         // between their calls, which is valid only in a world of one process.
         assert_eq!(world.size(), 1, "this test needs a world of one process");
         // …
-        crate::request::tests::stale_handle_is_rejected(&amp;world);
-        // …
+        #[cfg(feature = "rma")]
+        {
+            crate::window::tests::window_handles_and_put_count(&amp;world);
+            crate::request::tests::epoch_completes_pending_rput(&amp;world);
+        }
     }</code></pre>
 
 <p>The test starts MPI at <code>Multiple</code>, runs every check that needs
-it, including helpers from other modules’ test code such as
-<code>request::tests::stale_handle_is_rejected</code>, and drops the
-<code>Mpi</code> at the end, which finalizes MPI for the rest of the process.
+it, including, with the <code>rma</code> feature, helpers from other modules’
+test code such as <code>request::tests::epoch_completes_pending_rput</code>, and
+drops the <code>Mpi</code> at the end, which finalizes MPI for the rest of the
+process.
 That is why it is ignored: <code>cargo test --lib</code> skips it, and
 <code>cargo test --lib -- --ignored</code> runs it and nothing else, alone in
 its process. Started by cargo, it is a singleton, and it asserts a world of

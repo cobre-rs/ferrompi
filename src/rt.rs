@@ -421,14 +421,6 @@ pub(crate) fn open_handle_tokens(n: usize) -> std::result::Result<HandleTokens, 
     })
 }
 
-/// Takes back one count a forgotten [`HandleToken`] left on this thread's shard,
-/// so a test that leaks a token on purpose does not keep the sum raised for the
-/// rest of the process.
-#[cfg(test)]
-pub(crate) fn release_forgotten_handle_token() {
-    shard(&LIVE_HANDLES).0.fetch_sub(1, Ordering::Release);
-}
-
 /// How many persistent requests are active and matched messages are unreceived,
 /// summed over the shards of `LIVE_HANDLES`. Read by `Mpi::drop` after
 /// [`begin_finalize`], which does not wait for them: a nonzero sum makes it

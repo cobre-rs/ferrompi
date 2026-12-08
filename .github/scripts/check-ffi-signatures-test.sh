@@ -78,12 +78,12 @@ check flagged rs 's/fn ferrompi_barrier\(comm: int32_t\)/fn ferrompi_barrier(com
   'ferrompi_barrier: parameter 1: '
 check flagged rs 's/fn ferrompi_ibarrier\(comm: int32_t, request: \*mut int64_t\)/fn ferrompi_ibarrier(comm: int32_t)/' \
   'ferrompi_ibarrier: 1 parameter, '
-check flagged rs 's/(fn ferrompi_startall\(count: int64_t, requests: )\*const/\1*mut/' \
+check flagged rs 's/(fn ferrompi_startall\(count: int64_t, requests: )\*mut/\1*const/' \
   'ferrompi_startall: parameter 2: '
 check flagged rs 's/(fn ferrompi_buffer_detach\(buffer: )\*mut \*mut c_void/\1*mut c_void/' \
   'ferrompi_buffer_detach: parameter 1: '
-check flagged rs 's/(fn ferrompi_wait\(request: int64_t, status: \*mut )FerrompiStatus/\1int32_t/' \
-  'ferrompi_wait: parameter 2: '
+check flagged rs '/fn ferrompi_wait\(/,/\) -> c_int/ s/\*mut FerrompiStatus/*mut int32_t/' \
+  'ferrompi_wait: parameter 3: '
 check flagged rs 's/(fn ferrompi_max_stringtag_len\(\) -> )int64_t/\1c_int/' \
   'ferrompi_max_stringtag_len: returns `c_int`'
 check flagged rs 's/(fn ferrompi_win_fence_mode_values\(out: \*mut int32_t\));/\1 -> c_int;/' \
@@ -112,8 +112,8 @@ check clean rs 's/fn ferrompi_barrier\(comm: int32_t\)/fn ferrompi_barrier(commu
   'OK: '
 
 # The bench's own externs: one wrong type, and one with no prototype.
-check flagged bench 's/(fn ferrompi_wait\(request: )i64/\1i32/' \
-  'ferrompi_wait: parameter 1: '
+check flagged bench 's/(fn ferrompi_wait\(request: \*mut i64, recv_type: )i64/\1i32/' \
+  'ferrompi_wait: parameter 2: '
 check flagged bench '$a\
 extern "C" { fn ferrompi_new_call(comm: i32) -> c_int; }' \
   'ferrompi_new_call: no prototype in '

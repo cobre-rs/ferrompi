@@ -10,6 +10,11 @@ use std::os::raw::{c_char, c_double, c_int, c_void};
 pub type int32_t = i32;
 pub type int64_t = i64;
 
+/// The FFI's one null handle, `FERROMPI_HANDLE_NULL` in the C header: a request
+/// MPI nulled, and the receive datatype of a request that is not a receive.
+/// Compare it only with `==` and `!=`.
+pub const NULL_HANDLE: i64 = -1;
+
 /// Mirror of the C `ferrompi_status`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -428,6 +433,7 @@ guarded_extern! {
         tag: int32_t,
         comm: int32_t,
         request: *mut int64_t,
+        recv_type: *mut int64_t,
     ) -> c_int;
 
     pub fn ferrompi_sendrecv(
@@ -802,6 +808,7 @@ guarded_extern! {
         tag: int32_t,
         comm: int32_t,
         request: *mut int64_t,
+        recv_type: *mut int64_t,
     ) -> c_int;
 
     pub fn ferrompi_rsend_init(
@@ -997,7 +1004,7 @@ guarded_extern! {
     // ============================================================
     pub fn ferrompi_start(request: int64_t) -> c_int;
 
-    pub fn ferrompi_startall(count: int64_t, requests: *const int64_t, started: *mut u8) -> c_int;
+    pub fn ferrompi_startall(count: int64_t, requests: *mut int64_t, started: *mut u8) -> c_int;
 
     // ============================================================
     // Utility Functions
@@ -1237,17 +1244,22 @@ guarded_extern! {
     // every call above.
     // ============================================================
     @completion
-    pub fn ferrompi_wait(request: int64_t, status: *mut FerrompiStatus) -> c_int;
+    pub fn ferrompi_wait(
+        request: *mut int64_t,
+        recv_type: int64_t,
+        status: *mut FerrompiStatus,
+    ) -> c_int;
 
     pub fn ferrompi_test(
-        request: int64_t,
+        request: *mut int64_t,
+        recv_type: int64_t,
         flag: *mut int32_t,
         status: *mut FerrompiStatus,
     ) -> c_int;
 
     pub fn ferrompi_waitall(
         count: int64_t,
-        requests: *const int64_t,
+        requests: *mut int64_t,
         done: *mut u8,
         failed_index: *mut int64_t,
     ) -> c_int;
@@ -1256,7 +1268,8 @@ guarded_extern! {
 
     pub fn ferrompi_waitany(
         count: int64_t,
-        requests: *const int64_t,
+        requests: *mut int64_t,
+        recv_types: *const int64_t,
         index: *mut int32_t,
         done: *mut u8,
         status: *mut FerrompiStatus,
@@ -1264,7 +1277,8 @@ guarded_extern! {
 
     pub fn ferrompi_waitsome(
         count: int64_t,
-        requests: *const int64_t,
+        requests: *mut int64_t,
+        recv_types: *const int64_t,
         outcount: *mut int64_t,
         indices: *mut int32_t,
         done: *mut u8,
@@ -1273,7 +1287,8 @@ guarded_extern! {
 
     pub fn ferrompi_testany(
         count: int64_t,
-        requests: *const int64_t,
+        requests: *mut int64_t,
+        recv_types: *const int64_t,
         index: *mut int32_t,
         flag: *mut int32_t,
         done: *mut u8,
@@ -1282,7 +1297,8 @@ guarded_extern! {
 
     pub fn ferrompi_testsome(
         count: int64_t,
-        requests: *const int64_t,
+        requests: *mut int64_t,
+        recv_types: *const int64_t,
         outcount: *mut int64_t,
         indices: *mut int32_t,
         done: *mut u8,

@@ -11,46 +11,31 @@
 //! once rank 1 is already dead) it can block forever waiting for a
 //! participant that will never arrive.
 //!
-//! The fourth mode, `irecv_full`, has rank 1 fill the request table before
-//! the barrier so the wildcard receive itself takes the table-full path
-//! instead of a normal wait.
-//!
 //! No `// mpi-test:` directive and no `test_` prefix, so the default runner
 //! never picks this up; a dedicated CI step runs it directly. Needs
 //! fault-tolerant MPI (Open MPI 5's ULFM mode); run it manually:
 //!
 //! ```text
 //! cargo build --example ulfm_pending
-//! mpiexec --with-ft ulfm -n 3 target/debug/examples/ulfm_pending <wait|wait_all|wait_any|irecv_full>
+//! mpiexec --with-ft ulfm -n 3 target/debug/examples/ulfm_pending <wait|wait_all|wait_any>
 //! ```
 
 use ferrompi::{Mpi, Request, Source};
 use std::time::Duration;
 
-/// Mirrors the C request table's slot count (`MAX_REQUESTS` in `csrc/ferrompi.c`).
-const REQUEST_TABLE_SLOTS: usize = 16384;
-
 fn main() {
     let mode = std::env::args()
         .nth(1)
-        .expect("usage: ulfm_pending <wait|wait_all|wait_any|irecv_full>");
+        .expect("usage: ulfm_pending <wait|wait_all|wait_any>");
 
     let mpi = Mpi::init().expect("MPI init failed");
     let world = mpi.world();
     assert_eq!(world.size(), 3, "ulfm_pending requires exactly 3 processes");
 
-    let mut filler_buf = vec![0i32; REQUEST_TABLE_SLOTS];
     let mut buf = [0i32; 1];
 
     // Every arm below exits or aborts, so the scope never returns.
     let _: ferrompi::Result<()> = ferrompi::scope(|s| {
-        let mut fillers = Vec::new();
-        if world.rank() == 1 && mode == "irecv_full" {
-            for chunk in filler_buf.chunks_mut(1) {
-                fillers.push(world.irecv(s, chunk, 0, 8).expect("filler irecv failed"));
-            }
-        }
-
         world.barrier().expect("barrier failed");
 
         match world.rank() {
@@ -59,15 +44,6 @@ fn main() {
                 std::process::exit(0);
             }
             1 => {
-                if mode == "irecv_full" {
-                    let result = world.irecv(s, &mut buf, Source::Any, 7).map(|_| ());
-                    println!(
-                        "FAIL: {mode} returned while the receive is still pending: {result:?}"
-                    );
-                    std::mem::forget(fillers);
-                    std::process::exit(1);
-                }
-
                 let req = world
                     .irecv(s, &mut buf, Source::Any, 7)
                     .expect("irecv failed");
