@@ -325,6 +325,12 @@ group, is not null and crosses as its own value:</p>
 
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>// MPI_GROUP_NULL crosses as FERROMPI_HANDLE_NULL. MPI_GROUP_EMPTY, the
 // predefined empty group, crosses as its own value, like any other group.
+// A Group never holds the null value, and a shim given it answers by its own
+// rule: comm_create, comm_create_group, comm_create_from_group, union,
+// intersection, difference, range_incl, range_excl, compare and
+// translate_ranks return MPI_ERR_ARG, win_post and win_start return
+// MPI_ERR_GROUP, incl, excl, size and rank leave it to MPI, and free returns
+// MPI_SUCCESS.
 static inline MPI_Group group_in(int64_t v) {
     return v == FERROMPI_HANDLE_NULL ? MPI_GROUP_NULL : group_from_i64(v);
 }

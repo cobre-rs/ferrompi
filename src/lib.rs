@@ -1107,6 +1107,30 @@ mod tests {
             "waitall(i64::MAX) returned {ret}"
         );
 
+        // A refused create-from-group call writes nothing: the null group handle
+        // is refused before any MPI call, and where the library lacks
+        // MPI_Comm_create_from_group the shim refuses every call.
+        let mut out = crate::ffi::FerrompiComm {
+            handle: -2,
+            rank: -2,
+            size: -2,
+        };
+        // SAFETY: the tag is a C string and `out` is a valid out-parameter.
+        let ret = unsafe {
+            crate::ffi::ferrompi_comm_create_from_group(
+                crate::ffi::NULL_HANDLE,
+                c"refused".as_ptr(),
+                &mut out,
+            )
+        };
+        assert!(
+            ret != 0 && (out.handle, out.rank, out.size) == (-2, -2, -2),
+            "create_from_group(NULL_HANDLE) returned {ret}, handle {}, rank {}, size {}",
+            out.handle,
+            out.rank,
+            out.size
+        );
+
         // Four threads duplicate the world communicator at once: every live
         // duplicate has its own handle.
         if mpi.thread_level() == ThreadLevel::Multiple {

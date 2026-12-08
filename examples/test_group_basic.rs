@@ -1,8 +1,8 @@
 //! Integration test for MPI Group operations.
 //!
 //! Exercises `Communicator::group`, `Group::size`, `Group::rank`,
-//! `Group::include`, and `Group::exclude`, and checks that the empty group is
-//! never freed. All assertions are guarded by
+//! `Group::include`, and `Group::exclude`, and checks that many empty groups
+//! can be held at once and dropped. All assertions are guarded by
 //! a sentinel allreduce(Min) before any `process::exit` so that no rank
 //! exits while others are still inside MPI collective calls.
 //!
@@ -191,7 +191,7 @@ fn main() {
     }
 
     // ========================================================================
-    // Test 6: the empty group is never freed.
+    // Test 6: many empty groups held at once and dropped.
     //   448 empty results (64 of each of the seven calls that can return one)
     //   are held at once and dropped, and empty and one-member groups can
     //   still be made.
