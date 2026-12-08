@@ -919,7 +919,8 @@ the middle of a call, or inside a scope with requests pending: it refuses
 anything new, admits the calls that finish what is pending, and waits for
 them. The externs the guard leaves out are those with nothing to check: the
 init call itself, the lifecycle and version queries, the error-message lookup,
-the op-table bookkeeping that makes no MPI call, and the calls made only from a
+the call that creates a user operation’s <code>MPI_Op</code>, which runs under a
+token its caller already holds, and the calls made only from a
 drop, which have a guard of their own because a drop cannot return an
 error:</p>
 
@@ -940,9 +941,9 @@ error:</p>
 }</code></pre>
 
 <p>Once finalizing has begun it returns <code>None</code> and the drop makes
-no MPI call; the C layer’s finalize has freed, or will free, what is left in
-its tables (<a href="10-the-c-shim.html#finalize">chapter 10</a>), and a
-communicator is in no table. Below
+no MPI call. Finalize frees nothing that is left
+(<a href="10-the-c-shim.html#finalize">chapter 10</a>): a user operation’s drop,
+later, only gives back its slot and drops its closure. Below
 <code>Serialized</code> a drop on the wrong thread can neither call MPI nor
 return an error, so it aborts with
 <code>ferrompi: Communicator dropped on thread …</code>, naming the type and
@@ -1021,8 +1022,8 @@ finalize. Then
 </div>
 
 <p>Those are all the cases in which <code>MPI_Finalize</code> is skipped. A
-communicator, a group or a datatype still alive is not one of them: it is in no
-table, so finalize leaves it, and its own drop makes no MPI call. Each skip
+communicator, a group, a datatype or a user operation still alive is not one of
+them: finalize leaves it, and its own drop makes no MPI call. Each skip
 writes
 one line, in a single write so that lines from several ranks cannot
 interleave, and the state stays <code>Finalizing</code> until the process

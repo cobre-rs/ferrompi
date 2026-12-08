@@ -26,10 +26,11 @@
  * ============================================================ */
 
 // A handle that crosses to Rust by value (a matched message, a committed
-// derived datatype, a request, a communicator, a group, a window) travels in an
-// int64_t: an integer handle in MPICH, a pointer in Open MPI and in the MPI
-// 5.0 ABI. The int64_t is zero-filled before the handle is copied in, and the
-// _Static_assert stops the build against a library whose handle is larger.
+// derived datatype, a request, a communicator, a group, a window, a user op)
+// travels in an int64_t: an integer handle in MPICH, a pointer in Open MPI and
+// in the MPI 5.0 ABI. The int64_t is zero-filled before the handle is copied
+// in, and the _Static_assert stops the build against a library whose handle is
+// larger.
 #define FERROMPI_BY_VALUE(T, name)                                        \
     _Static_assert(sizeof(T) <= sizeof(int64_t),                          \
                    #T " must fit in the int64_t that carries it");        \
@@ -50,6 +51,7 @@ FERROMPI_BY_VALUE(MPI_Request, request)
 FERROMPI_BY_VALUE(MPI_Comm, comm)
 FERROMPI_BY_VALUE(MPI_Group, group)
 FERROMPI_BY_VALUE(MPI_Win, win)
+FERROMPI_BY_VALUE(MPI_Op, op)
 
 // MPI_REQUEST_NULL crosses as FERROMPI_HANDLE_NULL, the one null handle of the
 // FFI. A posting shim never returns it: only completion write-back does.
@@ -107,6 +109,18 @@ static inline int64_t win_out(MPI_Win w) {
     return w == MPI_WIN_NULL ? FERROMPI_HANDLE_NULL : win_to_i64(w);
 }
 
+// MPI_OP_NULL crosses as FERROMPI_HANDLE_NULL. ferrompi_op_create_user never
+// writes it. ferrompi_op_free given it returns MPI_SUCCESS before any MPI call.
+// A reduction shim given it as the user op leaves the refusal to MPI, which
+// reports class Op, as it does for MPI_OP_NULL passed to any reduction call.
+static inline MPI_Op op_in(int64_t v) {
+    return v == FERROMPI_HANDLE_NULL ? MPI_OP_NULL : op_from_i64(v);
+}
+
+static inline int64_t op_out(MPI_Op o) {
+    return o == MPI_OP_NULL ? FERROMPI_HANDLE_NULL : op_to_i64(o);
+}
+
 /* ============================================================
  * Internal State and Handle Management
  * ============================================================ */
@@ -161,7 +175,7 @@ static inline int64_t win_out(MPI_Win w) {
 //  - The group handle MPI_Win_get_group returns is not a copy. MPICH and
 //    Open MPI both return another reference to the window's own group
 //    object. The handle never leaves Win::group_access, which frees it, so
-//    no user thread can run a group call on that object.
+//    no user thread can run a group call through it.
 //  - Win is !Sync, so two threads never use one window at once. Being !Send
 //    alone would not be enough.
 // MPI_Win_complete blocks, so it cannot take the lock. Any accessor that hands
@@ -177,40 +191,13 @@ static int group_calls_overlap;
         if (group_calls_overlap) pthread_mutex_unlock(&group_mutex); \
     } while (0)
 
-// Maximum number of concurrent user-defined MPI_Op objects
+// Number of user-op trampolines, hence of concurrent user-defined MPI_Op
+// objects. src/op.rs mirrors it as MAX_OPS and owns which of the slots is taken.
 #define MAX_OPS 16
 
-// User-defined op table.  _Atomic(MPI_Op) provides happens-before ordering for
-// the MPI_Op payload across the four access sites:
-//   - WRITER ferrompi_op_create_user:
-//       atomic_store_explicit(release) after MPI_Op_create.
-//   - WRITER free_op_slot:
-//       atomic_store_explicit(release) of MPI_OP_NULL.
-//   - WRITER ferrompi_op_free (also called per-slot by the ferrompi_finalize
-//     sweep):
-//       stages through a local; loads (acquire), invokes MPI_Op_free
-//       on the local, stores (release) the result back.
-//   - READER get_op, for a user op code:
-//       atomic_load_explicit(acquire) before the MPI call.
-// The acquire/release pairing guarantees that any thread observing
-// op_used[h] == 1 (via the existing op_used acquire protocol) and then
-// loading op_table[h] sees either the valid post-create MPI_Op or
-// MPI_OP_NULL (post-free), never a torn value.
-static _Atomic(MPI_Op) op_table[MAX_OPS];
-static atomic_int op_used[MAX_OPS];  // 1 if slot is in use
-static atomic_int next_op_hint;
-
-// Initialization guard.  CAS-based: the first call performs the loops below;
-// a later one, which can follow only a failed MPI_Init_thread, returns.
-// Memory-ordering rationale, for a process that calls MPI_Init_thread once,
-// as MPI requires: these stores need no order of their own, whatever value
-// they write.  Mpi::init and Mpi::drop run on the thread that makes these
-// stores; any other access from the Rust side is a call the lifecycle guard
-// admitted, a call under its token, or the Drop of an object such a call
-// made, and the guard admits a call on another thread only once Mpi::init
-// has stored the lifecycle state with release ordering, after
-// MPI_Init_thread returned.  So no other thread touches a table before these
-// stores, and every later access is ordered after them.
+// Initialization guard.  CAS-based: a later call, which can follow only a
+// failed MPI_Init_thread, returns.  No table is left to initialise: every
+// handle crosses by value, and the user-op slots are Rust's.
 static atomic_int tables_initialized;
 
 static void init_tables(void) {
@@ -220,13 +207,6 @@ static void init_tables(void) {
             memory_order_acq_rel, memory_order_acquire)) {
         return;  /* another thread already initialized */
     }
-
-    for (int i = 0; i < MAX_OPS; i++) {
-        atomic_init(&op_table[i], MPI_OP_NULL);
-        atomic_init(&op_used[i], 0);
-    }
-    atomic_init(&next_op_hint, 0);
-    /* No trailing tables_initialized = 1; — the CAS above already set it. */
 }
 
 #if defined(MPIX_ERR_PROC_FAILED_PENDING)
@@ -255,11 +235,10 @@ static void abort_if_pending_after_failure(int err) {
 #endif
 }
 
-// Map operation code to MPI_Op.  A code in [FERROMPI_OP_USER_BASE,
-// FERROMPI_OP_USER_BASE + MAX_OPS) names the user op in that slot.  A slot
-// that holds MPI_OP_NULL yields MPI_OP_NULL, which MPI reports as class Op;
-// Rust cannot reach this, since a borrowed UserOp keeps its slot live for
-// the call.
+// Map a predefined operation code to MPI_Op.  Any other code, FERROMPI_OP_USER
+// included, yields MPI_OP_NULL, which MPI reports as class Op: that is how
+// the one-sided accumulate calls refuse a user op, which MPI-4.1 section 12.3.4
+// does not allow there.
 static MPI_Op get_op(int32_t op) {
     switch (op) {
         case 0: return MPI_SUM;
@@ -276,19 +255,18 @@ static MPI_Op get_op(int32_t op) {
         case 11: return MPI_MINLOC;
         case 12: return MPI_REPLACE;
         case 13: return MPI_NO_OP;
-        default:
-            if (op >= FERROMPI_OP_USER_BASE && op < FERROMPI_OP_USER_BASE + MAX_OPS) {
-                return atomic_load_explicit(&op_table[op - FERROMPI_OP_USER_BASE],
-                                            memory_order_acquire);
-            }
-            return MPI_OP_NULL;
+        default: return MPI_OP_NULL;
     }
 }
 
-// A user op is a classic MPI_User_function with an int length; MPICH narrows a
-// larger count into it without splitting the reduction, so a user op above
-// INT_MAX elements is refused on every MPI version, never sent to a _c call.
-static int is_user_op(int32_t op) { return op >= FERROMPI_OP_USER_BASE; }
+// The op of a reduction shim: user_op, the MPI_Op of a live user op, when op is
+// FERROMPI_OP_USER, otherwise the predefined op get_op names.  A user op is a
+// classic MPI_User_function with an int length; MPICH narrows a larger count
+// into it without splitting the reduction, so the shims refuse a user op above
+// INT_MAX elements on every MPI version, never sending it to a _c call.
+static MPI_Op reduction_op(int32_t op, int64_t user_op) {
+    return op == FERROMPI_OP_USER ? op_in(user_op) : get_op(op);
+}
 
 // MPI_LONG_INT / MPI_LONG_DOUBLE_INT are exposed only where their C layout is
 // verified against the Rust LongInt / LongDoubleInt structs.
@@ -411,14 +389,6 @@ int ferrompi_init_thread(int required, int* provided) {
 }
 
 int ferrompi_finalize(void) {
-    // Free every live user op: frees the MPI op and drops the Rust closure
-    // through the same path as OpRegistration's Drop; a failed MPI_Op_free keeps both.
-    for (int i = 0; i < MAX_OPS; i++) {
-        if (atomic_load_explicit(&op_used[i], memory_order_acquire)) {
-            ferrompi_op_free(i);
-        }
-    }
-
     return MPI_Finalize();
 }
 
@@ -1125,16 +1095,17 @@ int ferrompi_reduce(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int32_t root,
     int64_t comm_handle
 ) {
     MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         return MPI_Reduce_c(sb, recvbuf, (MPI_Count)count, dt, mpi_op, root, comm);
 #else
@@ -1150,15 +1121,16 @@ int ferrompi_allreduce(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int64_t comm_handle
 ) {
     MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         return MPI_Allreduce_c(sb, recvbuf, (MPI_Count)count, dt, mpi_op, comm);
 #else
@@ -1174,14 +1146,15 @@ int ferrompi_scan(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int64_t comm_handle
 ) {
     MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         return MPI_Scan_c(sendbuf, recvbuf, (MPI_Count)count, dt, mpi_op, comm);
 #else
@@ -1197,14 +1170,15 @@ int ferrompi_exscan(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int64_t comm_handle
 ) {
     MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         return MPI_Exscan_c(sendbuf, recvbuf, (MPI_Count)count, dt, mpi_op, comm);
 #else
@@ -1323,7 +1297,7 @@ int ferrompi_alltoall(
 // recvcount * size, exceeds INT_MAX; otherwise MPI_SUCCESS, or the error of
 // MPI_Comm_size.
 static int check_user_op_span(int32_t op, int64_t recvcount, MPI_Comm comm) {
-    if (!is_user_op(op)) return MPI_SUCCESS;
+    if (op != FERROMPI_OP_USER) return MPI_SUCCESS;
     if (recvcount > INT_MAX) return MPI_ERR_COUNT;          /* no MPI call: unit-tested */
     int size;
     int r = MPI_Comm_size(comm, &size);
@@ -1338,11 +1312,12 @@ int ferrompi_reduce_scatter_block(
     int64_t recvcount,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int64_t comm_handle
 ) {
     MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     int r = check_user_op_span(op, recvcount, comm);
     if (r != MPI_SUCCESS) return r;
@@ -1462,19 +1437,20 @@ int ferrompi_iallreduce(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int64_t comm_handle,
     int64_t* request_handle
 ) {
     MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
     MPI_Request req;
     int ret;
     
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         ret = MPI_Iallreduce_c(sb, recvbuf, (MPI_Count)count, dt, mpi_op, comm, &req);
 #else
@@ -1497,6 +1473,7 @@ int ferrompi_ireduce(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int32_t root,
     int64_t comm_handle,
     int64_t* request_handle
@@ -1504,13 +1481,13 @@ int ferrompi_ireduce(
     MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
     MPI_Request req;
     int ret;
 
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         ret = MPI_Ireduce_c(sb, recvbuf, (MPI_Count)count, dt, mpi_op, root, comm, &req);
 #else
@@ -1661,18 +1638,19 @@ int ferrompi_iscan(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int64_t comm_handle,
     int64_t* request_handle
 ) {
     MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     MPI_Request req;
     int ret;
 
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         ret = MPI_Iscan_c(sendbuf, recvbuf, (MPI_Count)count, dt, mpi_op, comm, &req);
 #else
@@ -1695,18 +1673,19 @@ int ferrompi_iexscan(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int64_t comm_handle,
     int64_t* request_handle
 ) {
     MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     MPI_Request req;
     int ret;
 
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         ret = MPI_Iexscan_c(sendbuf, recvbuf, (MPI_Count)count, dt, mpi_op, comm, &req);
 #else
@@ -1857,13 +1836,14 @@ int ferrompi_ireduce_scatter_block(
     int64_t recvcount,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int64_t comm_handle,
     int64_t* request_handle
 ) {
     MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     MPI_Request req;
     int ret = check_user_op_span(op, recvcount, comm);
     if (ret != MPI_SUCCESS) return ret;
@@ -2134,19 +2114,20 @@ int ferrompi_allreduce_init(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int64_t comm_handle,
     int64_t* request_handle
 ) {
     MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
     MPI_Request req;
     int ret;
 
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         ret = MPI_Allreduce_init_c(sb, recvbuf, (MPI_Count)count, dt,
                                     mpi_op, comm, MPI_INFO_NULL, &req);
@@ -2209,6 +2190,7 @@ int ferrompi_reduce_init(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int32_t root,
     int64_t comm_handle,
     int64_t* request_handle
@@ -2216,13 +2198,13 @@ int ferrompi_reduce_init(
     MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
     MPI_Request req;
     int ret;
 
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         ret = MPI_Reduce_init_c(sb, recvbuf, (MPI_Count)count, dt, mpi_op, root, comm,
                                  MPI_INFO_NULL, &req);
@@ -2322,18 +2304,19 @@ int ferrompi_scan_init(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int64_t comm_handle,
     int64_t* request_handle
 ) {
     MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     MPI_Request req;
     int ret;
 
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         ret = MPI_Scan_init_c(sendbuf, recvbuf, (MPI_Count)count, dt, mpi_op, comm,
                                MPI_INFO_NULL, &req);
@@ -2358,18 +2341,19 @@ int ferrompi_exscan_init(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int64_t comm_handle,
     int64_t* request_handle
 ) {
     MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     MPI_Request req;
     int ret;
 
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         ret = MPI_Exscan_init_c(sendbuf, recvbuf, (MPI_Count)count, dt, mpi_op, comm,
                                  MPI_INFO_NULL, &req);
@@ -2547,13 +2531,14 @@ int ferrompi_reduce_scatter_block_init(
     int64_t recvcount,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int64_t comm_handle,
     int64_t* request_handle
 ) {
     MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     MPI_Request req;
     int ret = check_user_op_span(op, recvcount, comm);
     if (ret != MPI_SUCCESS) return ret;
@@ -2591,8 +2576,8 @@ int ferrompi_bcast_init(void* buf, int64_t count, int32_t datatype_tag, int32_t 
 }
 
 int ferrompi_allreduce_init(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag,
-                            int32_t op, int64_t comm_handle, int64_t* request_handle) {
-    (void)sendbuf; (void)recvbuf; (void)count; (void)datatype_tag; (void)op; (void)comm_handle; (void)request_handle;
+                            int32_t op, int64_t user_op, int64_t comm_handle, int64_t* request_handle) {
+    (void)sendbuf; (void)recvbuf; (void)count; (void)datatype_tag; (void)op; (void)user_op; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
 }
 
@@ -2604,9 +2589,9 @@ int ferrompi_gather_init(const void* sendbuf, int64_t sendcount, void* recvbuf, 
 }
 
 int ferrompi_reduce_init(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag,
-                         int32_t op, int32_t root, int64_t comm_handle, int64_t* request_handle) {
+                         int32_t op, int64_t user_op, int32_t root, int64_t comm_handle, int64_t* request_handle) {
     (void)sendbuf; (void)recvbuf; (void)count; (void)datatype_tag;
-    (void)op; (void)root; (void)comm_handle; (void)request_handle;
+    (void)op; (void)user_op; (void)root; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
 }
 
@@ -2625,16 +2610,16 @@ int ferrompi_allgather_init(const void* sendbuf, int64_t sendcount, void* recvbu
 }
 
 int ferrompi_scan_init(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag,
-                       int32_t op, int64_t comm_handle, int64_t* request_handle) {
+                       int32_t op, int64_t user_op, int64_t comm_handle, int64_t* request_handle) {
     (void)sendbuf; (void)recvbuf; (void)count; (void)datatype_tag;
-    (void)op; (void)comm_handle; (void)request_handle;
+    (void)op; (void)user_op; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
 }
 
 int ferrompi_exscan_init(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag,
-                         int32_t op, int64_t comm_handle, int64_t* request_handle) {
+                         int32_t op, int64_t user_op, int64_t comm_handle, int64_t* request_handle) {
     (void)sendbuf; (void)recvbuf; (void)count; (void)datatype_tag;
-    (void)op; (void)comm_handle; (void)request_handle;
+    (void)op; (void)user_op; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
 }
 
@@ -2678,10 +2663,10 @@ int ferrompi_alltoallv_init(const void* sendbuf, const int32_t* sendcounts, cons
 }
 
 int ferrompi_reduce_scatter_block_init(const void* sendbuf, void* recvbuf, int64_t recvcount,
-                                       int32_t datatype_tag, int32_t op, int64_t comm_handle,
+                                       int32_t datatype_tag, int32_t op, int64_t user_op, int64_t comm_handle,
                                        int64_t* request_handle) {
     (void)sendbuf; (void)recvbuf; (void)recvcount; (void)datatype_tag;
-    (void)op; (void)comm_handle; (void)request_handle;
+    (void)op; (void)user_op; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
 }
 
@@ -4020,56 +4005,21 @@ int ferrompi_irecv_custom(
 /* ============================================================
  * User-Defined Reduction Op — Trampolines and Shims
  *
- * Strategy: per-op static slot table following the slot-table pattern of
- * ADR-0002.  MAX_OPS distinct trampoline
- * functions are generated by the FERROMPI_DEFINE_OP_TRAMPOLINE macro
- * so that MPI_Op_create receives a unique function pointer per slot,
- * sidestepping the lack of a user-data parameter in the MPI user-
- * function signature.
- *
- * Drop ordering (ADR-0005 Decision 3):
- *   ferrompi_op_free → MPI_Op_free → ferrompi_op_drop_closure → free_op_slot
- * This guarantees the Rust closure is alive for the full lifetime of
- * the MPI_Op handle.
- *
- * The static tables (op_table, op_used) are declared at the top of this
- * file.  The Rust closure for each slot
- * lives entirely in Rust's own registry (src/op.rs); C only carries the
- * slot number.
+ * MPI_Op_create takes a function with no user-data parameter, so each live user
+ * op needs a function of its own: the FERROMPI_DEFINE_OP_TRAMPOLINE macro
+ * generates MAX_OPS distinct trampolines (ADR-0005 Decision 5), and a
+ * trampoline passes its slot number and the buffers MPI gave it to
+ * rust_user_op_invoke.  Which closure a slot runs, and which slots are taken,
+ * is Rust's (src/op.rs): C keeps no state for an op, and the MPI_Op crosses
+ * to Rust by value.  Rust publishes the closure before it calls
+ * ferrompi_op_create_user and releases the slot only after ferrompi_op_free
+ * returned MPI_SUCCESS (or, once MPI is finalized, with no MPI call), so a
+ * trampoline never runs against a released slot.
  * ============================================================ */
 
-/* Forward declarations of C-invoked Rust callback and helper. */
+/* Forward declaration of the C-invoked Rust callback. */
 extern void rust_user_op_invoke(int32_t slot, void* invec, void* inoutvec,
                                 int len);
-/* Called from ferrompi_op_free to drop the boxed Rust closure. */
-extern void ferrompi_op_drop_closure(int32_t slot);
-
-/* ---- slot helpers ---- */
-
-static int32_t alloc_op_slot(void) {
-    int hint = atomic_load_explicit(&next_op_hint, memory_order_relaxed);
-    for (int i = 0; i < MAX_OPS; i++) {
-        int idx = (hint + i) % MAX_OPS;
-        int expected = 0;
-        if (atomic_compare_exchange_strong_explicit(
-                &op_used[idx], &expected, 1,
-                memory_order_acq_rel, memory_order_relaxed)) {
-            atomic_store_explicit(&next_op_hint, (idx + 1) % MAX_OPS,
-                                  memory_order_relaxed);
-            return (int32_t)idx;
-        }
-    }
-    return -1;  /* table full */
-}
-
-static void free_op_slot(int32_t slot) {
-    if (slot >= 0 && slot < MAX_OPS) {
-        /* Release store: any thread that later acquires op_used == 0 will also
-         * observe the NULL op (no dangling handle visible). */
-        atomic_store_explicit(&op_table[slot], MPI_OP_NULL, memory_order_release);
-        atomic_store_explicit(&op_used[slot], 0, memory_order_release);
-    }
-}
 
 /* ---- 16 distinct trampoline functions (ADR-0005 Decision 5) ---- */
 
@@ -4119,70 +4069,27 @@ static MPI_User_function* const ferrompi_user_op_trampolines[MAX_OPS] = {
 
 /* ---- Public shims called from Rust ---- */
 
-/* Allocate a free slot; writes slot index to *out_slot.
- * Returns MPI_SUCCESS on success, FERROMPI_ERR_OPS_FULL if table is full. */
-int ferrompi_op_alloc_slot(int32_t* out_slot) {
-    int32_t slot = alloc_op_slot();
-    if (slot < 0) return FERROMPI_ERR_OPS_FULL;
-    *out_slot = slot;
-    return MPI_SUCCESS;
-}
-
-/* Create an MPI_Op for the given slot; commute=1 → commutative.
- * Stores the MPI_Op in op_table[slot] and writes the slot back to
- * *out_handle (callers use the slot as the handle). */
-int ferrompi_op_create_user(int32_t slot, int32_t commute, int32_t* out_handle) {
+/* Create the MPI_Op whose function is the trampoline of `slot`; commute=1 →
+ * commutative.  Writes the op to *op on success, and leaves *op alone
+ * otherwise.  Returns MPI_ERR_ARG, before any MPI call, for a slot outside
+ * [0, MAX_OPS). */
+int ferrompi_op_create_user(int32_t slot, int32_t commute, int64_t* op) {
     if (slot < 0 || slot >= MAX_OPS) return MPI_ERR_ARG;
-    if (atomic_load_explicit(&op_used[slot], memory_order_acquire) != 1) return MPI_ERR_ARG;
-    MPI_Op op;
+    MPI_Op mop;
     int ret = MPI_Op_create(ferrompi_user_op_trampolines[slot],
-                            (int)commute, &op);
+                            (int)commute, &mop);
     if (ret != MPI_SUCCESS) return ret;
-    atomic_store_explicit(&op_table[slot], op, memory_order_release);
-    *out_handle = slot;
+    *op = op_out(mop);
     return MPI_SUCCESS;
 }
 
-/* Free the MPI_Op for the given handle, drop the Rust closure, then
- * clear the slot.  Drop ordering: MPI_Op_free first (ADR-0005 Decision 3). */
-int ferrompi_op_free(int32_t handle) {
-    if (handle < 0 || handle >= MAX_OPS) return MPI_ERR_ARG;
-    if (!atomic_load_explicit(&op_used[handle], memory_order_acquire)) return MPI_SUCCESS;  /* already freed */
-    /* Step 1: MPI_Op_free — MPI will not invoke the trampoline after this,
-     * because no pending operation references the op: the last OpRegistration
-     * holder is gone.
-     * Stage through a local because MPI_Op_free takes a non-atomic MPI_Op*;
-     * after it returns, tmp == MPI_OP_NULL, which we store back atomically. */
-    MPI_Op tmp = atomic_load_explicit(&op_table[handle], memory_order_acquire);
-    int ret = MPI_Op_free(&tmp);
-    atomic_store_explicit(&op_table[handle], tmp, memory_order_release);
-    /* If MPI_Op_free failed (an MPI-internal error; op_table never holds a
-     * predefined op), the op is still live and may be invoked.  Dropping the
-     * Rust closure now would leave the trampoline with dangling closure-data
-     * pointers (UB on next invocation).  Return the error without releasing
-     * closure or slot.  Freeing a still-referenced op is legal (MPI-4.1
-     * section 2.5.1), so this is no retryable state; the callers, the last
-     * OpRegistration drop (which logs) and the finalize sweep, never retry. */
-    if (ret != MPI_SUCCESS) {
-        return ret;
-    }
-    /* Step 2: drop the Rust-boxed closure via the Rust callback. */
-    ferrompi_op_drop_closure(handle);
-    /* Step 3: reclaim the slot (also overwrites op_table[handle] with MPI_OP_NULL). */
-    free_op_slot(handle);
-    return ret;
-}
-
-/* Release the op slot WITHOUT calling MPI_Op_free.
- *
- * Used in rollback paths where ferrompi_op_create_user (MPI_Op_create) failed
- * and the slot therefore holds MPI_OP_NULL.  Calling MPI_Op_free on
- * MPI_OP_NULL is implementation-defined; this shim avoids it entirely.
- *
- * The caller must already have called ferrompi_op_drop_closure to drop the
- * Rust closure before calling this function; it is not called here. */
-int ferrompi_op_free_slot_only(int32_t handle) {
-    if (handle < 0 || handle >= MAX_OPS) return MPI_ERR_ARG;
-    free_op_slot(handle);
-    return MPI_SUCCESS;
+/* Free the MPI_Op.  MPI will not invoke the trampoline after this returns,
+ * because no pending operation references the op: the last holder of the op is
+ * gone.  If MPI_Op_free failed, the op is still live and may be invoked, so
+ * the caller keeps its closure and slot; freeing a still-referenced op is
+ * legal (MPI-4.1 section 2.5.1), so this is no retryable state. */
+int ferrompi_op_free(int64_t op) {
+    MPI_Op mop = op_in(op);
+    if (mop == MPI_OP_NULL) return MPI_SUCCESS;
+    return MPI_Op_free(&mop);
 }

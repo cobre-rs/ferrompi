@@ -12,9 +12,15 @@ pub type int64_t = i64;
 
 /// The FFI's one null handle, `FERROMPI_HANDLE_NULL` in the C header: a request
 /// MPI nulled, the receive datatype of a request that is not a receive, the
-/// handle of a `FerrompiComm` for `MPI_COMM_NULL`, `MPI_GROUP_NULL`, and
-/// `MPI_WIN_NULL`. Compare it only with `==` and `!=`.
+/// handle of a `FerrompiComm` for `MPI_COMM_NULL`, `MPI_GROUP_NULL`,
+/// `MPI_WIN_NULL`, and the `user_op` of a reduction that names no user op.
+/// Compare it only with `==` and `!=`.
 pub const NULL_HANDLE: i64 = -1;
+
+/// `FERROMPI_OP_USER` in the C header: the op code with which a reduction shim
+/// takes its op from its `user_op` argument, the `MPI_Op` of a live user op,
+/// and ignores `user_op` for every other code. Keep in sync.
+pub const FERROMPI_OP_USER: int32_t = 64;
 
 /// Mirror of the C `ferrompi_status`.
 #[repr(C)]
@@ -70,12 +76,12 @@ pub const FERROMPI_LOCK_SHARED: int32_t = 1;
 
 // Never routed through the `crate::rt` lifecycle guard: calls legal before
 // init or after finalize (init, lifecycle and version queries), calls that
-// make no MPI call (op-table bookkeeping, error-class mapping, the limit on a
-// string tag's length), `wtime`, which only a live `Mpi` reaches, calls made
-// only from a `Drop` impl, and the op-table calls of `UserOp`'s constructors,
-// which hold an in-flight token from before they take a slot until they have
-// created its op or given the slot back. The error lookup is guarded by hand
-// after this block: MPI 3.1 libraries need not allow it before MPI is
+// make no MPI call (error-class mapping, the limit on a string tag's length),
+// `wtime`, which only a live `Mpi` reaches, calls made only from a `Drop`
+// impl, and `ferrompi_op_create_user`, which `UserOp`'s constructors call
+// under an in-flight token they hold from before they claim a slot until they
+// have created its op or given the slot back. The error lookup is guarded by
+// hand after this block: MPI 3.1 libraries need not allow it before MPI is
 // initialized, nor during or after `MPI_Finalize`.
 extern "C" {
     pub fn ferrompi_init_thread(required: c_int, provided: *mut c_int) -> c_int;
@@ -89,30 +95,14 @@ extern "C" {
     pub fn ferrompi_get_version(version: *mut c_char, len: *mut int32_t) -> c_int;
     pub fn ferrompi_wtime() -> c_double;
     pub fn ferrompi_type_free(type_handle: int64_t) -> c_int;
-    /// Allocate a free slot in the op-slot table.
-    /// Writes the slot index to `*out_slot`.
-    /// Returns MPI_SUCCESS on success, FERROMPI_ERR_OPS_FULL if the table is full.
-    /// Call it only under an in-flight token, which orders the claim after
-    /// `Mpi::init`'s reset of the table.
-    pub fn ferrompi_op_alloc_slot(out_slot: *mut int32_t) -> c_int;
-    /// Create an MPI_Op for the given slot.
+    /// Create the `MPI_Op` whose function is the C trampoline of `slot`.
     /// `commute = 1` → commutative; `commute = 0` → non-commutative.
-    /// Writes the handle (same value as `slot`) to `*out_handle`.
-    pub fn ferrompi_op_create_user(
-        slot: int32_t,
-        commute: int32_t,
-        out_handle: *mut int32_t,
-    ) -> c_int;
-    /// Free the MPI_Op and release the slot.
-    /// Drop ordering: MPI_Op_free → ferrompi_op_drop_closure → free_op_slot.
-    pub fn ferrompi_op_free(handle: int32_t) -> c_int;
-    /// Release the op slot WITHOUT calling MPI_Op_free.
-    ///
-    /// Use this in rollback paths where `MPI_Op_create` failed and the slot
-    /// therefore holds `MPI_OP_NULL`.  Marks the slot as unused.  Does not
-    /// invoke `ferrompi_op_drop_closure` — the caller must have already
-    /// dropped the closure before calling this.
-    pub fn ferrompi_op_free_slot_only(handle: int32_t) -> c_int;
+    /// Writes the op to `*op` on success and leaves it alone otherwise.
+    /// Refuses a `slot` outside `0..MAX_OPS` before any MPI call.
+    pub fn ferrompi_op_create_user(slot: int32_t, commute: int32_t, op: *mut int64_t) -> c_int;
+    /// Free the `MPI_Op`; `NULL_HANDLE` returns success with no MPI call. The
+    /// slot's closure is released only after this returns success.
+    pub fn ferrompi_op_free(op: int64_t) -> c_int;
     /// Compare `error_class` against the linked MPI library's own
     /// `MPI_ERR_*` constants and return a ferrompi-stable index in
     /// `MpiErrorClass`'s declaration order, or -1 if unrecognized.
@@ -546,6 +536,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
+        user_op: int64_t,
         root: int32_t,
         comm: int64_t,
     ) -> c_int;
@@ -556,6 +547,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
+        user_op: int64_t,
         comm: int64_t,
     ) -> c_int;
 
@@ -565,6 +557,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
+        user_op: int64_t,
         comm: int64_t,
     ) -> c_int;
 
@@ -574,6 +567,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
+        user_op: int64_t,
         comm: int64_t,
     ) -> c_int;
 
@@ -621,6 +615,7 @@ guarded_extern! {
         recvcount: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
+        user_op: int64_t,
         comm: int64_t,
     ) -> c_int;
 
@@ -688,6 +683,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
+        user_op: int64_t,
         comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
@@ -698,6 +694,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
+        user_op: int64_t,
         root: int32_t,
         comm: int64_t,
         request: *mut int64_t,
@@ -743,6 +740,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
+        user_op: int64_t,
         comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
@@ -753,6 +751,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
+        user_op: int64_t,
         comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
@@ -820,6 +819,7 @@ guarded_extern! {
         recvcount: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
+        user_op: int64_t,
         comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
@@ -902,6 +902,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
+        user_op: int64_t,
         comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
@@ -923,6 +924,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
+        user_op: int64_t,
         root: int32_t,
         comm: int64_t,
         request: *mut int64_t,
@@ -955,6 +957,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
+        user_op: int64_t,
         comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
@@ -965,6 +968,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
+        user_op: int64_t,
         comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
@@ -1032,6 +1036,7 @@ guarded_extern! {
         recvcount: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
+        user_op: int64_t,
         comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;

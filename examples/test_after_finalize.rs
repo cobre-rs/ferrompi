@@ -26,8 +26,8 @@ fn main() {
 
     assert_eq!(
         Arc::strong_count(&token),
-        1,
-        "finalize sweep must free the live op and drop its closure"
+        2,
+        "finalize leaves the live op to MPI_Finalize and keeps its closure"
     );
 
     assert!(
@@ -78,8 +78,8 @@ fn main() {
         "CustomDatatype::contiguous after finalize must return Err(Finalized)"
     );
 
-    // More than the 16 op-table slots: each call is refused before it takes
-    // a slot. Calls that took slots and kept them would exhaust the table
+    // More than the 16 user-op slots: each call is refused before it takes
+    // a slot. Calls that took slots and kept them would exhaust the slots
     // before the 17th, which would then return Err(ResourceExhausted)
     // instead of Err(Finalized).
     for i in 0..17 {
@@ -100,7 +100,7 @@ fn main() {
     assert_eq!(
         Arc::strong_count(&token),
         1,
-        "dropping UserOp after finalize must not touch the closure the sweep already dropped"
+        "dropping UserOp after finalize drops its closure without calling MPI"
     );
 
     assert!(

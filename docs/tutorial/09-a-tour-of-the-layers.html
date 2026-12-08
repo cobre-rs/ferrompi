@@ -64,7 +64,7 @@ the other processes of the job:</p>
 
 <figure>
 <div class="canvas">
-<svg viewBox="0 0 900 572" role="img" aria-label="One allreduce on its way down through ferrompi’s layers and its result on the way back. Your program calls world.allreduce with two slices and ReduceOp::Sum. The public API, in src/comm/blocking.rs, checks the operation and the lengths, and calls ffi::ferrompi_allreduce with two pointers, the count 4, the datatype tag 1, the operation code 0 and the communicator handle, the MPI_Comm itself. The guard in src/ffi.rs checks the thread and the lifecycle and calls the C function. Below that line the code is C. The C layer, in csrc/ferrompi.c, turns them into MPI’s own values and calls MPI_Allreduce with MPI_DOUBLE, MPI_SUM and MPI_COMM_WORLD. Everything so far is in your program’s binary; the MPI library is libmpi.so.12, loaded when the program starts. It runs the allreduce over shared memory or the network. On the way back, MPI returns MPI_SUCCESS or an error code, the C layer returns that code or its own, the guard returns it or a refusal, and the public API turns it into a Result." style="min-width: 44rem">
+<svg viewBox="0 0 900 572" role="img" aria-label="One allreduce on its way down through ferrompi’s layers and its result on the way back. Your program calls world.allreduce with two slices and ReduceOp::Sum. The public API, in src/comm/blocking.rs, checks the operation and the lengths, and calls ffi::ferrompi_allreduce with two pointers, the count 4, the datatype tag 1, the operation code 0, the null handle for a user-defined operation, and the communicator handle, the MPI_Comm itself. The guard in src/ffi.rs checks the thread and the lifecycle and calls the C function. Below that line the code is C. The C layer, in csrc/ferrompi.c, turns them into MPI’s own values and calls MPI_Allreduce with MPI_DOUBLE, MPI_SUM and MPI_COMM_WORLD. Everything so far is in your program’s binary; the MPI library is libmpi.so.12, loaded when the program starts. It runs the allreduce over shared memory or the network. On the way back, MPI returns MPI_SUCCESS or an error code, the C layer returns that code or its own, the guard returns it or a refusal, and the public API turns it into a Result." style="min-width: 44rem">
   <defs>
     <marker id="lay-down" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M0 0L10 5L0 10z" class="f-accent"/>
@@ -196,9 +196,9 @@ over one process is still a call to the library:</p>
 
 <pre class="output"><code>Thread 1 "one_call" hit Breakpoint 1, 0x… in PMPI_Allreduce () from $PREFIX/lib/libmpi.so.12
 #0  0x… in PMPI_Allreduce () from $PREFIX/lib/libmpi.so.12
-#1  0x… in ferrompi_allreduce (sendbuf=0x…, recvbuf=0x…, count=4, datatype_tag=1, op=0, comm_handle=1140850688) at csrc/ferrompi.c:1305
-#2  0x… in ferrompi::ffi::ferrompi_allreduce (sendbuf=0x…, recvbuf=0x…, count=4, datatype_tag=1, op=0, comm=1140850688) at …/ferrompi/src/ffi.rs:257
-#3  ferrompi::comm::Communicator::allreduce&lt;f64, ferrompi::op::ReduceOp&gt; (self=0x…, send=..., recv=..., op=ferrompi::op::ReduceOp::Sum) at …/ferrompi/src/comm/blocking.rs:279
+#1  0x… in ferrompi_allreduce (sendbuf=0x…, recvbuf=0x…, count=4, datatype_tag=1, op=0, user_op=-1, comm_handle=1140850688) at csrc/ferrompi.c:1140
+#2  0x… in ferrompi::ffi::ferrompi_allreduce (sendbuf=0x…, recvbuf=0x…, count=4, datatype_tag=1, op=0, user_op=-1, comm=1140850688) at …/ferrompi/src/ffi.rs:262
+#3  ferrompi::comm::Communicator::allreduce&lt;f64, ferrompi::op::ReduceOp&gt; (self=0x…, send=..., recv=..., op=ferrompi::op::ReduceOp::Sum) at …/ferrompi/src/comm/blocking.rs:281
 #4  0x… in one_call::main () at examples/one_call.rs:11</code></pre>
 
 <p>Read it from the bottom, one frame for each layer: your <code>main</code>,
@@ -206,10 +206,13 @@ at the line of the call; the public API, <code>Communicator::allreduce</code>,
 whose arguments are still Rust values, <code>f64</code> slices and
 <code>ReduceOp::Sum</code>; the guard,
 <code>ferrompi::ffi::ferrompi_allreduce</code>, where they have become two
-addresses and four integers; the C function of the same name; and the
+addresses and five integers; the C function of the same name; and the
 library. The last integer in both of the C frames is the world communicator:
 MPICH’s <code>MPI_COMM_WORLD</code>, <code>0x44000000</code>, which gdb prints as
-1140850688, widened to 64 bits. Another library has another value.</p>
+1140850688, widened to 64 bits. Another library has another value. The one
+before it, <code>user_op=-1</code>, is the null handle: <code>ReduceOp::Sum</code>
+is predefined, so there is no <code>MPI_Op</code> of a user-defined operation to
+pass.</p>
 
 <p>Frame 3 prints no address. Frame 2 is not a call of its own: the guard is
 marked <code>#[inline(always)]</code>, so the compiler copies its code into
@@ -227,18 +230,19 @@ with the other blocking collectives:</p>
         recv: &amp;mut [T],
         op: impl Into&lt;CollectiveOp&lt;'a, T&gt;&gt;,
     ) -&gt; Result&lt;()&gt; {
-        let op = op.into().code(tag_of::&lt;T&gt;())?;
+        let (op, user_op) = op.into().code(tag_of::&lt;T&gt;())?;
         check_same_len("recv", send.len(), recv.len())?;
         let (sp, n, dt) = buf(send);
         let (rp, _, _) = buf_mut(recv);
         // SAFETY: send.len() == recv.len() is verified above; the two slices cannot alias
         // (&amp;[T] vs &amp;mut [T]).
-        let ret = unsafe { ffi::ferrompi_allreduce(sp, rp, n, dt, op, self.handle) };
+        let ret = unsafe { ffi::ferrompi_allreduce(sp, rp, n, dt, op, user_op, self.handle) };
         Error::check_with_op(ret, "allreduce")
     }</code></pre>
 
 <p>It does three things before it calls C. <code>op.into().code(…)</code>
-turns the operation into the integer C expects, and refuses one that does not
+turns the operation into the two integers C expects, its code and the
+<code>MPI_Op</code> of a user-defined operation, and refuses one that does not
 apply to the element type, such as a bitwise OR of <code>f64</code> values.
 <code>check_same_len</code> refuses buffers of different lengths, which MPI
 would not notice: it would read <code>count</code> elements from one and
@@ -269,6 +273,7 @@ that crosses into C:</p>
     <tr><td><code>&amp;mut recv</code></td><td>its address</td><td><code>void* recvbuf</code></td></tr>
     <tr><td>the element type, <code>f64</code></td><td>the tag 1</td><td><code>int32_t datatype_tag</code></td></tr>
     <tr><td><code>ReduceOp::Sum</code></td><td>the code 0</td><td><code>int32_t op</code></td></tr>
+    <tr><td>no user-defined operation</td><td>the null handle, <code>-1</code></td><td><code>int64_t user_op</code></td></tr>
     <tr><td><code>world</code></td><td>its <code>MPI_Comm</code>, in 64 bits</td><td><code>int64_t comm_handle</code></td></tr>
     <tr><td>the result</td><td>0, or an error code</td><td><code>int</code>, returned</td></tr>
   </tbody>
@@ -299,6 +304,7 @@ exactly like the C function it calls:</p>
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
+        user_op: int64_t,
         comm: int64_t,
     ) -&gt; c_int;</code></pre>
 
@@ -366,15 +372,16 @@ why ferrompi needs them.</p>
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int64_t comm_handle
 ) {
     MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
     if (count &gt; INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION &gt;= 4
         return MPI_Allreduce_c(sb, recvbuf, (MPI_Count)count, dt, mpi_op, comm);
 #else
@@ -387,8 +394,9 @@ why ferrompi needs them.</p>
 <p>Each integer becomes an MPI value. The datatype tag goes through a
 <code>switch</code>, <code>get_datatype</code>, to <code>MPI_DOUBLE</code>, and
 the operation code through another, <code>get_op</code>, to
-<code>MPI_SUM</code>. The communicator handle is the <code>MPI_Comm</code>
-itself, and <code>comm_in</code> copies it back out of its 64 bits:</p>
+<code>MPI_SUM</code>, unless the code is <code>FERROMPI_OP_USER</code>: then the
+<code>MPI_Op</code> is the one in <code>user_op</code>. The communicator handle
+is the <code>MPI_Comm</code> itself, and <code>comm_in</code> copies it back out of its 64 bits:</p>
 
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>static inline MPI_Comm comm_in(int64_t v) {
     return v == FERROMPI_HANDLE_NULL ? MPI_COMM_NULL : comm_from_i64(v);
@@ -592,8 +600,8 @@ first:</p>
         };</code></pre>
 
 <p>ferrompi’s codes are the ones the guard and the C layer return without
-calling MPI: the guard’s refusals, a full table in the C layer, a call the
-library is too old for. They are negative, in the −7000s, and MPI’s never are,
+calling MPI: the guard’s refusals, a group with a member outside the
+communicator, a call the library is too old for. They are negative, in the −7000s, and MPI’s never are,
 so the two cannot collide. Any other code is MPI’s.
 <code>ferrompi_error_info</code>, in C, asks the library for its class and
 message, with <code>MPI_Error_class</code> and <code>MPI_Error_string</code>,
@@ -745,9 +753,9 @@ tag for, and it is sealed, so no other crate can add one. An allreduce of
   <thead><tr><th>Layer</th><th>Refuses</th><th>The program gets</th></tr></thead>
   <tbody>
     <tr><td>compiler</td><td>an element type ferrompi cannot send; a shared slice where MPI writes</td><td>a build error</td></tr>
-    <tr><td>public API</td><td>an operation that does not apply to the type; buffers whose lengths do not fit the call</td><td><code>Error::InvalidArgument</code>, <code>Error::BufferSize</code></td></tr>
+    <tr><td>public API</td><td>an operation that does not apply to the type; buffers whose lengths do not fit the call; a seventeenth user-defined operation</td><td><code>Error::InvalidArgument</code>, <code>Error::BufferSize</code>, <code>Error::ResourceExhausted</code></td></tr>
     <tr><td>guard</td><td>a call from a thread the level does not allow; a call before init or after finalize</td><td><code>Error::ThreadLevelViolation</code>, <code>Error::InvalidState</code>, <code>Error::Finalized</code></td></tr>
-    <tr><td>C layer</td><td>a full table; a count too large for the library; an unknown datatype</td><td><code>Error::ResourceExhausted</code>, or <code>Error::Mpi</code> with <code>ERR_COUNT</code> or <code>ERR_TYPE</code></td></tr>
+    <tr><td>C layer</td><td>a count too large for the library; an unknown datatype</td><td><code>Error::Mpi</code> with <code>ERR_COUNT</code> or <code>ERR_TYPE</code></td></tr>
     <tr><td>MPI library</td><td>whatever it checks: ranks, tags, communicators, types, and what goes wrong on the network</td><td><code>Error::Mpi</code>, with the class and the library’s message</td></tr>
   </tbody>
 </table>
@@ -765,7 +773,7 @@ mistakes reach no layer at all: the <code>f64</code> values received as
 <h2 id="what-a-program-links">What a program links</h2>
 
 <p>The C layer is compiled into a static library, <code>libferrompi.a</code>,
-of 153 functions, most of them one for each MPI call ferrompi wraps. A program
+of 151 functions, most of them one for each MPI call ferrompi wraps. A program
 contains only the ones it uses. These are the <code>ferrompi_</code> functions
 <code>one_call</code> defines:</p>
 
@@ -778,20 +786,18 @@ T ferrompi_error_class_index
 T ferrompi_error_info
 T ferrompi_finalize
 T ferrompi_finalized
-T ferrompi_init_thread
-T ferrompi_op_drop_closure
-T ferrompi_op_free</code></pre>
+T ferrompi_init_thread</code></pre>
 
-<p>Nine are C: the call <code>one_call</code> makes, and the ones init, finalize,
-the world communicator, the error path and the drops of a communicator and an
-operation need. The other, <code>ferrompi_op_drop_closure</code>, is
-Rust, in <code>src/op.rs</code>. The C layer calls it when it frees a
-user-defined operation, as finalize does with any left in its table, so calls
-cross the boundary upward too. <a href="12-user-defined-reductions-and-derived-datatypes.html#closure-as-op">Chapter 12</a> follows a user-defined operation,
-whose function MPI calls through C into Rust. No binding generator is involved
-in either direction: each side declares the other’s functions by hand.</p>
+<p>All eight are C: the call <code>one_call</code> makes, and the ones init,
+finalize, the world communicator, the error path and the drop of a communicator
+need. Calls cross the boundary upward too, though <code>one_call</code> makes
+none: <a href="12-user-defined-reductions-and-derived-datatypes.html#closure-as-op">Chapter 12</a>
+follows a user-defined operation, whose function MPI calls through C into Rust,
+by way of <code>rust_user_op_invoke</code>, in <code>src/op.rs</code>. No
+binding generator is involved in either direction: each side declares the
+other’s functions by hand.</p>
 
-<p>The other 144 C functions were dropped by the linker. The cc crate compiles
+<p>The other 143 C functions were dropped by the linker. The cc crate compiles
 the C file with <code>-ffunction-sections</code>, which puts each function in
 a section of its own, and rustc links with <code>--gc-sections</code>, which
 drops every section nothing refers to. What is left needs these names from the
@@ -810,21 +816,18 @@ MPI_Error_class
 MPI_Error_string
 MPI_Finalize
 MPI_Finalized
-MPI_Init_thread
-MPI_Op_free</code></pre>
+MPI_Init_thread</code></pre>
 
 <p><code>MPI_Allreduce_c</code> is there although <code>one_call</code> never
 sends two billion elements: <code>ferrompi_allreduce</code> names it, so the
 program needs it, and a library without it would fail to load the program.
 Built against a library older than MPI 4.0, the <code>#if</code> leaves the
-name out. The free functions come from the drops of a communicator and an
-operation, and from finalize, which frees the operations left in the C
-layer’s table.</p>
+name out. <code>MPI_Comm_free</code> comes from the drop of a communicator.</p>
 
 <h2 id="what-the-layers-cost">What the layers cost</h2>
 
 <p>Each layer adds work to a call: the guard’s load and compare, the checks
-in the public API, the switches and the table lookup in C.
+in the public API, the switches in C.
 <code>benches/ffi_overhead.rs</code> measures it, by timing each call through
 ferrompi against the same MPI call made directly, on one process so that no
 network hides the difference. Its first case times a direct call against
@@ -879,26 +882,27 @@ few statics:</p>
     <tr><td><code>STATE</code></td><td><code>src/rt.rs</code></td><td>the lifecycle and the thread level: the byte the guard reads on every call</td></tr>
     <tr><td><code>ON_INIT_THREAD</code></td><td><code>src/rt.rs</code></td><td>a thread-local flag, set on the thread that initialized MPI</td></tr>
     <tr><td><code>IN_FLIGHT</code></td><td><code>src/rt.rs</code></td><td>the calls in MPI at <code>Serialized</code> and <code>Multiple</code>, which finalize waits for, counted in shards so threads do not contend</td></tr>
-    <tr><td><code>REGISTRY</code></td><td><code>src/op.rs</code></td><td>the closures of user-defined operations, by slot</td></tr>
+    <tr><td><code>REGISTRY</code></td><td><code>src/op.rs</code></td><td>the closures of user-defined operations, by slot, and which slots are taken</td></tr>
     <tr><td><code>LIVE_WINDOWS</code></td><td><code>src/window.rs</code></td><td>the number of windows alive, which keeps finalize from running under one</td></tr>
     <tr><td><code>WORLD</code></td><td><code>src/comm/mod.rs</code></td><td>the handle of <code>MPI_COMM_WORLD</code>, written once at init: a drop of a communicator that holds it makes no call</td></tr>
-    <tr><td><code>op_table</code></td><td><code>csrc/ferrompi.c</code></td><td>MPI’s own handles, by the index Rust holds</td></tr>
   </tbody>
 </table>
 </div>
 
-<p>The C table has a fixed size, set in the source:</p>
+<p>The number of slots is fixed by the number of C trampolines, set in the
+source:</p>
 
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>// Maximum number of concurrent user-defined MPI_Op objects
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>// Number of user-op trampolines, hence of concurrent user-defined MPI_Op
+// objects. src/op.rs mirrors it as MAX_OPS and owns which of the slots is taken.
 #define MAX_OPS 16</code></pre>
 
 <p>A program that holds more than sixteen user operations at once gets
 <code>Error::ResourceExhausted</code>. A communicator, a group and a window are
-not held in a table, so no number of them does. The architecture guide’s
-<a href="../ferrompi/doc/architecture/index.html#handle-tables">handle
-tables</a> section describes how slots are claimed and freed, and
-<a href="10-the-c-shim.html#threads">chapter 10</a> shows how threads share
-the table.</p>
+not held in a table, so no number of them does, and the <code>MPI_Op</code> of
+a user operation is not held in one either: the table holds its closure.
+<a href="10-the-c-shim.html#six-tables">Chapter 10</a> shows how slots are
+claimed and freed, and <a href="10-the-c-shim.html#threads">how threads share
+the table</a>.</p>
 
 <h2 id="source-map">A map of the source</h2>
 
@@ -942,11 +946,11 @@ search finds them all:</p>
 
 <pre data-lang="bash"><code>git grep -n 'ferrompi_barrier\b' -- src csrc</code></pre>
 
-<pre class="output"><code>csrc/ferrompi.c:785:int ferrompi_barrier(int64_t comm_handle) {
-csrc/ferrompi.h:225:int ferrompi_barrier(int64_t comm);
-src/comm/blocking.rs:27:        // communicator table. ferrompi_barrier delegates to MPI_Barrier which requires no
+<pre class="output"><code>csrc/ferrompi.c:618:int ferrompi_barrier(int64_t comm_handle) {
+csrc/ferrompi.h:228:int ferrompi_barrier(int64_t comm);
+src/comm/blocking.rs:27:        // ferrompi_barrier delegates to MPI_Barrier which requires no buffers; only a
 src/comm/blocking.rs:29:        let ret = unsafe { ffi::ferrompi_barrier(self.handle) };
-src/ffi.rs:416:    pub fn ferrompi_barrier(comm: int64_t) -&gt; c_int;</code></pre>
+src/ffi.rs:421:    pub fn ferrompi_barrier(comm: int64_t) -&gt; c_int;</code></pre>
 
 <p>The architecture guide’s
 <a href="../ferrompi/doc/architecture/index.html#entry-point-pattern">entry-point

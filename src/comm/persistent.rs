@@ -129,7 +129,7 @@ impl Communicator {
         op: impl Into<CollectiveOp<'a, T>>,
     ) -> Result<PersistentRequest<T>> {
         let op = op.into();
-        let code = op.code(tag_of::<T>())?;
+        let (code, user_op) = op.code(tag_of::<T>())?;
         check_same_len("recv", send.len(), recv.len())?;
         let mut request_handle: i64 = 0;
         let (sp, n, dt) = vec_buf(&send);
@@ -141,7 +141,16 @@ impl Communicator {
         // `PersistentRequest::new_pair`, and a user op is cloned into it, so its closure
         // outlives every start.
         let ret = unsafe {
-            ffi::ferrompi_allreduce_init(sp, rp, n, dt, code, self.handle, &mut request_handle)
+            ffi::ferrompi_allreduce_init(
+                sp,
+                rp,
+                n,
+                dt,
+                code,
+                user_op,
+                self.handle,
+                &mut request_handle,
+            )
         };
         Error::check_with_op(ret, "allreduce_init")?;
         let mut request = PersistentRequest::new_pair(request_handle, send, recv, Vec::new());
@@ -173,7 +182,7 @@ impl Communicator {
         op: impl Into<CollectiveOp<'a, T>>,
     ) -> Result<PersistentRequest<T>> {
         let op = op.into();
-        let code = op.code(tag_of::<T>())?;
+        let (code, user_op) = op.code(tag_of::<T>())?;
         let mut request_handle: i64 = 0;
         let (p, n, dt) = vec_buf_mut(&mut data);
         // SAFETY: `p` and `n` describe `data`'s heap allocation, taken from the `Vec` by
@@ -190,6 +199,7 @@ impl Communicator {
                 n,
                 dt,
                 code,
+                user_op,
                 self.handle,
                 &mut request_handle,
             )
@@ -247,7 +257,7 @@ impl Communicator {
         root: i32,
     ) -> Result<PersistentRequest<T>> {
         let op = op.into();
-        let code = op.code(tag_of::<T>())?;
+        let (code, user_op) = op.code(tag_of::<T>())?;
         if self.rank == root {
             check_same_len("recv", send.len(), recv.len())?;
         }
@@ -264,7 +274,17 @@ impl Communicator {
         // both under the ownership invariant documented on `PersistentRequest::new_pair`,
         // and a user op is cloned into it, so its closure outlives every start.
         let ret = unsafe {
-            ffi::ferrompi_reduce_init(sp, rp, n, dt, code, root, self.handle, &mut request_handle)
+            ffi::ferrompi_reduce_init(
+                sp,
+                rp,
+                n,
+                dt,
+                code,
+                user_op,
+                root,
+                self.handle,
+                &mut request_handle,
+            )
         };
         Error::check_with_op(ret, "reduce_init")?;
         let mut request = PersistentRequest::new_pair(request_handle, send, recv, Vec::new());
@@ -324,7 +344,7 @@ impl Communicator {
         root: i32,
     ) -> Result<PersistentRequest<T>> {
         let op = op.into();
-        let code = op.code(tag_of::<T>())?;
+        let (code, user_op) = op.code(tag_of::<T>())?;
         let mut request_handle: i64 = 0;
         let (p, n, dt) = vec_buf_mut(&mut data);
         let sendbuf = if self.rank == root {
@@ -349,6 +369,7 @@ impl Communicator {
                 n,
                 dt,
                 code,
+                user_op,
                 root,
                 self.handle,
                 &mut request_handle,
@@ -595,7 +616,7 @@ impl Communicator {
         op: impl Into<CollectiveOp<'a, T>>,
     ) -> Result<PersistentRequest<T>> {
         let op = op.into();
-        let code = op.code(tag_of::<T>())?;
+        let (code, user_op) = op.code(tag_of::<T>())?;
         check_same_len("recv", send.len(), recv.len())?;
         let mut request_handle: i64 = 0;
         let (sp, n, dt) = vec_buf(&send);
@@ -607,7 +628,16 @@ impl Communicator {
         // `PersistentRequest::new_pair`, and a user op is cloned into it, so its closure
         // outlives every start.
         let ret = unsafe {
-            ffi::ferrompi_scan_init(sp, rp, n, dt, code, self.handle, &mut request_handle)
+            ffi::ferrompi_scan_init(
+                sp,
+                rp,
+                n,
+                dt,
+                code,
+                user_op,
+                self.handle,
+                &mut request_handle,
+            )
         };
         Error::check_with_op(ret, "scan_init")?;
         let mut request = PersistentRequest::new_pair(request_handle, send, recv, Vec::new());
@@ -659,7 +689,7 @@ impl Communicator {
         op: impl Into<CollectiveOp<'a, T>>,
     ) -> Result<PersistentRequest<T>> {
         let op = op.into();
-        let code = op.code(tag_of::<T>())?;
+        let (code, user_op) = op.code(tag_of::<T>())?;
         check_same_len("recv", send.len(), recv.len())?;
         let mut request_handle: i64 = 0;
         let (sp, n, dt) = vec_buf(&send);
@@ -671,7 +701,16 @@ impl Communicator {
         // both under the ownership invariant documented on `PersistentRequest::new_pair`,
         // and a user op is cloned into it, so its closure outlives every start.
         let ret = unsafe {
-            ffi::ferrompi_exscan_init(sp, rp, n, dt, code, self.handle, &mut request_handle)
+            ffi::ferrompi_exscan_init(
+                sp,
+                rp,
+                n,
+                dt,
+                code,
+                user_op,
+                self.handle,
+                &mut request_handle,
+            )
         };
         Error::check_with_op(ret, "exscan_init")?;
         let mut request = PersistentRequest::new_pair(request_handle, send, recv, Vec::new());
@@ -791,7 +830,7 @@ impl Communicator {
         op: impl Into<CollectiveOp<'a, T>>,
     ) -> Result<PersistentRequest<T>> {
         let op = op.into();
-        let code = op.code(tag_of::<T>())?;
+        let (code, user_op) = op.code(tag_of::<T>())?;
         check_same_len(
             "recv",
             rank_block("send", send.len(), self.size)?,
@@ -813,6 +852,7 @@ impl Communicator {
                 n,
                 dt,
                 code,
+                user_op,
                 self.handle,
                 &mut request_handle,
             )

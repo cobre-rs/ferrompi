@@ -8,18 +8,19 @@ use crate::ffi;
 /// Result type for MPI operations.
 pub type Result<T> = std::result::Result<T, Error>;
 
-// Internal resource-exhaustion sentinels returned by the C layer when a
-// fixed-size handle table is full. Negative so they never collide with MPI
-// return codes (which are non-negative); intercepted in [`Error::from_code`]
-// and mapped to [`Error::ResourceExhausted`]. These MUST match the
-// `FERROMPI_ERR_*_FULL` defines in `csrc/ferrompi.h`.
+// Retired resource-exhaustion sentinels. The C layer once returned one of these
+// negative codes, which never collide with MPI return codes (which are
+// non-negative), when a fixed-size table was full. No table is left, so no
+// code of this block is returned or mapped, and none is to be reused; the
+// user-op registry builds [`Error::ResourceExhausted`] itself.
 // -7001 is retired: it was the request table's full code, removed in 0.8.0. Do
 // not reuse it.
 // -7002 is retired: it was the communicator table's full code, removed in 0.8.0.
 // Do not reuse it.
 // -7003 is retired: it was the datatype table's full code, removed in 0.8.0. Do
 // not reuse it.
-const FERROMPI_ERR_OPS_FULL: i32 = -7004;
+// -7004 is retired: it was the operation table's full code, removed in 0.8.0. Do
+// not reuse it.
 // -7005 is retired: it was the window table's full code, removed in 0.8.0. Do
 // not reuse it.
 // -7006 is retired: it was the group table's full code, removed in 0.8.0. Do
@@ -54,26 +55,14 @@ pub(crate) const FERROMPI_ERR_NOT_INITIALIZED: i32 = -7103;
 /// Identifies which internal ferrompi handle table was exhausted in an
 /// [`Error::ResourceExhausted`].
 ///
-/// Each variant corresponds to a fixed-size table in the C layer (e.g.
-/// `MAX_OPS`). The `Display` form is the lowercase resource noun used in the
-/// error message.
+/// Each variant corresponds to a fixed-size table of ferrompi. The `Display`
+/// form is the lowercase resource noun used in the error message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 #[non_exhaustive]
 pub enum ResourceKind {
-    /// Custom reduction-operation table (`MAX_OPS`).
+    /// The 16 user-op slots.
     #[error("operation")]
     Operation,
-}
-
-impl ResourceKind {
-    /// Map a C-layer resource-exhaustion sentinel to its `ResourceKind`, or
-    /// `None` if `code` is not one of the `FERROMPI_ERR_*_FULL` sentinels.
-    fn from_sentinel(code: i32) -> Option<Self> {
-        match code {
-            FERROMPI_ERR_OPS_FULL => Some(ResourceKind::Operation),
-            _ => None,
-        }
-    }
 }
 
 /// MPI error class, categorizing the type of MPI error.
@@ -429,12 +418,6 @@ impl Error {
             return Error::Internal("from_code called with success code 0".into());
         }
 
-        // Resource-exhaustion sentinels from the C layer are negative; MPI
-        // codes are non-negative. Map them before touching the MPI runtime —
-        // MPI_Error_class on a synthetic negative code is undefined behavior.
-        if let Some(resource) = ResourceKind::from_sentinel(code) {
-            return Error::ResourceExhausted { resource };
-        }
         if code == FERROMPI_ERR_FINALIZED {
             return Error::Finalized;
         }
@@ -681,19 +664,6 @@ mod tests {
     }
 
     #[test]
-    fn from_code_maps_resource_exhaustion_sentinels() {
-        // Sentinels are intercepted before any MPI FFI call, so this is safe
-        // to run without an initialized MPI runtime.
-        let cases = [(-7004, ResourceKind::Operation)];
-        for (code, expected) in cases {
-            match Error::from_code(code) {
-                Error::ResourceExhausted { resource } => assert_eq!(resource, expected),
-                other => panic!("expected ResourceExhausted for code {code}, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
     fn from_code_maps_guard_sentinels() {
         // Guard sentinels are intercepted before any MPI FFI call, so this is
         // safe to run without an initialized MPI runtime.
@@ -742,18 +712,6 @@ mod tests {
         match Error::from_code_with_op(FERROMPI_ERR_NOT_SUPPORTED, "broadcast_init") {
             Error::NotSupported(op) => assert_eq!(op, "broadcast_init"),
             other => panic!("expected Error::NotSupported, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn from_code_with_op_preserves_resource_exhaustion() {
-        // The operation name is dropped (ResourceExhausted carries no operation
-        // field) but the resource must survive the with_op delegation.
-        match Error::from_code_with_op(-7004, "op_create") {
-            Error::ResourceExhausted { resource } => {
-                assert_eq!(resource, ResourceKind::Operation);
-            }
-            other => panic!("expected ResourceExhausted, got {other:?}"),
         }
     }
 

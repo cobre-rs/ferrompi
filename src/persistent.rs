@@ -1026,7 +1026,10 @@ mod tests {
     /// the registration is forgotten, because dropping it would call one.
     #[test]
     fn drop_of_an_inactive_request_releases_the_op() {
-        let registration = Arc::new(OpRegistration { slot: 9 });
+        let registration = Arc::new(OpRegistration {
+            slot: 9,
+            op: ffi::NULL_HANDLE,
+        });
         let mut req = PersistentRequest::new(ffi::NULL_HANDLE, vec![0u8; 4]);
         req.op = Some(Arc::clone(&registration));
         assert_eq!(Arc::strong_count(&registration), 2);

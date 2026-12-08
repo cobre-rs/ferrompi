@@ -102,6 +102,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`Error::Finalized` displays "MPI has been finalized or the Mpi handle
   dropped"** instead of "MPI has been finalized": it is also returned after
   a dropped `Mpi` skipped `MPI_Finalize`, when MPI is still initialized.
+- **A user-op `CollectiveOp`'s `Debug` prints `OpRegistration { slot: N, .. }`**
+  instead of `OpRegistration { slot: N }`: the registration now also holds the
+  `MPI_Op`, which `Debug` leaves out.
 - **`CustomDatatype`'s `Debug` prints `extent`, `true_lb` and `true_extent`**
   and no longer prints the handle.
 - **Dropping an empty `Group` follows the thread rule of every other `Group`.**
