@@ -147,6 +147,26 @@ static inline int64_t win_out(MPI_Win w) {
 // MPI_THREAD_SERIALIZED or MPI_THREAD_MULTIPLE: below that the Rust guard
 // admits one thread. group_calls_overlap is written once, by
 // ferrompi_init_thread, before a second thread can hold a handle.
+//
+// MPI_Win_get_group, MPI_Win_post and MPI_Win_complete run outside the lock
+// as well, and MPICH 4.2 writes a group lazily inside each: MPI_Win_get_group
+// builds the window communicator's group on first use, and post and complete
+// build the member list of that group when its ranks are not in order. That
+// is safe because no other thread reaches the group they write:
+//  - In MPICH the window's communicator is a private duplicate, so no other
+//    handle names its group. In Open MPI the window's group is its parent
+//    communicator's own group object, which another thread can hold;
+//    MPI_Win_get_group and MPI_Group_free change it only through a reference
+//    count that Open MPI updates atomically when threads are in use, and its
+//    one in-place write is a compare-and-swap. That covers only those two
+//    calls there.
+//  - The copy MPI_Win_get_group returns never leaves Win::group_access, which
+//    frees it.
+//  - Win is !Sync, so two threads never use one window at once. Being !Send
+//    alone would not be enough.
+// MPI_Win_complete blocks, so it cannot take the lock. Any accessor that hands
+// a window's group to a caller must return a copy made under GROUP_CALL,
+// never the group MPI_Win_get_group returns.
 static pthread_mutex_t group_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int group_calls_overlap;
 
@@ -3347,8 +3367,9 @@ int ferrompi_testsome(int64_t count, int64_t* requests, const int64_t* recv_type
  * barriers. On a failure the window is never freed: MPI_Win_free is
  * collective, and a peer whose own zeroing succeeded still holds a live
  * window that only its own teardown can free. The caller must not call
- * MPI_Win_free here; it reports the leak through its *leaked flag so the
- * Rust side counts the window as alive. */
+ * MPI_Win_free here: it reports the leak through its own *leaked out-flag,
+ * which this helper does not take, so the Rust side counts the window as
+ * alive. */
 static int zero_own_segment(MPI_Win win, MPI_Comm comm, void* base, MPI_Aint size) {
     int ret = MPI_Win_lock_all(MPI_MODE_NOCHECK, win);
     int locked = (ret == MPI_SUCCESS);

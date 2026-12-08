@@ -2961,7 +2961,10 @@ impl<T: MpiDatatype> Win<T> {
     ///   `Error::ThreadLevelViolation`, as those variants describe): no window
     ///   is created on this rank, and the other ranks can then block creating
     ///   the window.
-    /// - The MPI call fails (`Error::Mpi` with `operation: Some("win_create")`).
+    /// - The MPI call fails (`Error::Mpi` with `operation: Some("win_create")`);
+    ///   this can happen on some ranks only, and a peer whose own call returned
+    ///   a window then blocks in its collective `Drop` (`MPI_Win_free`) waiting
+    ///   for this rank.
     ///
     /// # Example
     ///
@@ -4028,6 +4031,24 @@ impl<T: MpiDatatype> Win<T> {
     /// The access set of a `start` epoch to `group`: its members' ranks in this
     /// window's communicator. A member outside that communicator makes the
     /// group erroneous for `MPI_Win_start` (MPI-4.1 §12.5.2), so it is refused.
+    ///
+    /// `MPI_Win_get_group` here, and `MPI_Win_post` and `MPI_Win_complete` in
+    /// `post` and `start`, run outside the C layer's group lock, which
+    /// `MPI_Win_complete` could not hold because it blocks. MPICH 4.2 writes a
+    /// group lazily in each of them. That is safe because no other thread
+    /// reaches the group they write:
+    /// - The window's group copy never leaves this function: `win_group` owns
+    ///   it and frees it on drop.
+    /// - `Win` is `!Sync`, so two threads never use one window at once. Being
+    ///   `!Send` alone would not be enough.
+    /// - In MPICH the window's communicator is a private duplicate. In Open MPI
+    ///   the window's group is the parent communicator's own group object, which
+    ///   another thread can hold; `MPI_Win_get_group` and `MPI_Group_free`
+    ///   change it only through an atomic reference count and a
+    ///   compare-and-swap. That covers only those two calls there.
+    ///
+    /// Any accessor that hands a window's group to a caller must return a copy
+    /// made under the group lock.
     fn group_access(&self, group: &Group) -> Result<Access> {
         let mut win_group = ffi::NULL_HANDLE;
         // SAFETY: `win_handle` is a valid MPI window handle, and `win_group` is
@@ -4452,9 +4473,9 @@ impl<T: MpiDatatype> Drop for Win<T> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        check_fence_asserts, check_rma_target, fits_atomic, post_ran_mpi, window_word, Access,
-        Error, Win, WinFenceAssert, WinPscwAssert, WinView, WINDOW_WORD_LEN_MASK,
-        WINDOW_WORD_REJECT,
+        check_fence_asserts, check_rma_target, counted_window_call, fits_atomic, live_windows,
+        mark_window_gone, post_ran_mpi, window_word, Access, Error, Win, WinFenceAssert,
+        WinPscwAssert, WinView, WINDOW_WORD_LEN_MASK, WINDOW_WORD_REJECT,
     };
     use crate::error::{FERROMPI_ERR_FINALIZED, FERROMPI_ERR_THREAD_LEVEL};
     use crate::ffi::NULL_HANDLE;
@@ -5058,6 +5079,37 @@ pub(crate) mod tests {
             no_check != 0 && no_store != 0 && both != no_check && both != no_store,
             "no_check {no_check}, no_store {no_store}, both {both}"
         );
+    }
+
+    /// Called by the one test that initializes MPI, because `counted_window_call`
+    /// opens its in-flight span through the lifecycle guard, which refuses every
+    /// call in a process where MPI was never initialized. The closures make no
+    /// MPI call. A call that failed keeps its window counted only when its shim
+    /// set the leak flag, which is what keeps `Mpi` from calling `MPI_Finalize`
+    /// with that window alive.
+    pub(crate) fn leak_flag_decides_whether_a_failed_call_keeps_its_count() {
+        let run = |ret: i32, leak: bool| {
+            let before = live_windows();
+            let mut handle = NULL_HANDLE;
+            let result = counted_window_call("win_allocate", &mut handle, |_, leaked| {
+                if leak {
+                    // SAFETY: `counted_window_call` passes a pointer to its own
+                    // flag, valid for this write.
+                    unsafe { *leaked = 1 };
+                }
+                ret
+            });
+            let counted = live_windows() == before + 1;
+            if counted {
+                mark_window_gone();
+            }
+            assert_eq!(live_windows(), before, "the count was not restored");
+            (result.is_ok(), counted)
+        };
+
+        assert_eq!(run(FERROMPI_ERR_FINALIZED, false), (false, false));
+        assert_eq!(run(FERROMPI_ERR_FINALIZED, true), (false, true));
+        assert_eq!(run(0, false), (true, true));
     }
 
     /// Called by the one test that initializes MPI. Every constructor returns a

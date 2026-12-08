@@ -1179,6 +1179,7 @@ mod tests {
         #[cfg(feature = "rma")]
         {
             crate::window::tests::window_handles_and_put_count(&world);
+            crate::window::tests::leak_flag_decides_whether_a_failed_call_keeps_its_count();
             crate::request::tests::epoch_completes_pending_rput(&world);
         }
     }
