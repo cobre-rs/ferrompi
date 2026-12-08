@@ -32,6 +32,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   returns `Error::ResourceExhausted` for a full table, and
   `ResourceKind::Group` is removed. Migration: delete any match arm that names
   `ResourceKind::Group`.
+- **Windows are no longer held in a 256-slot table.** A window is the
+  `MPI_Win` the library returned, passed by value, so no window constructor
+  returns `Error::ResourceExhausted` for a full table, and
+  `ResourceKind::Window` is removed. Migration: delete any match arm that names
+  `ResourceKind::Window`.
 
 ### Added
 

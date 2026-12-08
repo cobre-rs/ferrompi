@@ -26,7 +26,7 @@
  * ============================================================ */
 
 // A handle that crosses to Rust by value (a matched message, a committed
-// derived datatype, a request, a communicator, a group) travels in an
+// derived datatype, a request, a communicator, a group, a window) travels in an
 // int64_t: an integer handle in MPICH, a pointer in Open MPI and in the MPI
 // 5.0 ABI. The int64_t is zero-filled before the handle is copied in, and the
 // _Static_assert stops the build against a library whose handle is larger.
@@ -49,6 +49,7 @@ FERROMPI_BY_VALUE(MPI_Datatype, datatype)
 FERROMPI_BY_VALUE(MPI_Request, request)
 FERROMPI_BY_VALUE(MPI_Comm, comm)
 FERROMPI_BY_VALUE(MPI_Group, group)
+FERROMPI_BY_VALUE(MPI_Win, win)
 
 // MPI_REQUEST_NULL crosses as FERROMPI_HANDLE_NULL, the one null handle of the
 // FFI. A posting shim never returns it: only completion write-back does.
@@ -80,9 +81,11 @@ static inline int64_t comm_out(MPI_Comm c) {
 // MPI_GROUP_NULL crosses as FERROMPI_HANDLE_NULL. MPI_GROUP_EMPTY, the
 // predefined empty group, crosses as its own value, like any other group.
 // A Group never holds the null value, and a shim given it answers by its own
-// rule: comm_create, comm_create_group, comm_create_from_group, union,
-// intersection, difference, range_incl, range_excl, compare and
-// translate_ranks return MPI_ERR_ARG, win_post and win_start return
+// rule: comm_create, comm_create_group, union, intersection, difference,
+// range_incl, range_excl, compare and translate_ranks return MPI_ERR_ARG, and
+// so does comm_create_from_group where the library has
+// MPI_Comm_create_from_group (without it, the stub returns
+// FERROMPI_ERR_NOT_SUPPORTED for every input); win_post and win_start return
 // MPI_ERR_GROUP, incl, excl, size and rank leave it to MPI, and free returns
 // MPI_SUCCESS.
 static inline MPI_Group group_in(int64_t v) {
@@ -91,6 +94,17 @@ static inline MPI_Group group_in(int64_t v) {
 
 static inline int64_t group_out(MPI_Group g) {
     return g == MPI_GROUP_NULL ? FERROMPI_HANDLE_NULL : group_to_i64(g);
+}
+
+// MPI_WIN_NULL crosses as FERROMPI_HANDLE_NULL. No creating shim writes it. A
+// window shim given it returns MPI_ERR_WIN before any MPI call, except
+// ferrompi_win_free, which returns MPI_SUCCESS.
+static inline MPI_Win win_in(int64_t v) {
+    return v == FERROMPI_HANDLE_NULL ? MPI_WIN_NULL : win_from_i64(v);
+}
+
+static inline int64_t win_out(MPI_Win w) {
+    return w == MPI_WIN_NULL ? FERROMPI_HANDLE_NULL : win_to_i64(w);
 }
 
 /* ============================================================
@@ -115,19 +129,6 @@ static inline int64_t group_out(MPI_Group g) {
 #if MPI_VERSION >= 4 || (defined(OMPI_MAJOR_VERSION) && OMPI_MAJOR_VERSION >= 5)
 #define FERROMPI_HAVE_MPI4_COLLECTIVES 1
 #endif
-
-// Maximum number of concurrent RMA windows
-#define MAX_WINDOWS 256
-
-// Window table
-// win_used uses C11 atomics to eliminate data races under MPI_THREAD_MULTIPLE.
-// alloc_win uses a CAS loop; free_win uses atomic_store (release); readers use
-// atomic_load (acquire).  See docs/adr/0002-handle-tables.md for the full
-// rationale.  (The small fixed tables — windows and ops — use the dense
-// per-slot used-flag scan.)
-static MPI_Win win_table[MAX_WINDOWS];
-static atomic_int win_used[MAX_WINDOWS];  // 1 if slot is in use
-static atomic_int next_win_hint;
 
 // Serialises the MPI group calls that can write an object two threads share.
 // MPICH 4.2 builds a group's ordered member list on first use, inside
@@ -200,11 +201,6 @@ static void init_tables(void) {
         return;  /* another thread already initialized */
     }
 
-    for (int i = 0; i < MAX_WINDOWS; i++) {
-        win_table[i] = MPI_WIN_NULL;
-        atomic_init(&win_used[i], 0);
-    }
-    atomic_init(&next_win_hint, 0);
     for (int i = 0; i < MAX_OPS; i++) {
         atomic_init(&op_table[i], MPI_OP_NULL);
         atomic_init(&op_used[i], 0);
@@ -237,76 +233,6 @@ static void abort_if_pending_after_failure(int err) {
 #else
     (void)err;
 #endif
-}
-
-// Allocate a window handle (thread-safe via C11 CAS).
-// The hint is advisory: an inaccurate hint only lengthens the scan, never
-// produces an incorrect result.  acq_rel on the CAS prevents reordering of the
-// slot-claim with later operations on the same thread.
-//
-// The subsequent win_table[idx] write is sequenced AFTER the CAS's release,
-// not before — so a thread reading win_table[idx] after acquire-loading
-// win_used[idx] only synchronizes-with the CAS store of `1`, not the table
-// payload write.  Under this implementation, callers must ensure
-// happens-before is established between the allocation site and any
-// cross-thread read of the handle, via an external synchronization
-// mechanism (Mutex unlock/lock, channel send/recv, Arc clone+drop, etc.).
-// MPI itself requires the user to coordinate window usage between threads
-// under MPI_THREAD_MULTIPLE, so this is a strictly weaker constraint than the
-// MPI standard already imposes.
-//
-// On TSO architectures (x86, x86_64), every plain store has implicit
-// release semantics, so the gap is invisible.  On weakly-ordered
-// architectures (ARM64, POWER), the gap is observable in principle but
-// is closed by the external synchronization that MPI usage already
-// requires.  A fully-paired pattern (write table first, then release-
-// store win_used) is used in free_win for the deallocation side;
-// allocation could be migrated to that pattern in a future revision to
-// remove the contract-via-MPI-usage dependency.
-static int32_t alloc_win(MPI_Win win) {
-    int hint = atomic_load_explicit(&next_win_hint, memory_order_relaxed);
-    for (int i = 0; i < MAX_WINDOWS; i++) {
-        int idx = (hint + i) % MAX_WINDOWS;
-        int expected = 0;
-        if (atomic_compare_exchange_strong_explicit(
-                &win_used[idx], &expected, 1,
-                memory_order_acq_rel, memory_order_relaxed)) {
-            win_table[idx] = win;
-            atomic_store_explicit(&next_win_hint,
-                (idx + 1) % MAX_WINDOWS, memory_order_relaxed);
-            return (int32_t)idx;
-        }
-    }
-    return -1;  // No space
-}
-
-// Get MPI_Win from handle (thread-safe: acquire load pairs with the release
-// store in free_win).
-static MPI_Win get_win(int32_t handle) {
-    if (handle < 0 || handle >= MAX_WINDOWS ||
-            !atomic_load_explicit(&win_used[handle], memory_order_acquire)) {
-        return MPI_WIN_NULL;
-    }
-    return win_table[handle];
-}
-
-// Get MPI_Win pointer from handle (for operations that modify the win).
-// Thread-safe via the same acquire/release protocol as get_win.
-static MPI_Win* get_win_ptr(int32_t handle) {
-    if (handle < 0 || handle >= MAX_WINDOWS ||
-            !atomic_load_explicit(&win_used[handle], memory_order_acquire)) {
-        return NULL;
-    }
-    return &win_table[handle];
-}
-
-// Free a window handle (thread-safe: plain store to win_table happens-before
-// the release store to win_used, pairing with the acquire load in get_win).
-static void free_win(int32_t handle) {
-    if (handle >= 0 && handle < MAX_WINDOWS) {
-        win_table[handle] = MPI_WIN_NULL;
-        atomic_store_explicit(&win_used[handle], 0, memory_order_release);
-    }
 }
 
 // Map operation code to MPI_Op.  A code in [FERROMPI_OP_USER_BASE,
@@ -472,9 +398,6 @@ int ferrompi_finalize(void) {
             ferrompi_op_free(i);
         }
     }
-
-    // No window slot is occupied here: Mpi skips MPI_Finalize while any window
-    // is alive, and every occupied slot belongs to a window still counted.
 
     return MPI_Finalize();
 }
@@ -3424,7 +3347,7 @@ int ferrompi_testsome(int64_t count, int64_t* requests, const int64_t* recv_type
  * barriers. On a failure the window is never freed: MPI_Win_free is
  * collective, and a peer whose own zeroing succeeded still holds a live
  * window that only its own teardown can free. The caller must not call
- * MPI_Win_free here; it reports the leak through FERROMPI_WIN_LEAKED so the
+ * MPI_Win_free here; it reports the leak through its *leaked flag so the
  * Rust side counts the window as alive. */
 static int zero_own_segment(MPI_Win win, MPI_Comm comm, void* base, MPI_Aint size) {
     int ret = MPI_Win_lock_all(MPI_MODE_NOCHECK, win);
@@ -3458,76 +3381,67 @@ static int zero_own_segment(MPI_Win win, MPI_Comm comm, void* base, MPI_Aint siz
 }
 
 int ferrompi_win_allocate_shared(int64_t size, int32_t disp_unit, int64_t comm_handle,
-                                  void** baseptr, int32_t* win_handle, int32_t* unified) {
+                                  void** baseptr, int64_t* win, int32_t* unified,
+                                  int32_t* leaked) {
     *unified = 0;
+    *leaked = 0;
     MPI_Comm comm = comm_in(comm_handle);
     if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
-    MPI_Win win;
-    int ret = MPI_Win_allocate_shared((MPI_Aint)size, disp_unit, MPI_INFO_NULL, comm, baseptr, &win);
+    MPI_Win w;
+    int ret = MPI_Win_allocate_shared((MPI_Aint)size, disp_unit, MPI_INFO_NULL, comm, baseptr, &w);
     if (ret == MPI_SUCCESS) {
-        install_errors_return_win(win);
+        install_errors_return_win(w);
         /* The attribute value is a pointer to an int (MPI-4.1 Table 12.1). A failed or
          * empty query leaves *unified 0, so the query adds no error path. */
         int* model = NULL;
         int flag = 0;
-        int r = MPI_Win_get_attr(win, MPI_WIN_MODEL, &model, &flag);
+        int r = MPI_Win_get_attr(w, MPI_WIN_MODEL, &model, &flag);
         *unified = (r == MPI_SUCCESS && flag && *model == MPI_WIN_UNIFIED);
-        ret = zero_own_segment(win, comm, *baseptr, (MPI_Aint)size);
+        ret = zero_own_segment(w, comm, *baseptr, (MPI_Aint)size);
         if (ret != MPI_SUCCESS) {
-            *win_handle = FERROMPI_WIN_LEAKED;
+            *leaked = 1;
             return ret;
         }
-        *win_handle = alloc_win(win);
-        if (*win_handle < 0) {
-            *win_handle = FERROMPI_WIN_LEAKED;
-            return FERROMPI_ERR_WINDOWS_FULL;
-        }
+        *win = win_out(w);
     }
     return ret;
 }
 
 int ferrompi_win_create(void* base, int64_t size, int32_t disp_unit, int64_t comm_handle,
-                         int32_t* win_handle) {
+                         int64_t* win) {
     MPI_Comm comm = comm_in(comm_handle);
     if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
-    MPI_Win win;
-    int ret = MPI_Win_create(base, (MPI_Aint)size, disp_unit, MPI_INFO_NULL, comm, &win);
+    MPI_Win w;
+    int ret = MPI_Win_create(base, (MPI_Aint)size, disp_unit, MPI_INFO_NULL, comm, &w);
     if (ret == MPI_SUCCESS) {
-        install_errors_return_win(win);
-        *win_handle = alloc_win(win);
-        if (*win_handle < 0) {
-            *win_handle = FERROMPI_WIN_LEAKED;
-            return FERROMPI_ERR_WINDOWS_FULL;
-        }
+        install_errors_return_win(w);
+        *win = win_out(w);
     }
     return ret;
 }
 
 int ferrompi_win_allocate(int64_t size, int32_t disp_unit, int64_t comm_handle,
-                           void** baseptr, int32_t* win_handle) {
+                           void** baseptr, int64_t* win, int32_t* leaked) {
+    *leaked = 0;
     MPI_Comm comm = comm_in(comm_handle);
     if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
-    MPI_Win win;
-    int ret = MPI_Win_allocate((MPI_Aint)size, disp_unit, MPI_INFO_NULL, comm, baseptr, &win);
+    MPI_Win w;
+    int ret = MPI_Win_allocate((MPI_Aint)size, disp_unit, MPI_INFO_NULL, comm, baseptr, &w);
     if (ret == MPI_SUCCESS) {
-        install_errors_return_win(win);
-        ret = zero_own_segment(win, comm, *baseptr, (MPI_Aint)size);
+        install_errors_return_win(w);
+        ret = zero_own_segment(w, comm, *baseptr, (MPI_Aint)size);
         if (ret != MPI_SUCCESS) {
-            *win_handle = FERROMPI_WIN_LEAKED;
+            *leaked = 1;
             return ret;
         }
-        *win_handle = alloc_win(win);
-        if (*win_handle < 0) {
-            *win_handle = FERROMPI_WIN_LEAKED;
-            return FERROMPI_ERR_WINDOWS_FULL;
-        }
+        *win = win_out(w);
     }
     return ret;
 }
 
-int ferrompi_win_shared_query(int32_t win_handle, int32_t rank,
+int ferrompi_win_shared_query(int64_t win_handle, int32_t rank,
                                int64_t* size, int32_t* disp_unit, void** baseptr) {
-    MPI_Win win = get_win(win_handle);
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Aint sz;
     int du;
@@ -3539,16 +3453,14 @@ int ferrompi_win_shared_query(int32_t win_handle, int32_t rank,
     return ret;
 }
 
-int ferrompi_win_free(int32_t win_handle) {
-    MPI_Win* winp = get_win_ptr(win_handle);
-    if (!winp) return MPI_SUCCESS;
-    int ret = MPI_Win_free(winp);
-    free_win(win_handle);
-    return ret;
+int ferrompi_win_free(int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
+    if (win == MPI_WIN_NULL) return MPI_SUCCESS;
+    return MPI_Win_free(&win);
 }
 
-int ferrompi_win_fence(int32_t assert_val, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_fence(int32_t assert_val, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_fence(assert_val, win);
 }
@@ -3560,79 +3472,79 @@ void ferrompi_win_fence_mode_values(int32_t* out) {
     out[3] = MPI_MODE_NOSUCCEED;
 }
 
-int ferrompi_win_lock(int32_t lock_type, int32_t rank, int32_t assert_val, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_lock(int32_t lock_type, int32_t rank, int32_t assert_val, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     int mpi_lock = (lock_type == FERROMPI_LOCK_SHARED) ? MPI_LOCK_SHARED : MPI_LOCK_EXCLUSIVE;
     return MPI_Win_lock(mpi_lock, rank, assert_val, win);
 }
 
-int ferrompi_win_unlock(int32_t rank, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_unlock(int32_t rank, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_unlock(rank, win);
 }
 
-int ferrompi_win_lock_all(int32_t assert_val, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_lock_all(int32_t assert_val, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_lock_all(assert_val, win);
 }
 
-int ferrompi_win_unlock_all(int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_unlock_all(int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_unlock_all(win);
 }
 
-int ferrompi_win_flush(int32_t rank, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_flush(int32_t rank, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_flush(rank, win);
 }
 
-int ferrompi_win_flush_all(int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_flush_all(int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_flush_all(win);
 }
 
-int ferrompi_win_flush_local(int32_t rank, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_flush_local(int32_t rank, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_flush_local(rank, win);
 }
 
-int ferrompi_win_flush_local_all(int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_flush_local_all(int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_flush_local_all(win);
 }
 
-int ferrompi_win_sync(int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_sync(int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_sync(win);
 }
 
-int ferrompi_win_post(int64_t group_handle, int32_t assert_val, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_post(int64_t group_handle, int32_t assert_val, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Group group = group_in(group_handle);
     if (group == MPI_GROUP_NULL) return MPI_ERR_GROUP;
     return MPI_Win_post(group, assert_val, win);
 }
 
-int ferrompi_win_start(int64_t group_handle, int32_t assert_val, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_start(int64_t group_handle, int32_t assert_val, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Group group = group_in(group_handle);
     if (group == MPI_GROUP_NULL) return MPI_ERR_GROUP;
     return MPI_Win_start(group, assert_val, win);
 }
 
-int ferrompi_win_get_group(int32_t win_handle, int64_t* group) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_get_group(int64_t win_handle, int64_t* group) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Group g;
     int ret = MPI_Win_get_group(win, &g);
@@ -3641,20 +3553,20 @@ int ferrompi_win_get_group(int32_t win_handle, int64_t* group) {
     return MPI_SUCCESS;
 }
 
-int ferrompi_win_complete(int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_complete(int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_complete(win);
 }
 
-int ferrompi_win_wait(int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_wait(int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_wait(win);
 }
 
-int ferrompi_win_test(int32_t win_handle, int32_t* flag) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_test(int64_t win_handle, int32_t* flag) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     int mpi_flag = 0;
     int ret = MPI_Win_test(win, &mpi_flag);
@@ -3669,8 +3581,8 @@ void ferrompi_win_pscw_mode_values(int32_t* out) {
 }
 
 int ferrompi_put(const void* origin, int64_t count, int32_t dt_tag,
-                 int32_t target_rank, int64_t target_disp, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+                 int32_t target_rank, int64_t target_disp, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Datatype dt = get_datatype(dt_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
@@ -3689,9 +3601,9 @@ int ferrompi_put(const void* origin, int64_t count, int32_t dt_tag,
 }
 
 int ferrompi_rput(const void* origin, int64_t count, int32_t dt_tag,
-                  int32_t target_rank, int64_t target_disp, int32_t win_handle,
+                  int32_t target_rank, int64_t target_disp, int64_t win_handle,
                   int64_t* request_handle) {
-    MPI_Win win = get_win(win_handle);
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Datatype dt = get_datatype(dt_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
@@ -3717,8 +3629,8 @@ int ferrompi_rput(const void* origin, int64_t count, int32_t dt_tag,
 }
 
 int ferrompi_get(void* origin, int64_t count, int32_t dt_tag,
-                 int32_t target_rank, int64_t target_disp, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+                 int32_t target_rank, int64_t target_disp, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Datatype dt = get_datatype(dt_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
@@ -3737,9 +3649,9 @@ int ferrompi_get(void* origin, int64_t count, int32_t dt_tag,
 }
 
 int ferrompi_rget(void* origin, int64_t count, int32_t dt_tag,
-                  int32_t target_rank, int64_t target_disp, int32_t win_handle,
+                  int32_t target_rank, int64_t target_disp, int64_t win_handle,
                   int64_t* request_handle) {
-    MPI_Win win = get_win(win_handle);
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Datatype dt = get_datatype(dt_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
@@ -3766,8 +3678,8 @@ int ferrompi_rget(void* origin, int64_t count, int32_t dt_tag,
 
 int ferrompi_accumulate(const void* origin, int64_t count, int32_t dt_tag,
                         int32_t target_rank, int64_t target_disp, int32_t op_tag,
-                        int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+                        int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Datatype dt = get_datatype(dt_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
@@ -3789,8 +3701,8 @@ int ferrompi_accumulate(const void* origin, int64_t count, int32_t dt_tag,
 
 int ferrompi_raccumulate(const void* origin, int64_t count, int32_t dt_tag,
                          int32_t target_rank, int64_t target_disp, int32_t op_tag,
-                         int32_t win_handle, int64_t* request_handle) {
-    MPI_Win win = get_win(win_handle);
+                         int64_t win_handle, int64_t* request_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Datatype dt = get_datatype(dt_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
@@ -3819,8 +3731,8 @@ int ferrompi_raccumulate(const void* origin, int64_t count, int32_t dt_tag,
 
 int ferrompi_get_accumulate(const void* origin, void* result, int64_t count,
                             int32_t dt_tag, int32_t target_rank, int64_t target_disp,
-                            int32_t op_tag, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+                            int32_t op_tag, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Datatype dt = get_datatype(dt_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
@@ -3844,8 +3756,8 @@ int ferrompi_get_accumulate(const void* origin, void* result, int64_t count,
 
 int ferrompi_fetch_and_op(const void* origin, void* result, int32_t dt_tag,
                           int32_t target_rank, int64_t target_disp,
-                          int32_t op_tag, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+                          int32_t op_tag, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Datatype dt = get_datatype(dt_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
@@ -3856,8 +3768,8 @@ int ferrompi_fetch_and_op(const void* origin, void* result, int32_t dt_tag,
 
 int ferrompi_compare_and_swap(const void* origin, const void* compare, void* result,
                                int32_t dt_tag, int32_t target_rank, int64_t target_disp,
-                               int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+                               int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Datatype dt = get_datatype(dt_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;

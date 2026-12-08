@@ -1039,7 +1039,7 @@ mod tests {
             | MpiErrorClass::Raw(_) => {}
         };
         let _ = |r: ResourceKind| match r {
-            ResourceKind::Operation | ResourceKind::Window => {}
+            ResourceKind::Operation => {}
         };
         let _ = |op: ReduceOp| match op {
             ReduceOp::Sum

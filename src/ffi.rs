@@ -12,8 +12,8 @@ pub type int64_t = i64;
 
 /// The FFI's one null handle, `FERROMPI_HANDLE_NULL` in the C header: a request
 /// MPI nulled, the receive datatype of a request that is not a receive, the
-/// handle of a `FerrompiComm` for `MPI_COMM_NULL`, and `MPI_GROUP_NULL`. Compare
-/// it only with `==` and `!=`.
+/// handle of a `FerrompiComm` for `MPI_COMM_NULL`, `MPI_GROUP_NULL`, and
+/// `MPI_WIN_NULL`. Compare it only with `==` and `!=`.
 pub const NULL_HANDLE: i64 = -1;
 
 /// Mirror of the C `ferrompi_status`.
@@ -138,31 +138,33 @@ extern "C" {
         disp_unit: int32_t,
         comm: int64_t,
         baseptr: *mut *mut c_void,
-        win: *mut int32_t,
+        win: *mut int64_t,
         unified: *mut int32_t,
+        leaked: *mut int32_t,
     ) -> c_int;
     pub fn ferrompi_win_create(
         base: *mut c_void,
         size: int64_t,
         disp_unit: int32_t,
         comm: int64_t,
-        win: *mut int32_t,
+        win: *mut int64_t,
     ) -> c_int;
     pub fn ferrompi_win_allocate(
         size: int64_t,
         disp_unit: int32_t,
         comm: int64_t,
         baseptr: *mut *mut c_void,
-        win: *mut int32_t,
+        win: *mut int64_t,
+        leaked: *mut int32_t,
     ) -> c_int;
     pub fn ferrompi_win_shared_query(
-        win: int32_t,
+        win: int64_t,
         rank: int32_t,
         size: *mut int64_t,
         disp_unit: *mut int32_t,
         baseptr: *mut *mut c_void,
     ) -> c_int;
-    pub fn ferrompi_win_free(win: int32_t) -> c_int;
+    pub fn ferrompi_win_free(win: int64_t) -> c_int;
     pub fn ferrompi_win_fence_mode_values(out: *mut int32_t);
     pub fn ferrompi_win_pscw_mode_values(out: *mut int32_t);
 }
@@ -218,7 +220,7 @@ pub unsafe fn ferrompi_error_info(
 /// `win` must be a live window handle, and `assert_val` a mode value of the
 /// linked MPI implementation, as for `ferrompi_win_fence`.
 #[cfg(feature = "rma")]
-pub(crate) unsafe fn ferrompi_win_fence_close(assert_val: int32_t, win: int32_t) -> c_int {
+pub(crate) unsafe fn ferrompi_win_fence_close(assert_val: int32_t, win: int64_t) -> c_int {
     let _call = match crate::rt::enter_completion() {
         Ok(token) => token,
         Err(code) => return code,
@@ -1133,44 +1135,44 @@ guarded_extern! {
     // RMA / Window Synchronization
     // ============================================================
     #[cfg(feature = "rma")]
-    pub fn ferrompi_win_fence(assert_val: int32_t, win: int32_t) -> c_int;
+    pub fn ferrompi_win_fence(assert_val: int32_t, win: int64_t) -> c_int;
 
     #[cfg(feature = "rma")]
     pub fn ferrompi_win_lock(
         lock_type: int32_t,
         rank: int32_t,
         assert_val: int32_t,
-        win: int32_t,
+        win: int64_t,
     ) -> c_int;
 
     #[cfg(feature = "rma")]
-    pub fn ferrompi_win_lock_all(assert_val: int32_t, win: int32_t) -> c_int;
+    pub fn ferrompi_win_lock_all(assert_val: int32_t, win: int64_t) -> c_int;
 
     #[cfg(feature = "rma")]
-    pub fn ferrompi_win_flush(rank: int32_t, win: int32_t) -> c_int;
+    pub fn ferrompi_win_flush(rank: int32_t, win: int64_t) -> c_int;
 
     #[cfg(feature = "rma")]
-    pub fn ferrompi_win_flush_all(win: int32_t) -> c_int;
+    pub fn ferrompi_win_flush_all(win: int64_t) -> c_int;
 
     #[cfg(feature = "rma")]
-    pub fn ferrompi_win_flush_local(rank: int32_t, win: int32_t) -> c_int;
+    pub fn ferrompi_win_flush_local(rank: int32_t, win: int64_t) -> c_int;
 
     #[cfg(feature = "rma")]
-    pub fn ferrompi_win_flush_local_all(win: int32_t) -> c_int;
+    pub fn ferrompi_win_flush_local_all(win: int64_t) -> c_int;
 
     #[cfg(feature = "rma")]
-    pub fn ferrompi_win_sync(win: int32_t) -> c_int;
+    pub fn ferrompi_win_sync(win: int64_t) -> c_int;
 
     #[cfg(feature = "rma")]
-    pub fn ferrompi_win_post(group: int64_t, assert_val: int32_t, win: int32_t) -> c_int;
+    pub fn ferrompi_win_post(group: int64_t, assert_val: int32_t, win: int64_t) -> c_int;
 
     #[cfg(feature = "rma")]
-    pub fn ferrompi_win_start(group: int64_t, assert_val: int32_t, win: int32_t) -> c_int;
+    pub fn ferrompi_win_start(group: int64_t, assert_val: int32_t, win: int64_t) -> c_int;
 
     /// Write a duplicate of the group of the communicator that created `win` to
     /// `*group`. The caller owns it and frees it with `ferrompi_group_free`.
     #[cfg(feature = "rma")]
-    pub fn ferrompi_win_get_group(win: int32_t, group: *mut int64_t) -> c_int;
+    pub fn ferrompi_win_get_group(win: int64_t, group: *mut int64_t) -> c_int;
 
     #[cfg(feature = "rma")]
     pub fn ferrompi_put(
@@ -1179,7 +1181,7 @@ guarded_extern! {
         dt_tag: int32_t,
         target_rank: int32_t,
         target_disp: int64_t,
-        win_handle: int32_t,
+        win_handle: int64_t,
     ) -> c_int;
 
     #[cfg(feature = "rma")]
@@ -1189,7 +1191,7 @@ guarded_extern! {
         dt_tag: int32_t,
         target_rank: int32_t,
         target_disp: int64_t,
-        win_handle: int32_t,
+        win_handle: int64_t,
         request_handle: *mut int64_t,
     ) -> c_int;
 
@@ -1200,7 +1202,7 @@ guarded_extern! {
         dt_tag: int32_t,
         target_rank: int32_t,
         target_disp: int64_t,
-        win_handle: int32_t,
+        win_handle: int64_t,
     ) -> c_int;
 
     #[cfg(feature = "rma")]
@@ -1210,7 +1212,7 @@ guarded_extern! {
         dt_tag: int32_t,
         target_rank: int32_t,
         target_disp: int64_t,
-        win_handle: int32_t,
+        win_handle: int64_t,
         request_handle: *mut int64_t,
     ) -> c_int;
 
@@ -1222,7 +1224,7 @@ guarded_extern! {
         target_rank: int32_t,
         target_disp: int64_t,
         op_tag: int32_t,
-        win_handle: int32_t,
+        win_handle: int64_t,
     ) -> c_int;
 
     #[cfg(feature = "rma")]
@@ -1233,7 +1235,7 @@ guarded_extern! {
         target_rank: int32_t,
         target_disp: int64_t,
         op_tag: int32_t,
-        win_handle: int32_t,
+        win_handle: int64_t,
         request_handle: *mut int64_t,
     ) -> c_int;
 
@@ -1246,7 +1248,7 @@ guarded_extern! {
         target_rank: int32_t,
         target_disp: int64_t,
         op_tag: int32_t,
-        win_handle: int32_t,
+        win_handle: int64_t,
     ) -> c_int;
 
     #[cfg(feature = "rma")]
@@ -1257,7 +1259,7 @@ guarded_extern! {
         target_rank: int32_t,
         target_disp: int64_t,
         op_tag: int32_t,
-        win_handle: int32_t,
+        win_handle: int64_t,
     ) -> c_int;
 
     #[cfg(feature = "rma")]
@@ -1268,7 +1270,7 @@ guarded_extern! {
         dt_tag: int32_t,
         target_rank: int32_t,
         target_disp: int64_t,
-        win_handle: int32_t,
+        win_handle: int64_t,
     ) -> c_int;
 
     // ============================================================
@@ -1355,17 +1357,17 @@ guarded_extern! {
     // admitted while finalizing, unlike the calls that open one.
     // ============================================================
     #[cfg(feature = "rma")]
-    pub fn ferrompi_win_complete(win: int32_t) -> c_int;
+    pub fn ferrompi_win_complete(win: int64_t) -> c_int;
 
     #[cfg(feature = "rma")]
-    pub fn ferrompi_win_wait(win: int32_t) -> c_int;
+    pub fn ferrompi_win_wait(win: int64_t) -> c_int;
 
     #[cfg(feature = "rma")]
-    pub fn ferrompi_win_test(win: int32_t, flag: *mut int32_t) -> c_int;
+    pub fn ferrompi_win_test(win: int64_t, flag: *mut int32_t) -> c_int;
 
     #[cfg(feature = "rma")]
-    pub fn ferrompi_win_unlock(rank: int32_t, win: int32_t) -> c_int;
+    pub fn ferrompi_win_unlock(rank: int32_t, win: int64_t) -> c_int;
 
     #[cfg(feature = "rma")]
-    pub fn ferrompi_win_unlock_all(win: int32_t) -> c_int;
+    pub fn ferrompi_win_unlock_all(win: int64_t) -> c_int;
 }

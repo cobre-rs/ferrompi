@@ -1,9 +1,9 @@
 /**
  * ferrompi.h - the C interface between ferrompi's Rust code and MPI. Rust
- * calls only these functions. Messages, datatypes, requests, communicators and
- * groups cross the FFI by value, as an int64_t holding the MPI object itself
- * (FERROMPI_BY_VALUE). Windows and user operations are held in fixed-size C
- * handle tables and cross as integer handles. Every status-returning function
+ * calls only these functions. Messages, datatypes, requests, communicators,
+ * groups and windows cross the FFI by value, as an int64_t holding the MPI
+ * object itself (FERROMPI_BY_VALUE). User operations are held in a fixed-size C
+ * handle table and cross as integer handles. Every status-returning function
  * returns an MPI error code (MPI_SUCCESS = 0) or one of the negative ferrompi
  * sentinels below. MPI 4.0 operations are compiled only where the library
  * provides them. Fixed-width types are used at the FFI boundary.
@@ -56,11 +56,10 @@ extern "C" {
  * Return Sentinels
  * ============================================================ */
 
-/* Internal resource-exhaustion sentinels, returned when a fixed-size handle
- * table is full: the op and window tables. Negative so
- * they never collide with MPI return codes (which are non-negative);
- * src/error.rs maps each to a typed Error::ResourceExhausted.
- * These MUST stay in sync with the mirrored consts in src/error.rs. */
+/* Internal resource-exhaustion sentinel, returned when the fixed-size op table
+ * is full. Negative so it never collides with MPI return codes (which are
+ * non-negative); src/error.rs maps it to a typed Error::ResourceExhausted.
+ * This MUST stay in sync with the mirrored const in src/error.rs. */
 /* -7001 is retired: it was the request table's full code, removed in 0.8.0.
  * Do not reuse it. */
 /* -7002 is retired: it was the communicator table's full code, removed in 0.8.0.
@@ -68,7 +67,8 @@ extern "C" {
 /* -7003 is retired: it was the datatype table's full code, removed in 0.8.0.
  * Do not reuse it. */
 #define FERROMPI_ERR_OPS_FULL        (-7004)
-#define FERROMPI_ERR_WINDOWS_FULL    (-7005)
+/* -7005 is retired: it was the window table's full code, removed in 0.8.0.
+ * Do not reuse it. */
 /* -7006 is retired: it was the group table's full code, removed in 0.8.0.
  * Do not reuse it. */
 /* -7007 is retired: it was the info table's sentinel, removed in 0.7.0.
@@ -95,24 +95,21 @@ extern "C" {
 #define FERROMPI_ANY_TAG    (-1)
 
 /* The one null handle of the FFI, for every handle that crosses by value (a
- * request, a receive datatype, a communicator, a group). A completion shim
- * writes it back into a request MPI nulled, and takes it for MPI_REQUEST_NULL
- * and, as a receive datatype, for MPI_DATATYPE_NULL. A communicator shim takes
- * it for MPI_COMM_NULL, and a constructor writes it as the handle of the
- * ferrompi_comm_info it fills when MPI gives this process no communicator. A
- * group shim takes it for MPI_GROUP_NULL, which no group constructor writes. A
- * posting shim never returns it. Compare it only with == and !=. */
+ * request, a receive datatype, a communicator, a group, a window). A
+ * completion shim writes it back into a request MPI nulled, and takes it for
+ * MPI_REQUEST_NULL and, as a receive datatype, for MPI_DATATYPE_NULL. A
+ * communicator shim takes it for MPI_COMM_NULL, and a constructor writes it as
+ * the handle of the ferrompi_comm_info it fills when MPI gives this process no
+ * communicator. A group shim takes it for MPI_GROUP_NULL, which no group
+ * constructor writes. A window shim takes it for MPI_WIN_NULL, which no window
+ * constructor writes. A posting shim never returns it. Compare it only with ==
+ * and !=. */
 #define FERROMPI_HANDLE_NULL (-1)
 
 /* Op codes at or above FERROMPI_OP_USER_BASE name the user op in slot
  * (code - FERROMPI_OP_USER_BASE); smaller codes are the predefined ops get_op
  * switches on. MUST stay in sync with the mirrored const in src/op.rs. */
 #define FERROMPI_OP_USER_BASE 64
-
-/* Written to a window-allocating shim's handle out-parameter when MPI
- * created the window but zeroing or registering it failed: the window is
- * never freed. */
-#define FERROMPI_WIN_LEAKED (-2)
 
 /* ============================================================
  * Initialization and Finalization
@@ -740,93 +737,94 @@ int ferrompi_startall(int64_t count, int64_t* requests, uint8_t* started);
 #define FERROMPI_LOCK_EXCLUSIVE 0
 #define FERROMPI_LOCK_SHARED    1
 
-/* The three creating shims leave *win unchanged when MPI created no window, and set it to FERROMPI_WIN_LEAKED when MPI created the window but zeroing it failed or the handle table was full (that window is never freed). *win holds the real non-negative handle only on success. ferrompi_win_allocate_shared also writes *unified: 0 on entry, then 1 only when MPI created the window and its MPI_WIN_MODEL attribute is MPI_WIN_UNIFIED, so it is 0 when no window was created or the query failed or found no attribute. */
+/* A window crosses by value: the MPI_Win in an int64_t. The three creating shims write *win only on success and leave it unchanged when MPI created no window. ferrompi_win_allocate and ferrompi_win_allocate_shared also write *leaked: 0 on entry, then 1 only when MPI created the window but zeroing it failed, which leaves the window created and never freed, so the caller counts it as alive; *win is not written then. ferrompi_win_create has no such path and takes no flag. ferrompi_win_allocate_shared also writes *unified: 0 on entry, then 1 only when MPI created the window and its MPI_WIN_MODEL attribute is MPI_WIN_UNIFIED, so it is 0 when no window was created or the query failed or found no attribute. */
 int ferrompi_win_allocate_shared(int64_t size, int32_t disp_unit, int64_t comm,
-                                  void** baseptr, int32_t* win, int32_t* unified);
+                                  void** baseptr, int64_t* win, int32_t* unified,
+                                  int32_t* leaked);
 
 int ferrompi_win_create(void* base, int64_t size, int32_t disp_unit, int64_t comm,
-                         int32_t* win);
+                         int64_t* win);
 
 int ferrompi_win_allocate(int64_t size, int32_t disp_unit, int64_t comm,
-                           void** baseptr, int32_t* win);
+                           void** baseptr, int64_t* win, int32_t* leaked);
 
-int ferrompi_win_shared_query(int32_t win, int32_t rank,
+int ferrompi_win_shared_query(int64_t win, int32_t rank,
                                int64_t* size, int32_t* disp_unit, void** baseptr);
 
-/** Free an MPI window (MPI_Win_free). No-op on an invalid or already-freed handle. */
-int ferrompi_win_free(int32_t win);
+/** Free an MPI window (MPI_Win_free). FERROMPI_HANDLE_NULL returns MPI_SUCCESS without an MPI call. */
+int ferrompi_win_free(int64_t win);
 
-int ferrompi_win_fence(int32_t assert_val, int32_t win);
+int ferrompi_win_fence(int32_t assert_val, int64_t win);
 
 void ferrompi_win_fence_mode_values(int32_t* out);
 
-int ferrompi_win_lock(int32_t lock_type, int32_t rank, int32_t assert_val, int32_t win);
+int ferrompi_win_lock(int32_t lock_type, int32_t rank, int32_t assert_val, int64_t win);
 
-int ferrompi_win_unlock(int32_t rank, int32_t win);
+int ferrompi_win_unlock(int32_t rank, int64_t win);
 
-int ferrompi_win_lock_all(int32_t assert_val, int32_t win);
+int ferrompi_win_lock_all(int32_t assert_val, int64_t win);
 
-int ferrompi_win_unlock_all(int32_t win);
+int ferrompi_win_unlock_all(int64_t win);
 
-int ferrompi_win_flush(int32_t rank, int32_t win);
+int ferrompi_win_flush(int32_t rank, int64_t win);
 
-int ferrompi_win_flush_all(int32_t win);
+int ferrompi_win_flush_all(int64_t win);
 
-int ferrompi_win_flush_local(int32_t rank, int32_t win);
+int ferrompi_win_flush_local(int32_t rank, int64_t win);
 
-int ferrompi_win_flush_local_all(int32_t win);
+int ferrompi_win_flush_local_all(int64_t win);
 
-int ferrompi_win_sync(int32_t win);
+int ferrompi_win_sync(int64_t win);
 
-int ferrompi_win_post(int64_t group, int32_t assert_val, int32_t win);
+int ferrompi_win_post(int64_t group, int32_t assert_val, int64_t win);
 
-int ferrompi_win_start(int64_t group, int32_t assert_val, int32_t win);
+int ferrompi_win_start(int64_t group, int32_t assert_val, int64_t win);
 
 /* Writes a duplicate of the group of the communicator that created the window to *group; the caller frees it with ferrompi_group_free. */
-int ferrompi_win_get_group(int32_t win, int64_t* group);
+int ferrompi_win_get_group(int64_t win, int64_t* group);
 
-int ferrompi_win_complete(int32_t win);
+int ferrompi_win_complete(int64_t win);
 
-int ferrompi_win_wait(int32_t win);
+int ferrompi_win_wait(int64_t win);
 
-int ferrompi_win_test(int32_t win, int32_t* flag);
+int ferrompi_win_test(int64_t win, int32_t* flag);
 
 void ferrompi_win_pscw_mode_values(int32_t* out);
 
 /* Each transfer shim below takes one count and one datatype tag and uses them as the origin, target (and result) count and type. A count above INT_MAX calls the _c variant on MPI >= 4 and returns MPI_ERR_COUNT below. */
 int ferrompi_put(const void* origin, int64_t count, int32_t dt_tag,
-                 int32_t target_rank, int64_t target_disp, int32_t win_handle);
+                 int32_t target_rank, int64_t target_disp, int64_t win_handle);
 
 int ferrompi_rput(const void* origin, int64_t count, int32_t dt_tag,
-                  int32_t target_rank, int64_t target_disp, int32_t win_handle,
+                  int32_t target_rank, int64_t target_disp, int64_t win_handle,
                   int64_t* request_handle);
 
 int ferrompi_get(void* origin, int64_t count, int32_t dt_tag,
-                 int32_t target_rank, int64_t target_disp, int32_t win_handle);
+                 int32_t target_rank, int64_t target_disp, int64_t win_handle);
 
 int ferrompi_rget(void* origin, int64_t count, int32_t dt_tag,
-                  int32_t target_rank, int64_t target_disp, int32_t win_handle,
+                  int32_t target_rank, int64_t target_disp, int64_t win_handle,
                   int64_t* request_handle);
 
 int ferrompi_accumulate(const void* origin, int64_t count, int32_t dt_tag,
                         int32_t target_rank, int64_t target_disp, int32_t op_tag,
-                        int32_t win_handle);
+                        int64_t win_handle);
 
 int ferrompi_raccumulate(const void* origin, int64_t count, int32_t dt_tag,
                          int32_t target_rank, int64_t target_disp, int32_t op_tag,
-                         int32_t win_handle, int64_t* request_handle);
+                         int64_t win_handle, int64_t* request_handle);
 
 int ferrompi_get_accumulate(const void* origin, void* result, int64_t count,
                             int32_t dt_tag, int32_t target_rank, int64_t target_disp,
-                            int32_t op_tag, int32_t win_handle);
+                            int32_t op_tag, int64_t win_handle);
 
 int ferrompi_fetch_and_op(const void* origin, void* result, int32_t dt_tag,
                           int32_t target_rank, int64_t target_disp,
-                          int32_t op_tag, int32_t win_handle);
+                          int32_t op_tag, int64_t win_handle);
 
 int ferrompi_compare_and_swap(const void* origin, const void* compare, void* result,
                                int32_t dt_tag, int32_t target_rank, int64_t target_disp,
-                               int32_t win_handle);
+                               int64_t win_handle);
 
 /* ============================================================
  * Utility Functions

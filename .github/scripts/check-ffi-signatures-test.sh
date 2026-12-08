@@ -100,11 +100,11 @@ check flagged rs 's/(fn ferrompi_comm_dup\(comm: int64_t, newcomm: )\*mut Ferrom
 # completion entry of guarded_extern!.
 check flagged rs '/link_name = "ferrompi_error_info"/,/;/ s/code: c_int/code: int64_t/' \
   'ferrompi_error_info: parameter 1: '
-check flagged rs 's/(fn ferrompi_win_free\(win: )int32_t/\1int64_t/' \
+check flagged rs 's/(fn ferrompi_win_free\(win: )int64_t/\1int32_t/' \
   'ferrompi_win_free: parameter 1: '
-check flagged rs 's/(fn ferrompi_win_flush\(rank: int32_t, win: )int32_t/\1int64_t/' \
+check flagged rs 's/(fn ferrompi_win_flush\(rank: int32_t, win: )int64_t/\1int32_t/' \
   'ferrompi_win_flush: parameter 2: '
-check flagged rs 's/(fn ferrompi_win_unlock_all\(win: )int32_t/\1int64_t/' \
+check flagged rs 's/(fn ferrompi_win_unlock_all\(win: )int64_t/\1int32_t/' \
   'ferrompi_win_unlock_all: parameter 1: '
 check flagged rs 's/fn ferrompi_barrier\(comm: int64_t\)/fn ferrompi_barrier(comm: usize)/' \
   'ferrompi_barrier: cannot read its types'

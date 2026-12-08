@@ -882,26 +882,23 @@ few statics:</p>
     <tr><td><code>REGISTRY</code></td><td><code>src/op.rs</code></td><td>the closures of user-defined operations, by slot</td></tr>
     <tr><td><code>LIVE_WINDOWS</code></td><td><code>src/window.rs</code></td><td>the number of windows alive, which keeps finalize from running under one</td></tr>
     <tr><td><code>WORLD</code></td><td><code>src/comm/mod.rs</code></td><td>the handle of <code>MPI_COMM_WORLD</code>, written once at init: a drop of a communicator that holds it makes no call</td></tr>
-    <tr><td><code>win_table</code>, <code>op_table</code></td><td><code>csrc/ferrompi.c</code></td><td>MPI’s own handles, by the index Rust holds</td></tr>
+    <tr><td><code>op_table</code></td><td><code>csrc/ferrompi.c</code></td><td>MPI’s own handles, by the index Rust holds</td></tr>
   </tbody>
 </table>
 </div>
 
-<p>Each C table has a fixed size, set in the source:</p>
+<p>The C table has a fixed size, set in the source:</p>
 
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>// Maximum number of concurrent RMA windows
-#define MAX_WINDOWS 256
-/* ... */
-// Maximum number of concurrent user-defined MPI_Op objects
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>// Maximum number of concurrent user-defined MPI_Op objects
 #define MAX_OPS 16</code></pre>
 
-<p>A program that holds more of one kind at once gets
-<code>Error::ResourceExhausted</code>. A communicator and a group are not held
-in a table, so no number of them does. The architecture guide’s
+<p>A program that holds more than sixteen user operations at once gets
+<code>Error::ResourceExhausted</code>. A communicator, a group and a window are
+not held in a table, so no number of them does. The architecture guide’s
 <a href="../ferrompi/doc/architecture/index.html#handle-tables">handle
 tables</a> section describes how slots are claimed and freed, and
 <a href="10-the-c-shim.html#threads">chapter 10</a> shows how threads share
-the tables.</p>
+the table.</p>
 
 <h2 id="source-map">A map of the source</h2>
 
@@ -923,7 +920,7 @@ the tables.</p>
     <tr><td><code>src/ffi.rs</code></td><td>the declaration of every C function, and the guard’s wrappers</td></tr>
     <tr><td><code>csrc/ferrompi.c</code>, <code>csrc/ferrompi.h</code></td><td>the C layer, and its declarations, which <code>src/ffi.rs</code> must match</td></tr>
     <tr><td><code>build.rs</code></td><td>finds MPI and compiles the C layer (<a href="08-building-and-running.html#what-cargo-builds">chapter 8</a>)</td></tr>
-    <tr><td><code>examples/</code></td><td>21 programs, and 104 integration tests, <code>test_*.rs</code>, each with a <code>// mpi-test:</code> line that tells <code>tests/run_mpi_tests.sh</code> how to run it</td></tr>
+    <tr><td><code>examples/</code></td><td>21 programs, and 102 integration tests, <code>test_*.rs</code>, each with a <code>// mpi-test:</code> line that tells <code>tests/run_mpi_tests.sh</code> how to run it</td></tr>
     <tr><td><code>benches/</code></td><td>the overhead benchmark and two benchmarks of collectives, with their README</td></tr>
     <tr><td><code>docs/</code></td><td>the architecture guide, the ADRs, the migration guides and this tutorial; <code>src/doc.rs</code> puts the guides and the ADRs into the API reference</td></tr>
     <tr><td><code>audits/</code></td><td>a full review of the crate, with the status of each finding</td></tr>

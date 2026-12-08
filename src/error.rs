@@ -20,7 +20,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 // -7003 is retired: it was the datatype table's full code, removed in 0.8.0. Do
 // not reuse it.
 const FERROMPI_ERR_OPS_FULL: i32 = -7004;
-const FERROMPI_ERR_WINDOWS_FULL: i32 = -7005;
+// -7005 is retired: it was the window table's full code, removed in 0.8.0. Do
+// not reuse it.
 // -7006 is retired: it was the group table's full code, removed in 0.8.0. Do
 // not reuse it.
 // -7007 is retired: it was the info table's sentinel, removed in 0.7.0. Do
@@ -62,9 +63,6 @@ pub enum ResourceKind {
     /// Custom reduction-operation table (`MAX_OPS`).
     #[error("operation")]
     Operation,
-    /// RMA window table.
-    #[error("window")]
-    Window,
 }
 
 impl ResourceKind {
@@ -73,7 +71,6 @@ impl ResourceKind {
     fn from_sentinel(code: i32) -> Option<Self> {
         match code {
             FERROMPI_ERR_OPS_FULL => Some(ResourceKind::Operation),
-            FERROMPI_ERR_WINDOWS_FULL => Some(ResourceKind::Window),
             _ => None,
         }
     }
@@ -387,18 +384,11 @@ pub enum Error {
     NotSupported(String),
 
     /// An internal ferrompi handle table is full (too many concurrently live
-    /// operations / windows).
+    /// operations).
     ///
     /// Distinct from a genuine MPI fault ([`Error::Mpi`] with class
     /// `ERR_OTHER`) so a long-running caller can recognize an internal cap,
     /// release handles, back off, or retry rather than treating it as fatal.
-    ///
-    /// A window constructor that returns this error ran its collective MPI call
-    /// first: MPI created the window on every rank whose call succeeded, and
-    /// this rank leaks its copy (never freed; it counts as alive, so
-    /// [`Mpi`](crate::Mpi) skips `MPI_Finalize`). Peers whose call succeeded
-    /// hold theirs, so collective calls on it cannot complete; retrying is a new
-    /// collective call on every rank.
     #[error("ferrompi {resource} table is full")]
     #[non_exhaustive]
     ResourceExhausted {
@@ -694,10 +684,7 @@ mod tests {
     fn from_code_maps_resource_exhaustion_sentinels() {
         // Sentinels are intercepted before any MPI FFI call, so this is safe
         // to run without an initialized MPI runtime.
-        let cases = [
-            (-7004, ResourceKind::Operation),
-            (-7005, ResourceKind::Window),
-        ];
+        let cases = [(-7004, ResourceKind::Operation)];
         for (code, expected) in cases {
             match Error::from_code(code) {
                 Error::ResourceExhausted { resource } => assert_eq!(resource, expected),
@@ -776,10 +763,6 @@ mod tests {
             resource: ResourceKind::Operation,
         };
         assert_eq!(format!("{err}"), "ferrompi operation table is full");
-        let err = Error::ResourceExhausted {
-            resource: ResourceKind::Window,
-        };
-        assert_eq!(format!("{err}"), "ferrompi window table is full");
     }
 
     #[test]
