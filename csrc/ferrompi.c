@@ -381,7 +381,8 @@ int ferrompi_init_thread(int required, int* provided) {
 
 int ferrompi_finalize(void) {
     // The shim frees nothing: an object still alive is left to MPI_Finalize,
-    // which does not free it (MPI-4.1 section 11.2.2, "Finalizing MPI").
+    // and the standard does not require MPI_Finalize to free it
+    // (MPI-4.1 section 11.2.2, "Finalizing MPI").
     return MPI_Finalize();
 }
 
