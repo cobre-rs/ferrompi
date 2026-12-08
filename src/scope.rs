@@ -379,7 +379,8 @@ impl<'s> Scope<'s, '_> {
 
 /// The handles of a scope's pending requests, one slot each, and for a receive
 /// the datatype it was posted with. A slot is a position: handles are never
-/// searched or compared. The `MPI_Request` values behind two handles can be
+/// compared with each other; the spill column is only tested against the `-1`
+/// free marker. The `MPI_Request` values behind two handles can be
 /// equal (a send to `MPI_PROC_NULL` returns the same builtin request every
 /// time), which needs no special case.
 pub(crate) struct Registry {

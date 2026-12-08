@@ -1,7 +1,9 @@
 /**
  * ferrompi.h - the C interface between ferrompi's Rust code and MPI. Rust
- * calls only these functions. MPI objects are held in fixed-size C handle
- * tables and cross the FFI as integer handles. Every status-returning
+ * calls only these functions. Messages, datatypes and requests cross the FFI
+ * by value, as an int64_t holding the MPI object itself (FERROMPI_BY_VALUE).
+ * Communicators, windows, groups and user operations are held in fixed-size
+ * C handle tables and cross as integer handles. Every status-returning
  * function returns an MPI error code (MPI_SUCCESS = 0) or one of the
  * negative ferrompi sentinels below. MPI 4.0 operations are compiled only
  * where the library provides them. Fixed-width types are used at the FFI
