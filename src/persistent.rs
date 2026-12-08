@@ -630,6 +630,18 @@ impl<T> PersistentRequest<T> {
     /// is inactive, so a later [`wait`](Self::wait) on it returns the empty
     /// status; to read a receive's [`Status`], complete that request with
     /// `wait` or [`test`](Self::test) instead.
+    ///
+    /// # Portability
+    ///
+    /// With more than one failed request, the call returns the error of the
+    /// failed request with the lowest index on every library; what becomes of
+    /// the others depends on the library. MPICH 4.2.3 leaves them active, and a
+    /// later call reports each. Open MPI completes the ones that had failed by
+    /// the time the call returned, and their errors are lost: the next
+    /// [`test`](Self::test) on such a request returns `Ok` with no error. One
+    /// still in flight stays active, as on MPICH. This was run on Open MPI 5.0.7
+    /// and read in the source of 4.1. To see every error, complete each request
+    /// with [`wait`](Self::wait) or [`test`](Self::test) instead.
     pub fn wait_all(requests: &mut [PersistentRequest<T>]) -> Result<()> {
         if requests.is_empty() {
             return Ok(());

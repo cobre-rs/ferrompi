@@ -439,10 +439,9 @@ impl Request<'_> {
     /// call may complete the failed requests it does not report as well, and
     /// their errors are lost: the next [`test`](Request::test) on such a request
     /// returns `Ok` with no error. This was run on Open MPI 5.0.7 and read in the
-    /// source of 4.1. MPICH leaves them pending and reports each error on a later
-    /// call. Use [`wait_some`](Request::wait_some),
-    /// [`test_some`](Request::test_some) or [`wait_all`](Request::wait_all) when
-    /// every error matters.
+    /// source of 4.1. MPICH 4.2.3 leaves them pending and reports each error on
+    /// a later call. Use [`wait_some`](Request::wait_some) or
+    /// [`test_some`](Request::test_some) when every error matters.
     pub fn wait_any(requests: &mut [Request<'_>]) -> Result<Option<(usize, Status)>> {
         if requests.is_empty() {
             return Ok(None);
@@ -579,10 +578,9 @@ impl Request<'_> {
     /// call may complete the failed requests it does not report as well, and
     /// their errors are lost: the next [`test`](Request::test) on such a request
     /// returns `Ok` with no error. This was run on Open MPI 5.0.7 and read in the
-    /// source of 4.1. MPICH leaves them pending and reports each error on a later
-    /// call. Use [`wait_some`](Request::wait_some),
-    /// [`test_some`](Request::test_some) or [`wait_all`](Request::wait_all) when
-    /// every error matters.
+    /// source of 4.1. MPICH 4.2.3 leaves them pending and reports each error on
+    /// a later call. Use [`wait_some`](Request::wait_some) or
+    /// [`test_some`](Request::test_some) when every error matters.
     pub fn test_any(requests: &mut [Request<'_>]) -> Result<Option<(usize, Status)>> {
         if requests.is_empty() {
             return Ok(None);
@@ -789,6 +787,18 @@ impl Request<'_> {
     /// On a failed request, the returned error carries that request's own
     /// class and code, and its message ends with `(request N)`, `N` being
     /// its index in `requests`.
+    ///
+    /// # Portability
+    ///
+    /// With more than one failed request, the call returns the error of the
+    /// failed request with the lowest index on every library; what becomes of
+    /// the others depends on the library. MPICH 4.2.3 leaves them pending, and
+    /// a later call reports each. Open MPI completes the ones that had failed by
+    /// the time the call returned, and their errors are lost: the next
+    /// [`test`](Request::test) on such a request returns `Ok` with no error. One
+    /// still in flight stays pending, as on MPICH. This was run on Open MPI 5.0.7
+    /// and read in the source of 4.1. Use [`wait_some`](Request::wait_some) or
+    /// [`test_some`](Request::test_some) when every error matters.
     pub fn wait_all(requests: &mut [Request<'_>]) -> Result<()> {
         if requests.is_empty() {
             return Ok(());
