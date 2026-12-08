@@ -8,7 +8,11 @@
 # Reads MPIEXEC (the launcher), DIAG_NP (default 4), DIAG_MAX_TRACED
 # (default 12: hangs after that many are counted but not attached),
 # DIAG_GDB_EXTRA (a gdb command file also run against every rank of a traced
-# hang) and DIAG_MAX_HANGS (default 0, no limit: stop after that many hangs).
+# hang), DIAG_MAX_HANGS (default 0, no limit: stop after that many hangs),
+# DIAG_PASS_RE (default '^PASS: test_create_threads': a run passes if it exits
+# 0 and its output matches) and DIAG_RANK_COMM (default 'test_create': the
+# start of a rank's /proc/<pid>/comm, which picks the ranks for DIAG_GDB_EXTRA
+# and the full backtraces).
 set -euo pipefail
 
 readonly EXE="$1" ITERS="$2" DEADLINE="$3" OUT="$4"
@@ -16,6 +20,8 @@ readonly NP="${DIAG_NP:-4}"
 readonly MAX_TRACED="${DIAG_MAX_TRACED:-12}"
 readonly GDB_EXTRA="${DIAG_GDB_EXTRA:-}"
 readonly MAX_HANGS="${DIAG_MAX_HANGS:-0}"
+readonly PASS_RE="${DIAG_PASS_RE:-^PASS: test_create_threads}"
+readonly RANK_COMM="${DIAG_RANK_COMM:-test_create}"
 
 mkdir -p "$OUT"
 readonly SUMMARY="$OUT/summary.tsv"
@@ -92,7 +98,7 @@ for ((i = 1; i <= ITERS; i++)); do
       for p in "$pid" "${kids[@]}"; do tasks "$dir" s1 "$p"; backtrace "$dir" s1 brief "$p"; done
       if [[ -n "$GDB_EXTRA" ]]; then
         for p in "${kids[@]}"; do
-          if grep -q '^test_create' /proc/"$p"/comm 2>/dev/null; then
+          if grep -q "^$RANK_COMM" /proc/"$p"/comm 2>/dev/null; then
             sudo timeout 120 gdb -p "$p" -batch -nx -x "$GDB_EXTRA" >"$dir/extra-$p.txt" 2>&1 || true
           fi
         done
@@ -100,7 +106,7 @@ for ((i = 1; i <= ITERS; i++)); do
       sleep 5
       for p in "$pid" "${kids[@]}"; do tasks "$dir" s2 "$p"; backtrace "$dir" s2 brief "$p"; done
       for p in "${kids[@]}"; do
-        if grep -q '^test_create' /proc/"$p"/comm 2>/dev/null; then
+        if grep -q "^$RANK_COMM" /proc/"$p"/comm 2>/dev/null; then
           backtrace "$dir" full full "$p"
         fi
       done
@@ -115,7 +121,7 @@ for ((i = 1; i <= ITERS; i++)); do
   else
     rc=0
     wait "$pid" || rc=$?
-    if ((rc == 0)) && grep -q '^PASS: test_create_threads' "$CUR"; then
+    if ((rc == 0)) && grep -q "$PASS_RE" "$CUR"; then
       result=PASS
       mv "$CUR" "$OUT/last-pass-out.txt"
     else

@@ -1,12 +1,14 @@
-# Diagnosis only (throwaway branch, deleted at release hand-off): loops
-# examples/test_create_threads at np=4 on Open MPI 6.0.0rc4 with the standard
-# ABI, the build that the "MPI ABI run time (openmpi)" leg of test.yml uses,
-# and records what every process of a run that hangs is doing.
+# Diagnosis only (throwaway branch, deleted at release hand-off): loops a
+# standalone C reproducer of the D-41 hang (create_from_group_race.c, no
+# ferrompi) at np=4 on Open MPI 6.0.0rc4 and records what every process of a
+# run that hangs is doing.
 #
-# Run 2: both cells build the pinned tarball with debug info so gdb can read
-# ob1's queue of fragments held for a communicator that was not ready yet.
-# Cell d also applies a diag-only lock around that queue's check-and-append in
-# the receive callbacks and add_comm()'s drain of it.
+# Run 3: every cell builds the reproducer twice from one install, with that
+# install's mpicc (Open MPI's own ABI) and against the standard ABI
+# (ompi-forum-abi, which ferrompi's leg links), and loops each build 100 times.
+# Cells a and b use the build of the "MPI ABI run time (openmpi)" leg; cell c
+# restores run 2's debug-info build with the diag ob1 lock from its cache and is
+# skipped if that cache is gone.
 name: Diag Open MPI 6 create threads
 
 on:
@@ -15,10 +17,6 @@ on:
 
 permissions:
   contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
 
 jobs:
   loop:
@@ -30,111 +28,140 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # (c) Open MPI 6.0.0rc4 as released, with debug info
-          - cell: c-dbg
-            patch: ""
-            iterations: 200
-            max_hangs: 8
-          # (d) the same plus the diag lock around ob1's pending queue
-          - cell: d-lock
-            patch: .github/scripts/diag-ob1-pending-lock.patch
-            iterations: 400
-            max_hangs: 4
+          # (a) the leg's build and settings: default BTLs, TCP on loopback
+          - cell: a-ci
+            build: ci
+            btl: ""
+          # (b) the same with shared memory only
+          - cell: b-self-sm
+            build: ci
+            btl: self,sm
+          # (c) run 2's build with the diag lock (-O3 -g), the leg's settings
+          - cell: c-lock
+            build: d-lock
+            btl: ""
 
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - name: Restore the leg's ABI build
+        if: matrix.build == 'ci'
+        id: ci-mpi
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          toolchain: stable
+          path: ~/abi-mpi/openmpi
+          key: ${{ runner.os }}-abi-mpi-openmpi-${{ hashFiles('.github/scripts/build-abi-mpi.sh') }}
 
-      - name: Cache cargo registry
-        uses: ./.github/actions/cargo-registry-cache
+      - name: Build openmpi with the standard ABI
+        if: matrix.build == 'ci' && steps.ci-mpi.outputs.cache-hit != 'true'
+        run: bash .github/scripts/build-abi-mpi.sh openmpi "$HOME/abi-mpi/openmpi"
+
+      - name: Restore run 2's build with the diag lock
+        if: matrix.build == 'd-lock'
+        id: lock-mpi
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: abi-openmpi
+          path: ~/abi-mpi/openmpi-d-lock
+          key: ${{ runner.os }}-diag-ompi-d-lock-${{ hashFiles('.github/scripts/build-abi-mpi.sh', '.github/scripts/diag-build-ompi.sh', '.github/scripts/diag-ob1-pending-lock.patch') }}
 
-      - name: Cache the debug-info build
-        id: diag-mpi
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/abi-mpi/openmpi-${{ matrix.cell }}
-          key: ${{ runner.os }}-diag-ompi-${{ matrix.cell }}-${{ hashFiles('.github/scripts/build-abi-mpi.sh', '.github/scripts/diag-build-ompi.sh', '.github/scripts/diag-ob1-pending-lock.patch') }}
-
-      - name: Build Open MPI with debug info
-        if: steps.diag-mpi.outputs.cache-hit != 'true'
-        env:
-          CELL: ${{ matrix.cell }}
-          PATCH: ${{ matrix.patch }}
-        run: bash .github/scripts/diag-build-ompi.sh "$HOME/abi-mpi/openmpi-$CELL" "$PATCH"
-
-      - name: Select the build and the leg's settings
+      - name: Select the cell's build and settings
+        id: select
         shell: bash
         env:
-          CELL: ${{ matrix.cell }}
+          BUILD: ${{ matrix.build }}
+          BTL: ${{ matrix.btl }}
+          LOCK_HIT: ${{ steps.lock-mpi.outputs.cache-hit }}
         run: |
-          P="$HOME/abi-mpi/openmpi-$CELL"
+          if [[ "$BUILD" == d-lock && "$LOCK_HIT" != true ]]; then
+            echo "::notice::run 2's build with the diag lock is no longer cached; cell skipped"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$BUILD" == ci ]]; then
+            P="$HOME/abi-mpi/openmpi"
+          else
+            P="$HOME/abi-mpi/openmpi-d-lock"
+          fi
           echo "$P/bin" >> "$GITHUB_PATH"
           {
             echo "DIAG_PREFIX=$P"
             echo "LD_LIBRARY_PATH=$P/lib"
             echo "MPIEXEC=$P/bin/mpiexec"
-            echo "MPI_PKG_CONFIG=ompi-forum-abi"
             echo "PKG_CONFIG_PATH=$P/lib/pkgconfig"
             echo "OMPI_MCA_rmaps_base_oversubscribe=1"
             echo "OMPI_MCA_btl_tcp_if_include=lo"
+            if [[ -n "$BTL" ]]; then
+              echo "OMPI_MCA_btl=$BTL"
+            fi
           } >> "$GITHUB_ENV"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
 
-      - name: Build the example
-        run: cargo build --locked --features rma --example test_create_threads
+      - name: Build the reproducer
+        if: steps.select.outputs.ready == 'true'
+        shell: bash
+        run: |
+          D="$RUNNER_TEMP/repro"
+          S=.github/scripts/create_from_group_race.c
+          mkdir -p "$D"
+          mpicc -std=c11 -O2 -g -Wall -Wextra -pthread -o "$D/repro_native" "$S"
+          read -ra ABI <<<"$(pkg-config --cflags --libs ompi-forum-abi)"
+          cc -std=c11 -O2 -g -Wall -Wextra -pthread -o "$D/repro_abi" "$S" "${ABI[@]}"
 
       - name: Install gdb
+        if: steps.select.outputs.ready == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y gdb
 
-      - name: Record the versions, the build and the gdb field paths
+      - name: Record the versions, the machine and the binaries
+        if: steps.select.outputs.ready == 'true'
         shell: bash
-        env:
-          PATCH: ${{ matrix.patch }}
         run: |
           D="$RUNNER_TEMP/diag"
           mkdir -p "$D"
-          LIB=$(ls "$DIAG_PREFIX"/lib/libopen_mpi.so.* | head -1)
           {
             ompi_info --version
             "$MPIEXEC" --version
             ompi_info | grep -Ei 'thread|pmix|prrte|prte|MCA (pml|btl)|configure command|C compiler:|Built on' || true
             ompi_info --all 2>/dev/null | grep -Ei 'build (cflags|cppflags)' || true
-            if [[ -n "$PATCH" ]]; then sha256sum "$PATCH"; else echo "patch: none"; fi
+            echo "mpicc --showme: $(mpicc --showme)"
+            echo "pkg-config ompi-forum-abi: $(pkg-config --cflags --libs ompi-forum-abi)"
+            for b in repro_native repro_abi; do
+              echo "$b NEEDED: $(readelf -d "$RUNNER_TEMP/repro/$b" | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' | tr '\n' ' ')"
+            done
+            sha256sum .github/scripts/create_from_group_race.c
             echo "nproc: $(nproc)"
+            lscpu | grep -E '^Model name' || true
             echo "ptrace_scope: $(cat /proc/sys/kernel/yama/ptrace_scope)"
             gdb --version | head -1
             env | grep -E '^OMPI_|^PMIX_|^PRTE_' | sort
-            echo "library: $LIB"
-            gdb -batch -nx \
-              -ex 'info address mca_pml_ob1' \
-              -ex 'whatis mca_pml_ob1.non_existing_communicator_pending.opal_list_length' \
-              -ex 'whatis ((mca_pml_ob1_recv_frag_t *) 0)->hdr.hdr_cid.hdr_cid.cid_sub.u64' \
-              -ex 'whatis ((mca_pml_ob1_recv_frag_t *) 0)->hdr.hdr_ext_match.hdr_match.hdr_seq' \
-              -ex 'whatis ((ompi_communicator_t *) 0)->c_contextid.cid_base' \
-              -ex 'whatis ((ompi_communicator_t *) 0)->c_pml_comm' \
-              -ex 'whatis ompi_mpi_communicators.addr' \
-              "$LIB" || true
           } 2>&1 | tee "$D/versions.txt"
 
-      - name: Loop the example at np=4
-        timeout-minutes: 75
+      - name: Loop the mpicc build at np=4
+        if: steps.select.outputs.ready == 'true'
+        timeout-minutes: 45
         env:
-          DIAG_GDB_EXTRA: ${{ github.workspace }}/.github/scripts/diag-ob1-pending.gdb
-          DIAG_MAX_HANGS: ${{ matrix.max_hangs }}
-          DIAG_MAX_TRACED: 4
-          ITERATIONS: ${{ matrix.iterations }}
-        run: bash .github/scripts/diag-loop.sh "$GITHUB_WORKSPACE/target/debug/examples/test_create_threads" "$ITERATIONS" 60 "$RUNNER_TEMP/diag"
+          DIAG_GDB_EXTRA: ${{ matrix.build == 'd-lock' && format('{0}/.github/scripts/diag-ob1-pending.gdb', github.workspace) || '' }}
+          DIAG_MAX_HANGS: 15
+          DIAG_MAX_TRACED: 2
+          DIAG_PASS_RE: "^PASS$"
+          DIAG_RANK_COMM: repro_native
+        run: bash .github/scripts/diag-loop.sh "$RUNNER_TEMP/repro/repro_native" 100 60 "$RUNNER_TEMP/diag/native"
+
+      - name: Loop the standard-ABI build at np=4
+        if: ${{ !cancelled() && steps.select.outputs.ready == 'true' }}
+        timeout-minutes: 45
+        env:
+          DIAG_GDB_EXTRA: ${{ matrix.build == 'd-lock' && format('{0}/.github/scripts/diag-ob1-pending.gdb', github.workspace) || '' }}
+          DIAG_MAX_HANGS: 15
+          DIAG_MAX_TRACED: 2
+          DIAG_PASS_RE: "^PASS$"
+          DIAG_RANK_COMM: repro_abi
+        run: bash .github/scripts/diag-loop.sh "$RUNNER_TEMP/repro/repro_abi" 100 60 "$RUNNER_TEMP/diag/abi"
 
       - name: Upload the logs and backtraces
-        if: always()
+        if: always() && steps.select.outputs.ready == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: diag-${{ matrix.cell }}
