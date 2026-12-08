@@ -1,0 +1,126 @@
+--- a/ompi/mca/pml/ob1/pml_ob1.c
++++ b/ompi/mca/pml/ob1/pml_ob1.c
+@@ -67,6 +67,12 @@
+ #include "pml_ob1_rdmafrag.h"
+ #include "pml_ob1_accelerator.h"
+ 
++/* diag (ferrompi D-41, not for upstream as is): serializes the receive
++ * callbacks' "communicator not ready" check and append to
++ * non_existing_communicator_pending against add_comm(), which sets
++ * c_pml_comm, drains that queue and publishes the communicator. */
++opal_recursive_mutex_t mca_pml_ob1_pending_comm_lock;
++
+ static int mca_pml_ob1_register_btl_callbacks(void);
+ 
+ mca_pml_ob1_t mca_pml_ob1 = {
+@@ -176,6 +182,7 @@
+ 
+     /* missing communicator pending list */
+     OBJ_CONSTRUCT(&mca_pml_ob1.non_existing_communicator_pending, opal_list_t);
++    OBJ_CONSTRUCT(&mca_pml_ob1_pending_comm_lock, opal_recursive_mutex_t);
+ 
+     /**
+      * If we get here this is the PML who get selected for the run. We
+@@ -439,6 +446,7 @@
+     ompi_comm_assert_subscribe (comm, OMPI_COMM_ASSERT_NO_ANY_SOURCE);
+ 
+     mca_pml_ob1_comm_init_size(pml_comm, comm->c_remote_group->grp_proc_count);
++    OPAL_THREAD_LOCK(&mca_pml_ob1_pending_comm_lock);
+     comm->c_pml_comm = pml_comm;
+ 
+     /* Register the subscriber alert for the mpi_assert_allow_overtaking info. */
+@@ -560,6 +568,10 @@
+                                         pml_proc->expected_sequence);
+         }
+     }
++    /* diag (D-41): publish the communicator - the receive callbacks look it
++     * up by this flag - before a callback can append to the queue again. */
++    OMPI_COMM_SET_PML_ADDED(comm);
++    OPAL_THREAD_UNLOCK(&mca_pml_ob1_pending_comm_lock);
+     return OMPI_SUCCESS;
+ }
+ 
+--- a/ompi/mca/pml/ob1/pml_ob1_recvfrag.c
++++ b/ompi/mca/pml/ob1/pml_ob1_recvfrag.c
+@@ -58,6 +58,9 @@
+ #include "pml_ob1_hdr.h"
+ #include "pml_ob1_accelerator.h"
+ 
++/* diag (ferrompi D-41): defined and constructed in pml_ob1.c */
++extern opal_recursive_mutex_t mca_pml_ob1_pending_comm_lock;
++
+ OBJ_CLASS_INSTANCE( mca_pml_ob1_buffer_t,
+                     opal_free_list_item_t,
+                     NULL,
+@@ -623,11 +626,18 @@
+     /* communicator pointer */
+     comm_ptr = ompi_comm_lookup(hdr->hdr_ctx);
+     if(OPAL_UNLIKELY(NULL == comm_ptr || NULL == comm_ptr->c_pml_comm)) {
+-        /* Communicator not yet known, or add_comm() has not run.
+-         * BTL listen sockets can deliver MATCH during MPI_Init. */
+-        append_frag_to_list( &mca_pml_ob1.non_existing_communicator_pending, btl,
+-                             hdr, segments, num_segments, NULL );
+-        return;
++        /* diag (D-41): decide under the lock that add_comm() holds */
++        OPAL_THREAD_LOCK(&mca_pml_ob1_pending_comm_lock);
++        comm_ptr = ompi_comm_lookup(hdr->hdr_ctx);
++        if (NULL == comm_ptr || NULL == comm_ptr->c_pml_comm) {
++            /* Communicator not yet known, or add_comm() has not run.
++             * BTL listen sockets can deliver MATCH during MPI_Init. */
++            append_frag_to_list( &mca_pml_ob1.non_existing_communicator_pending, btl,
++                                 hdr, segments, num_segments, NULL );
++            OPAL_THREAD_UNLOCK(&mca_pml_ob1_pending_comm_lock);
++            return;
++        }
++        OPAL_THREAD_UNLOCK(&mca_pml_ob1_pending_comm_lock);
+     }
+     comm = (mca_pml_ob1_comm_t *)comm_ptr->c_pml_comm;
+ 
+@@ -1232,11 +1242,18 @@
+     /* communicator pointer */
+     comm_ptr = ompi_comm_lookup(hdr->hdr_ctx);
+     if(OPAL_UNLIKELY(NULL == comm_ptr || NULL == comm_ptr->c_pml_comm)) {
+-        /* Communicator not yet known, or add_comm() has not run.
+-         * BTL listen sockets can deliver RNDV/RGET during MPI_Init. */
+-        append_frag_to_list( &mca_pml_ob1.non_existing_communicator_pending, btl,
+-                             hdr, segments, num_segments, NULL );
+-        return OMPI_SUCCESS;
++        /* diag (D-41): decide under the lock that add_comm() holds */
++        OPAL_THREAD_LOCK(&mca_pml_ob1_pending_comm_lock);
++        comm_ptr = ompi_comm_lookup(hdr->hdr_ctx);
++        if (NULL == comm_ptr || NULL == comm_ptr->c_pml_comm) {
++            /* Communicator not yet known, or add_comm() has not run.
++             * BTL listen sockets can deliver RNDV/RGET during MPI_Init. */
++            append_frag_to_list( &mca_pml_ob1.non_existing_communicator_pending, btl,
++                                 hdr, segments, num_segments, NULL );
++            OPAL_THREAD_UNLOCK(&mca_pml_ob1_pending_comm_lock);
++            return OMPI_SUCCESS;
++        }
++        OPAL_THREAD_UNLOCK(&mca_pml_ob1_pending_comm_lock);
+     }
+     comm = (mca_pml_ob1_comm_t *)comm_ptr->c_pml_comm;
+ 
+@@ -1450,6 +1467,12 @@
+     /* find the communicator with this extended CID */
+     comm = ompi_comm_lookup_cid (hdr->hdr_cid.hdr_cid);
+     if (OPAL_UNLIKELY(NULL == comm || NULL == comm->c_pml_comm)) {
++        /* diag (D-41): decide under the lock that add_comm() holds */
++        OPAL_THREAD_LOCK(&mca_pml_ob1_pending_comm_lock);
++        comm = ompi_comm_lookup_cid (hdr->hdr_cid.hdr_cid);
++        if (NULL != comm && NULL != comm->c_pml_comm) {
++            OPAL_THREAD_UNLOCK(&mca_pml_ob1_pending_comm_lock);
++        } else {
+         if (segments->seg_len > 0) {
+             /* This is a special case. A message for a not yet existing
+              * communicator can happens. Instead of doing a matching we
+@@ -1472,8 +1495,10 @@
+                                  num_segments, NULL);
+         }
+ 
++        OPAL_THREAD_UNLOCK(&mca_pml_ob1_pending_comm_lock);
+         /* nothing more to do */
+         return;
++        }
+     }
+ 
+     mca_pml_ob1_handle_cid (comm, hdr->hdr_cid.hdr_src, &hdr->hdr_cid);

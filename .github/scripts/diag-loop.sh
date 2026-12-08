@@ -5,13 +5,17 @@
 # it kills that run and goes on.
 #
 # Usage: diag-loop.sh <exe> <iterations> <deadline seconds> <out dir>
-# Reads MPIEXEC (the launcher), DIAG_NP (default 4) and DIAG_MAX_TRACED
-# (default 12: hangs after that many are counted but not attached).
+# Reads MPIEXEC (the launcher), DIAG_NP (default 4), DIAG_MAX_TRACED
+# (default 12: hangs after that many are counted but not attached),
+# DIAG_GDB_EXTRA (a gdb command file also run against every rank of a traced
+# hang) and DIAG_MAX_HANGS (default 0, no limit: stop after that many hangs).
 set -euo pipefail
 
 readonly EXE="$1" ITERS="$2" DEADLINE="$3" OUT="$4"
 readonly NP="${DIAG_NP:-4}"
 readonly MAX_TRACED="${DIAG_MAX_TRACED:-12}"
+readonly GDB_EXTRA="${DIAG_GDB_EXTRA:-}"
+readonly MAX_HANGS="${DIAG_MAX_HANGS:-0}"
 
 mkdir -p "$OUT"
 readonly SUMMARY="$OUT/summary.tsv"
@@ -60,6 +64,7 @@ backtrace() {
 
 traced=0
 hangs=0
+ran=0
 for ((i = 1; i <= ITERS; i++)); do
   t0=$(date +%s%N)
   "$MPIEXEC" --oversubscribe -n "$NP" "$EXE" >"$CUR" 2>&1 &
@@ -85,6 +90,13 @@ for ((i = 1; i <= ITERS; i++)); do
     if ((traced < MAX_TRACED)); then
       traced=$((traced + 1))
       for p in "$pid" "${kids[@]}"; do tasks "$dir" s1 "$p"; backtrace "$dir" s1 brief "$p"; done
+      if [[ -n "$GDB_EXTRA" ]]; then
+        for p in "${kids[@]}"; do
+          if grep -q '^test_create' /proc/"$p"/comm 2>/dev/null; then
+            sudo timeout 120 gdb -p "$p" -batch -nx -x "$GDB_EXTRA" >"$dir/extra-$p.txt" 2>&1 || true
+          fi
+        done
+      fi
       sleep 5
       for p in "$pid" "${kids[@]}"; do tasks "$dir" s2 "$p"; backtrace "$dir" s2 brief "$p"; done
       for p in "${kids[@]}"; do
@@ -115,8 +127,13 @@ for ((i = 1; i <= ITERS; i++)); do
   secs=$(awk -v n="$(( $(date +%s%N) - t0 ))" 'BEGIN { printf "%.2f", n / 1e9 }')
   printf '%d\t%s\t%s\t%s\n' "$i" "$result" "$secs" "$rc" >>"$SUMMARY"
   echo "iter $i: $result in ${secs}s (rc $rc)"
+  ran=$i
+  if ((MAX_HANGS > 0 && hangs >= MAX_HANGS)); then
+    echo "stopping after $hangs hangs"
+    break
+  fi
 done
 
 pass=$(awk -F'\t' '$2 == "PASS"' "$SUMMARY" | wc -l)
 fail=$(awk -F'\t' '$2 == "FAIL"' "$SUMMARY" | wc -l)
-echo "iterations=$ITERS pass=$pass fail=$fail hang=$hangs traced=$traced" | tee "$OUT/counts.txt"
+echo "iterations=$ran pass=$pass fail=$fail hang=$hangs traced=$traced" | tee "$OUT/counts.txt"
