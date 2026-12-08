@@ -141,6 +141,25 @@ pub enum SplitType {
 /// document an error "on every rank" guarantee that for their own checks
 /// once their collective calls have succeeded on every rank.
 ///
+/// # Ownership
+///
+/// A communicator other than `MPI_COMM_WORLD`, which is never freed, is freed
+/// when its `Communicator` is dropped. The value cannot be copied, and a
+/// dropped one cannot be used again:
+///
+/// ```compile_fail,E0599
+/// # fn f(comm: ferrompi::Communicator) {
+/// let _copy = comm.clone();
+/// # }
+/// ```
+///
+/// ```compile_fail,E0382
+/// # fn f(comm: ferrompi::Communicator) {
+/// drop(comm);
+/// let _rank = comm.rank();
+/// # }
+/// ```
+///
 /// # Example
 ///
 /// ```no_run

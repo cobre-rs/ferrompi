@@ -1387,6 +1387,27 @@ fn check_rma_target(
 /// `compare_and_swap` is rejected on a window of floats, where
 /// [`AtomicMpiDatatype`](crate::AtomicMpiDatatype) documents it.
 ///
+/// ## The window itself
+///
+/// A window cannot be copied, and `into_buffer` takes it by value, so a window
+/// that was freed cannot be named again:
+///
+/// ```compile_fail,E0599
+/// # use ferrompi::Win;
+/// # fn f(win: Win<u64>) {
+/// let _copy = win.clone();
+/// # }
+/// ```
+///
+/// ```compile_fail,E0382
+/// # use ferrompi::Win;
+/// # fn f(win: Win<u64>) -> ferrompi::Result<()> {
+/// let _buffer = win.into_buffer()?;
+/// let _again = win.into_buffer()?;
+/// # Ok(())
+/// # }
+/// ```
+///
 /// ## What the compiler does not check
 ///
 /// - A `Win` that is forgotten leaks its buffer instead of freeing it, and so
@@ -5165,5 +5186,33 @@ pub(crate) mod tests {
         })
         .expect("fence epoch failed");
         assert!(refused, "put with a 2^32+4 count was not refused");
+    }
+
+    /// Called by the one test that initializes MPI. `into_buffer` frees a live
+    /// window once: the window leaves the live count exactly once, and the
+    /// `Drop` that follows finds the null handle and frees nothing and
+    /// uncounts nothing, so a freed window value never reaches MPI again.
+    pub(crate) fn into_buffer_takes_the_window_off_the_count_once(world: &crate::Communicator) {
+        let before = live_windows();
+
+        let allocated = Win::<i32>::allocate(world, 4).expect("Win::allocate failed");
+        assert_eq!(live_windows(), before + 1);
+        assert_eq!(allocated.into_buffer().expect("into_buffer failed"), None);
+        assert_eq!(live_windows(), before, "into_buffer of an allocated window");
+
+        match Win::create(world, vec![7i32; 16]) {
+            Ok(created) => {
+                assert_eq!(live_windows(), before + 1);
+                let buffer = created.into_buffer().expect("into_buffer failed");
+                assert_eq!(buffer, Some(vec![7i32; 16]));
+                assert_eq!(live_windows(), before, "into_buffer of a created window");
+            }
+            // Open MPI 4.1 over TCP refuses MPI_Win_create.
+            Err(Error::Mpi {
+                class: crate::MpiErrorClass::Win,
+                ..
+            }) => {}
+            Err(e) => panic!("Win::create failed: {e}"),
+        }
     }
 }

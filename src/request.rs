@@ -190,6 +190,32 @@ pub(crate) enum RequestKind {
 /// # }
 /// ```
 ///
+/// A request cannot be copied:
+///
+/// ```compile_fail,E0599
+/// # fn f(world: &ferrompi::Communicator) -> ferrompi::Result<()> {
+/// ferrompi::scope(|s| {
+///     let req = world.ibarrier(s)?;
+///     let _copy = req.clone();
+///     Ok(())
+/// })
+/// # }
+/// ```
+///
+/// and `wait` takes it by value, so a request that was waited for cannot be named
+/// again:
+///
+/// ```compile_fail,E0382
+/// # fn f(world: &ferrompi::Communicator) -> ferrompi::Result<()> {
+/// ferrompi::scope(|s| {
+///     let req = world.ibarrier(s)?;
+///     req.wait()?;
+///     req.wait()?;
+///     Ok(())
+/// })
+/// # }
+/// ```
+///
 /// # Example
 ///
 /// ```no_run
@@ -778,7 +804,6 @@ pub(crate) mod tests {
     use crate::ffi::FerrompiStatus;
     use crate::scope::Registry;
     use crate::status::{Source, Status, Tag};
-    #[cfg(feature = "rma")]
     use crate::Communicator;
 
     fn test_request(registry: &Registry, completed: bool, kind: RequestKind) -> Request<'_> {
@@ -959,6 +984,157 @@ pub(crate) mod tests {
     #[test]
     fn cancel_on_rma_request_returns_not_supported_without_ffi() {
         assert_cancel_not_supported(RequestKind::Rma);
+    }
+
+    /// Called by the one test that initializes MPI, in a world of one process.
+    /// Whichever call completed a request, the request then reports itself
+    /// completed and a `test` on it returns at once, so a completed request's
+    /// handle value never reaches MPI again. That holds when the completing call
+    /// failed too, and a request still pending when its scope ends is completed
+    /// by the scope.
+    pub(crate) fn completed_requests_report_completed(world: &Communicator) {
+        use crate::MpiErrorClass;
+        use std::time::{Duration, Instant};
+
+        const N: usize = 3;
+        let me = world.rank();
+
+        fn spin(what: &str, mut done: impl FnMut() -> bool) {
+            let start = Instant::now();
+            while !done() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "{what} did not complete"
+                );
+            }
+        }
+
+        // Posts N receives and N sends of one `i32` to this rank, lets `drive`
+        // complete them, and checks every request `drive` left in the vector.
+        let round = |what: &str, drive: &dyn Fn(&mut Vec<Request<'_>>)| {
+            let sent = [[1i32], [2], [3]];
+            let mut got = [[0i32]; N];
+            crate::scope(|s| {
+                let mut reqs = Vec::new();
+                for (tag, buf) in got.iter_mut().enumerate() {
+                    reqs.push(world.irecv(s, buf, me, tag as i32)?);
+                }
+                for (tag, buf) in sent.iter().enumerate() {
+                    reqs.push(world.isend(s, buf, me, tag as i32)?);
+                }
+                drive(&mut reqs);
+                for (i, req) in reqs.iter_mut().enumerate() {
+                    assert!(req.is_completed(), "{what}: request {i} is not completed");
+                    assert!(
+                        matches!(req.test(), Ok(Some(Status::EMPTY))),
+                        "{what}: test on completed request {i} did not return at once"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{what}: scope failed: {e}"));
+            assert_eq!(got, sent, "{what}: a receive did not complete");
+        };
+
+        // Consuming: the request cannot be named again, so only its effect is checked.
+        round("wait", &|reqs| {
+            for req in reqs.drain(..) {
+                req.wait().expect("wait failed");
+            }
+        });
+        round("test", &|reqs| {
+            for req in reqs.iter_mut() {
+                spin("test", || req.test().expect("test failed").is_some());
+                assert!(req.is_completed(), "test left a request incomplete");
+            }
+        });
+        round("wait_all", &|reqs| {
+            Request::wait_all(reqs).expect("wait_all failed");
+        });
+        round("wait_any", &|reqs| {
+            while let Some((i, _)) = Request::wait_any(reqs).expect("wait_any failed") {
+                assert!(
+                    reqs[i].is_completed(),
+                    "wait_any left request {i} incomplete"
+                );
+            }
+        });
+        round("wait_some", &|reqs| loop {
+            let done = Request::wait_some(reqs).expect("wait_some failed");
+            if done.is_empty() {
+                break;
+            }
+            for (i, _) in done {
+                assert!(
+                    reqs[i].is_completed(),
+                    "wait_some left request {i} incomplete"
+                );
+            }
+        });
+        round("test_any", &|reqs| {
+            let mut seen = 0;
+            spin("test_any", || {
+                if let Some((i, _)) = Request::test_any(reqs).expect("test_any failed") {
+                    assert!(
+                        reqs[i].is_completed(),
+                        "test_any left request {i} incomplete"
+                    );
+                    seen += 1;
+                }
+                seen == reqs.len()
+            });
+        });
+        round("test_some", &|reqs| {
+            let mut seen = 0;
+            spin("test_some", || {
+                for (i, _) in Request::test_some(reqs).expect("test_some failed") {
+                    assert!(
+                        reqs[i].is_completed(),
+                        "test_some left request {i} incomplete"
+                    );
+                    seen += 1;
+                }
+                seen == reqs.len()
+            });
+        });
+        // Dropping a request completes nothing: the scope completes the pending receives.
+        round("scope pass", &|reqs| {
+            Request::wait_all(&mut reqs[N..]).expect("wait_all failed");
+            reqs.clear();
+        });
+
+        // A message longer than the receive buffer is an overflow error
+        // (MPI-4.1 §3.2.4); MPICH and Open MPI report it in class
+        // `MPI_ERR_TRUNCATE`. MPI completed the receive all the same.
+        let two = [1i32, 2];
+        let mut one = [0i32; 1];
+        crate::scope(|s| {
+            let send = world.isend(s, &two, me, 9)?;
+            let mut recv = world.irecv(s, &mut one, me, 9)?;
+            let mut result = Ok(None);
+            spin("test of a truncated receive", || {
+                result = recv.test();
+                !matches!(result, Ok(None))
+            });
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Mpi {
+                        class: MpiErrorClass::Truncate,
+                        ..
+                    })
+                ),
+                "the truncated receive returned {result:?}"
+            );
+            assert!(
+                recv.is_completed(),
+                "a failed test left the receive pending"
+            );
+            assert!(matches!(recv.test(), Ok(Some(Status::EMPTY))));
+            send.wait()?;
+            Ok(())
+        })
+        .expect("truncation scope failed");
     }
 
     /// Called by the one test that initializes MPI. An `rput` request the

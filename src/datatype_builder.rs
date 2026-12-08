@@ -106,6 +106,22 @@ impl StructField {
 /// are dropped. If you need to share a datatype, keep a single owned instance
 /// and pass it by reference.
 ///
+/// ```compile_fail,E0599
+/// # fn f(datatype: ferrompi::CustomDatatype) {
+/// let _copy = datatype.clone();
+/// # }
+/// ```
+///
+/// A dropped datatype cannot be used again:
+///
+/// ```compile_fail,E0382
+/// # fn f(datatype: ferrompi::CustomDatatype) -> ferrompi::Result<()> {
+/// drop(datatype);
+/// let _resized = datatype.resized(0, 16)?;
+/// # Ok(())
+/// # }
+/// ```
+///
 /// # Thread Safety
 ///
 /// `CustomDatatype` is `Send + Sync` — the handle is a value that is never

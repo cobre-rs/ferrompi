@@ -114,6 +114,28 @@ pub struct RankRange {
 ///
 /// [`rank`](Self::rank) returns `None` when the calling process is not a
 /// member of the group.
+///
+/// # Ownership
+///
+/// The group is freed when its `Group` is dropped. The value cannot be copied,
+/// and a dropped one cannot be used again:
+///
+/// ```compile_fail,E0599
+/// # fn f(world: &ferrompi::Communicator) -> ferrompi::Result<()> {
+/// let group = world.group()?;
+/// let _copy = group.clone();
+/// # Ok(())
+/// # }
+/// ```
+///
+/// ```compile_fail,E0382
+/// # fn f(world: &ferrompi::Communicator) -> ferrompi::Result<()> {
+/// let group = world.group()?;
+/// drop(group);
+/// let _size = group.size()?;
+/// # Ok(())
+/// # }
+/// ```
 pub struct Group {
     pub(crate) handle: i64,
 }

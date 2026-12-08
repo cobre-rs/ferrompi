@@ -580,6 +580,22 @@ fn claim_slot(closure: ByteClosure) -> Result<i32> {
 ///   request is freed, so dropping every `UserOp` handle earlier frees
 ///   nothing; the op is freed with the last request that uses it.
 ///
+/// The value cannot be copied, and a dropped one cannot be used again:
+///
+/// ```compile_fail,E0599
+/// # fn f(op: ferrompi::UserOp<f64>) {
+/// let _copy = op.clone();
+/// # }
+/// ```
+///
+/// ```compile_fail,E0382
+/// # fn f(world: &ferrompi::Communicator, op: ferrompi::UserOp<f64>) -> ferrompi::Result<()> {
+/// drop(op);
+/// world.allreduce(&[1.0], &mut [0.0], &op)?;
+/// # Ok(())
+/// # }
+/// ```
+///
 /// # Slot-table limit
 ///
 /// At most 16 `UserOp` instances may be live concurrently per process, and a
