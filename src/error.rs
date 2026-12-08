@@ -15,7 +15,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 // `FERROMPI_ERR_*_FULL` defines in `csrc/ferrompi.h`.
 // -7001 is retired: it was the request table's full code, removed in 0.8.0. Do
 // not reuse it.
-const FERROMPI_ERR_COMMS_FULL: i32 = -7002;
+// -7002 is retired: it was the communicator table's full code, removed in 0.8.0.
+// Do not reuse it.
 // -7003 is retired: it was the datatype table's full code, removed in 0.8.0. Do
 // not reuse it.
 const FERROMPI_ERR_OPS_FULL: i32 = -7004;
@@ -52,14 +53,11 @@ pub(crate) const FERROMPI_ERR_NOT_INITIALIZED: i32 = -7103;
 /// [`Error::ResourceExhausted`].
 ///
 /// Each variant corresponds to a fixed-size table in the C layer (e.g.
-/// `MAX_COMMS`, `MAX_OPS`). The `Display` form is the lowercase
-/// resource noun used in the error message.
+/// `MAX_OPS`). The `Display` form is the lowercase resource noun used in the
+/// error message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 #[non_exhaustive]
 pub enum ResourceKind {
-    /// Communicator table (`MAX_COMMS`).
-    #[error("communicator")]
-    Communicator,
     /// Custom reduction-operation table (`MAX_OPS`).
     #[error("operation")]
     Operation,
@@ -76,7 +74,6 @@ impl ResourceKind {
     /// `None` if `code` is not one of the `FERROMPI_ERR_*_FULL` sentinels.
     fn from_sentinel(code: i32) -> Option<Self> {
         match code {
-            FERROMPI_ERR_COMMS_FULL => Some(ResourceKind::Communicator),
             FERROMPI_ERR_OPS_FULL => Some(ResourceKind::Operation),
             FERROMPI_ERR_WINDOWS_FULL => Some(ResourceKind::Window),
             FERROMPI_ERR_GROUPS_FULL => Some(ResourceKind::Group),
@@ -291,9 +288,7 @@ pub enum Error {
     /// or MPI has been finalized. The refused call makes no MPI call. A method
     /// that makes several MPI calls can be refused after an earlier one ran: a
     /// window constructor after its length exchange, which leaves no window on
-    /// this rank while the other ranks can block creating theirs, and a
-    /// communicator constructor after its creating call, which loses the new
-    /// communicator (it is never freed, and keeps its handle-table slot). After
+    /// this rank while the other ranks can block creating theirs. After
     /// a skipped `MPI_Finalize`, `wait` and `test` on a request still pending
     /// complete it, and `cancel` reaches it, instead.
     #[error("MPI has been finalized or the Mpi handle dropped")]
@@ -309,9 +304,7 @@ pub enum Error {
     /// The refused call makes no MPI call. A method that makes several MPI
     /// calls can be refused after an earlier one ran: a window constructor
     /// after its length exchange, which leaves no window on this rank while the
-    /// other ranks can block creating theirs, and a communicator constructor
-    /// after its creating call, which loses the new communicator (it is never
-    /// freed, and keeps its handle-table slot).
+    /// other ranks can block creating theirs.
     #[error("MPI call not permitted on this thread at the provided thread level")]
     ThreadLevelViolation,
 
@@ -386,18 +379,18 @@ pub enum Error {
     NotSupported(String),
 
     /// An internal ferrompi handle table is full (too many concurrently live
-    /// communicators / operations / windows / groups).
+    /// operations / windows / groups).
     ///
     /// Distinct from a genuine MPI fault ([`Error::Mpi`] with class
     /// `ERR_OTHER`) so a long-running caller can recognize an internal cap,
     /// release handles, back off, or retry rather than treating it as fatal.
     ///
-    /// A communicator or window constructor that returns this error ran its
-    /// collective MPI call first: MPI created the object on every rank whose
-    /// call succeeded, and this rank leaks its copy (never freed; a window
-    /// counts as alive, so [`Mpi`](crate::Mpi) skips `MPI_Finalize`). Peers
-    /// whose call succeeded hold theirs, so collective calls on it cannot
-    /// complete; retrying is a new collective call on every rank.
+    /// A window constructor that returns this error ran its collective MPI call
+    /// first: MPI created the window on every rank whose call succeeded, and
+    /// this rank leaks its copy (never freed; it counts as alive, so
+    /// [`Mpi`](crate::Mpi) skips `MPI_Finalize`). Peers whose call succeeded
+    /// hold theirs, so collective calls on it cannot complete; retrying is a new
+    /// collective call on every rank.
     #[error("ferrompi {resource} table is full")]
     #[non_exhaustive]
     ResourceExhausted {
@@ -694,7 +687,6 @@ mod tests {
         // Sentinels are intercepted before any MPI FFI call, so this is safe
         // to run without an initialized MPI runtime.
         let cases = [
-            (-7002, ResourceKind::Communicator),
             (-7004, ResourceKind::Operation),
             (-7005, ResourceKind::Window),
             (-7006, ResourceKind::Group),
@@ -763,9 +755,9 @@ mod tests {
     fn from_code_with_op_preserves_resource_exhaustion() {
         // The operation name is dropped (ResourceExhausted carries no operation
         // field) but the resource must survive the with_op delegation.
-        match Error::from_code_with_op(-7002, "comm_split") {
+        match Error::from_code_with_op(-7006, "group_incl") {
             Error::ResourceExhausted { resource } => {
-                assert_eq!(resource, ResourceKind::Communicator);
+                assert_eq!(resource, ResourceKind::Group);
             }
             other => panic!("expected ResourceExhausted, got {other:?}"),
         }

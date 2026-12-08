@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 use crate::ffi;
 use crate::rt;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 mod blocking;
 mod mgmt;
@@ -151,12 +152,13 @@ pub enum SplitType {
 /// println!("I am rank {} of {}", world.rank(), world.size());
 /// ```
 pub struct Communicator {
-    pub(crate) handle: i32,
+    pub(crate) handle: i64,
     pub(crate) rank: i32,
     pub(crate) size: i32,
 }
 
-// SAFETY: Communicator handles are integer indices into a C-side table.
+// SAFETY: A Communicator holds its MPI_Comm by value, widened to an i64, and
+// the rank and size read when it was made.
 // Every MPI call goes through the lifecycle guard (`rt::enter`): below
 // `ThreadLevel::Serialized` (Single or Funneled), it rejects a call from any
 // thread other than the one that called `Mpi::init`/`init_thread`, with
@@ -165,40 +167,28 @@ pub struct Communicator {
 // process on a wrong-thread drop below `Serialized`. At `Serialized`, the
 // caller must serialize its own calls (debug builds detect two overlapping
 // calls). At `Multiple`, calls from any thread may run concurrently.
-//
-// The C layer's handle tables claim slots lock-free with a C11 atomic
-// compare-exchange, so there are no data races under MPI_THREAD_MULTIPLE.
-// See docs/adr/0002-handle-tables.md for the full rationale and design.
 unsafe impl Send for Communicator {}
 // SAFETY: &Communicator exposes only reads of immutable fields and FFI calls
 // gated by the same lifecycle guard described above, so its thread safety
 // follows the requested `ThreadLevel` the same way.
 unsafe impl Sync for Communicator {}
 
-/// Handle of `MPI_COMM_WORLD`: slot 0 of the C communicator table, set at
-/// init and never freed.
-pub(crate) const WORLD_HANDLE: i32 = 0;
+/// Handle of `MPI_COMM_WORLD`, never freed: `Communicator::drop` compares a
+/// handle with it. `Mpi::init_thread` writes it once, before the lifecycle
+/// guard admits any other thread; until then it reads `ffi::NULL_HANDLE`.
+pub(crate) static WORLD: AtomicI64 = AtomicI64::new(ffi::NULL_HANDLE);
 
 impl Communicator {
-    /// Construct a `Communicator` by querying rank and size once from MPI.
-    ///
-    /// This is the canonical internal constructor: every `rank` and `size` comes
-    /// from it, so [`rank()`](Self::rank) / [`size()`](Self::size) require no FFI
-    /// round-trip. `Mpi::world` builds its value from the pair this returned to
-    /// `Mpi::init_thread`.
-    ///
-    /// Returns `Err` if either `MPI_Comm_rank` or `MPI_Comm_size` fails.
-    pub(crate) fn from_handle(handle: i32) -> Result<Self> {
-        let mut rank: i32 = 0;
-        // SAFETY: `handle` is a valid MPI communicator handle obtained from MPI
-        // functions. `rank` is a local variable so the pointer is valid for writes.
-        let ret = unsafe { ffi::ferrompi_comm_rank(handle, &mut rank) };
-        Error::check_with_op(ret, "comm_rank")?;
-        let mut size: i32 = 0;
-        // SAFETY: same as above — `size` is a local variable, `handle` is valid.
-        let ret = unsafe { ffi::ferrompi_comm_size(handle, &mut size) };
-        Error::check_with_op(ret, "comm_size")?;
-        Ok(Communicator { handle, rank, size })
+    /// The communicator a constructor wrote into `info`, with the rank and size
+    /// it read, so [`rank()`](Self::rank) / [`size()`](Self::size) require no FFI
+    /// round-trip; `None` when MPI gave this process no communicator
+    /// (`MPI_COMM_NULL`).
+    pub(crate) fn from_info(info: ffi::FerrompiComm) -> Option<Self> {
+        (info.handle != ffi::NULL_HANDLE).then_some(Communicator {
+            handle: info.handle,
+            rank: info.rank,
+            size: info.size,
+        })
     }
 
     /// Get the rank of the calling process in this communicator.
@@ -220,26 +210,28 @@ impl Communicator {
 
 impl Drop for Communicator {
     fn drop(&mut self) {
-        // Don't free COMM_WORLD
-        if self.handle != WORLD_HANDLE {
+        // World is never freed, and makes no call whatever the thread or level.
+        if self.handle != WORLD.load(Ordering::Acquire) {
             let Some(_call) = rt::drop_guard("Communicator") else {
                 return;
             };
-            // SAFETY: self.handle is a valid, non-zero communicator handle
-            // registered in the C-side comm table (checked above); Drop takes
-            // &mut self and runs at most once per value, so this cannot
-            // double-free the handle.
+            // SAFETY: self.handle is the MPI_Comm of a communicator a
+            // constructor returned, neither world (checked above) nor null;
+            // Drop takes &mut self and runs at most once per value, so this
+            // cannot double-free the handle.
             unsafe { ffi::ferrompi_comm_free(self.handle) };
         }
     }
 }
 
-/// A `Communicator` for unit tests: wraps `WORLD_HANDLE` so `Drop` never
-/// reaches MPI, with the given rank and size.
+/// A `Communicator` for unit tests, with the given rank and size. Its handle is
+/// `ffi::NULL_HANDLE`, which is what `WORLD` reads while MPI is not
+/// initialized, so `Drop` makes no FFI call. Lib tests never initialize MPI
+/// except `checks_that_need_mpi`, which builds no `test_comm`.
 #[cfg(test)]
 fn test_comm(rank: i32, size: i32) -> Communicator {
     Communicator {
-        handle: WORLD_HANDLE,
+        handle: ffi::NULL_HANDLE,
         rank,
         size,
     }

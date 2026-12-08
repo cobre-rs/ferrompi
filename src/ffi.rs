@@ -11,8 +11,9 @@ pub type int32_t = i32;
 pub type int64_t = i64;
 
 /// The FFI's one null handle, `FERROMPI_HANDLE_NULL` in the C header: a request
-/// MPI nulled, and the receive datatype of a request that is not a receive.
-/// Compare it only with `==` and `!=`.
+/// MPI nulled, the receive datatype of a request that is not a receive, and the
+/// handle of a `FerrompiComm` for `MPI_COMM_NULL`. Compare it only with `==`
+/// and `!=`.
 pub const NULL_HANDLE: i64 = -1;
 
 /// Mirror of the C `ferrompi_status`.
@@ -30,6 +31,23 @@ const _: () = assert!(std::mem::offset_of!(FerrompiStatus, source) == 0);
 const _: () = assert!(std::mem::offset_of!(FerrompiStatus, tag) == 4);
 const _: () = assert!(std::mem::offset_of!(FerrompiStatus, count) == 8);
 const _: () = assert!(std::mem::offset_of!(FerrompiStatus, error) == 16);
+
+/// Mirror of the C `ferrompi_comm_info`: a communicator by value, with this
+/// process's rank and size in it. `handle` is the `MPI_Comm` widened to an
+/// `int64_t`, or `NULL_HANDLE` (with rank and size 0) when MPI gave this
+/// process no communicator.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FerrompiComm {
+    pub handle: int64_t,
+    pub rank: int32_t,
+    pub size: int32_t,
+}
+
+const _: () = assert!(std::mem::size_of::<FerrompiComm>() == 16);
+const _: () = assert!(std::mem::offset_of!(FerrompiComm, handle) == 0);
+const _: () = assert!(std::mem::offset_of!(FerrompiComm, rank) == 8);
+const _: () = assert!(std::mem::offset_of!(FerrompiComm, size) == 12);
 
 // Lock type constants matching the C header defines
 #[cfg(feature = "rma")]
@@ -51,7 +69,7 @@ extern "C" {
     pub fn ferrompi_finalize() -> c_int;
     pub fn ferrompi_initialized(flag: *mut c_int) -> c_int;
     pub fn ferrompi_finalized(flag: *mut c_int) -> c_int;
-    pub fn ferrompi_comm_free(comm: int32_t) -> c_int;
+    pub fn ferrompi_comm_free(comm: int64_t) -> c_int;
     pub fn ferrompi_group_free(group_handle: int32_t) -> c_int;
     pub fn ferrompi_request_free(request: int64_t) -> c_int;
     pub fn ferrompi_get_library_version(buf: *mut c_char, len: *mut int32_t) -> c_int;
@@ -105,7 +123,7 @@ extern "C" {
     pub fn ferrompi_win_allocate_shared(
         size: int64_t,
         disp_unit: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         baseptr: *mut *mut c_void,
         win: *mut int32_t,
         unified: *mut int32_t,
@@ -114,13 +132,13 @@ extern "C" {
         base: *mut c_void,
         size: int64_t,
         disp_unit: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         win: *mut int32_t,
     ) -> c_int;
     pub fn ferrompi_win_allocate(
         size: int64_t,
         disp_unit: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         baseptr: *mut *mut c_void,
         win: *mut int32_t,
     ) -> c_int;
@@ -284,45 +302,49 @@ guarded_extern! {
     // ============================================================
     // Communicator Operations
     // ============================================================
-    pub fn ferrompi_comm_rank(comm: int32_t, rank: *mut int32_t) -> c_int;
+    /// Writes `MPI_COMM_WORLD` with this process's rank and size in it. Runs while
+    /// MPI is initializing, on the init thread, before the guard admits any other.
+    pub fn ferrompi_comm_world(out: *mut FerrompiComm) -> c_int;
 
-    pub fn ferrompi_comm_size(comm: int32_t, size: *mut int32_t) -> c_int;
-
-    pub fn ferrompi_comm_dup(comm: int32_t, newcomm: *mut int32_t) -> c_int;
+    pub fn ferrompi_comm_dup(comm: int64_t, newcomm: *mut FerrompiComm) -> c_int;
 
     pub fn ferrompi_comm_split(
-        comm: int32_t,
+        comm: int64_t,
         color: int32_t,
         key: int32_t,
-        newcomm: *mut int32_t,
+        newcomm: *mut FerrompiComm,
     ) -> c_int;
 
     pub fn ferrompi_comm_split_type(
-        comm: int32_t,
+        comm: int64_t,
         split_type: int32_t,
         key: int32_t,
-        newcomm: *mut int32_t,
+        newcomm: *mut FerrompiComm,
     ) -> c_int;
 
-    pub fn ferrompi_comm_create(comm: int32_t, group: int32_t, newcomm: *mut int32_t) -> c_int;
+    pub fn ferrompi_comm_create(
+        comm: int64_t,
+        group: int32_t,
+        newcomm: *mut FerrompiComm,
+    ) -> c_int;
 
     pub fn ferrompi_comm_create_group(
-        comm: int32_t,
+        comm: int64_t,
         group: int32_t,
         tag: int32_t,
-        newcomm: *mut int32_t,
+        newcomm: *mut FerrompiComm,
     ) -> c_int;
 
     pub fn ferrompi_comm_create_from_group(
         group: int32_t,
         stringtag: *const c_char,
-        newcomm: *mut int32_t,
+        newcomm: *mut FerrompiComm,
     ) -> c_int;
 
     // ============================================================
     // Group Operations
     // ============================================================
-    pub fn ferrompi_comm_group(comm: int32_t, group_handle: *mut int32_t) -> c_int;
+    pub fn ferrompi_comm_group(comm: int64_t, group_handle: *mut int32_t) -> c_int;
 
     pub fn ferrompi_group_incl(
         group_handle: int32_t,
@@ -391,7 +413,7 @@ guarded_extern! {
     // ============================================================
     // Synchronization
     // ============================================================
-    pub fn ferrompi_barrier(comm: int32_t) -> c_int;
+    pub fn ferrompi_barrier(comm: int64_t) -> c_int;
 
     // ============================================================
     // Generic Point-to-Point Communication
@@ -402,7 +424,7 @@ guarded_extern! {
         datatype_tag: int32_t,
         dest: int32_t,
         tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
     ) -> c_int;
 
     pub fn ferrompi_recv(
@@ -411,7 +433,7 @@ guarded_extern! {
         datatype_tag: int32_t,
         source: int32_t,
         tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         status: *mut FerrompiStatus,
     ) -> c_int;
 
@@ -421,7 +443,7 @@ guarded_extern! {
         datatype_tag: int32_t,
         dest: int32_t,
         tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -431,7 +453,7 @@ guarded_extern! {
         datatype_tag: int32_t,
         source: int32_t,
         tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
         recv_type: *mut int64_t,
     ) -> c_int;
@@ -447,7 +469,7 @@ guarded_extern! {
         recv_datatype_tag: int32_t,
         source: int32_t,
         recvtag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         status: *mut FerrompiStatus,
     ) -> c_int;
 
@@ -457,7 +479,7 @@ guarded_extern! {
     pub fn ferrompi_probe(
         source: int32_t,
         tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         status: *mut FerrompiStatus,
         datatype_tag: int32_t,
     ) -> c_int;
@@ -465,7 +487,7 @@ guarded_extern! {
     pub fn ferrompi_iprobe(
         source: int32_t,
         tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         flag: *mut int32_t,
         status: *mut FerrompiStatus,
         datatype_tag: int32_t,
@@ -474,7 +496,7 @@ guarded_extern! {
     pub fn ferrompi_mprobe(
         source: int32_t,
         tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         message: *mut int64_t,
         bytes: *mut int64_t,
         status: *mut FerrompiStatus,
@@ -484,7 +506,7 @@ guarded_extern! {
     pub fn ferrompi_improbe(
         source: int32_t,
         tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         flag: *mut int32_t,
         message: *mut int64_t,
         bytes: *mut int64_t,
@@ -500,7 +522,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         root: int32_t,
-        comm: int32_t,
+        comm: int64_t,
     ) -> c_int;
 
     pub fn ferrompi_reduce(
@@ -510,7 +532,7 @@ guarded_extern! {
         datatype_tag: int32_t,
         op: int32_t,
         root: int32_t,
-        comm: int32_t,
+        comm: int64_t,
     ) -> c_int;
 
     pub fn ferrompi_allreduce(
@@ -519,7 +541,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
-        comm: int32_t,
+        comm: int64_t,
     ) -> c_int;
 
     pub fn ferrompi_scan(
@@ -528,7 +550,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
-        comm: int32_t,
+        comm: int64_t,
     ) -> c_int;
 
     pub fn ferrompi_exscan(
@@ -537,7 +559,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
-        comm: int32_t,
+        comm: int64_t,
     ) -> c_int;
 
     pub fn ferrompi_gather(
@@ -547,7 +569,7 @@ guarded_extern! {
         recvcount: int64_t,
         datatype_tag: int32_t,
         root: int32_t,
-        comm: int32_t,
+        comm: int64_t,
     ) -> c_int;
 
     pub fn ferrompi_allgather(
@@ -556,7 +578,7 @@ guarded_extern! {
         recvbuf: *mut c_void,
         recvcount: int64_t,
         datatype_tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
     ) -> c_int;
 
     pub fn ferrompi_scatter(
@@ -566,7 +588,7 @@ guarded_extern! {
         recvcount: int64_t,
         datatype_tag: int32_t,
         root: int32_t,
-        comm: int32_t,
+        comm: int64_t,
     ) -> c_int;
 
     pub fn ferrompi_alltoall(
@@ -575,7 +597,7 @@ guarded_extern! {
         recvbuf: *mut c_void,
         recvcount: int64_t,
         datatype_tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
     ) -> c_int;
 
     pub fn ferrompi_reduce_scatter_block(
@@ -584,7 +606,7 @@ guarded_extern! {
         recvcount: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
-        comm: int32_t,
+        comm: int64_t,
     ) -> c_int;
 
     // ============================================================
@@ -598,7 +620,7 @@ guarded_extern! {
         displs: *const int32_t,
         datatype_tag: int32_t,
         root: int32_t,
-        comm: int32_t,
+        comm: int64_t,
     ) -> c_int;
 
     pub fn ferrompi_scatterv(
@@ -609,7 +631,7 @@ guarded_extern! {
         recvcount: int64_t,
         datatype_tag: int32_t,
         root: int32_t,
-        comm: int32_t,
+        comm: int64_t,
     ) -> c_int;
 
     pub fn ferrompi_allgatherv(
@@ -619,7 +641,7 @@ guarded_extern! {
         recvcounts: *const int32_t,
         displs: *const int32_t,
         datatype_tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
     ) -> c_int;
 
     pub fn ferrompi_alltoallv(
@@ -630,7 +652,7 @@ guarded_extern! {
         recvcounts: *const int32_t,
         rdispls: *const int32_t,
         datatype_tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
     ) -> c_int;
 
     // ============================================================
@@ -641,7 +663,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         root: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -651,7 +673,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -662,7 +684,7 @@ guarded_extern! {
         datatype_tag: int32_t,
         op: int32_t,
         root: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -673,7 +695,7 @@ guarded_extern! {
         recvcount: int64_t,
         datatype_tag: int32_t,
         root: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -683,7 +705,7 @@ guarded_extern! {
         recvbuf: *mut c_void,
         recvcount: int64_t,
         datatype_tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -694,11 +716,11 @@ guarded_extern! {
         recvcount: int64_t,
         datatype_tag: int32_t,
         root: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
-    pub fn ferrompi_ibarrier(comm: int32_t, request: *mut int64_t) -> c_int;
+    pub fn ferrompi_ibarrier(comm: int64_t, request: *mut int64_t) -> c_int;
 
     pub fn ferrompi_iscan(
         sendbuf: *const c_void,
@@ -706,7 +728,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -716,7 +738,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -726,7 +748,7 @@ guarded_extern! {
         recvbuf: *mut c_void,
         recvcount: int64_t,
         datatype_tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -738,7 +760,7 @@ guarded_extern! {
         displs: *const int32_t,
         datatype_tag: int32_t,
         root: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -750,7 +772,7 @@ guarded_extern! {
         recvcount: int64_t,
         datatype_tag: int32_t,
         root: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -761,7 +783,7 @@ guarded_extern! {
         recvcounts: *const int32_t,
         displs: *const int32_t,
         datatype_tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -773,7 +795,7 @@ guarded_extern! {
         recvcounts: *const int32_t,
         rdispls: *const int32_t,
         datatype_tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -783,7 +805,7 @@ guarded_extern! {
         recvcount: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -796,7 +818,7 @@ guarded_extern! {
         datatype_tag: int32_t,
         dest: int32_t,
         tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -806,7 +828,7 @@ guarded_extern! {
         datatype_tag: int32_t,
         source: int32_t,
         tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
         recv_type: *mut int64_t,
     ) -> c_int;
@@ -817,7 +839,7 @@ guarded_extern! {
         datatype_tag: int32_t,
         dest: int32_t,
         tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -827,7 +849,7 @@ guarded_extern! {
         datatype_tag: int32_t,
         dest: int32_t,
         tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -841,21 +863,21 @@ guarded_extern! {
         datatype_tag: int32_t,
         dest: int32_t,
         tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
     // ============================================================
     // Generic Persistent Collectives (MPI 4.0, or Open MPI 5)
     // ============================================================
-    pub fn ferrompi_barrier_init(comm: int32_t, request: *mut int64_t) -> c_int;
+    pub fn ferrompi_barrier_init(comm: int64_t, request: *mut int64_t) -> c_int;
 
     pub fn ferrompi_bcast_init(
         buf: *mut c_void,
         count: int64_t,
         datatype_tag: int32_t,
         root: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -865,7 +887,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -876,7 +898,7 @@ guarded_extern! {
         recvcount: int64_t,
         datatype_tag: int32_t,
         root: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -887,7 +909,7 @@ guarded_extern! {
         datatype_tag: int32_t,
         op: int32_t,
         root: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -898,7 +920,7 @@ guarded_extern! {
         recvcount: int64_t,
         datatype_tag: int32_t,
         root: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -908,7 +930,7 @@ guarded_extern! {
         recvbuf: *mut c_void,
         recvcount: int64_t,
         datatype_tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -918,7 +940,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -928,7 +950,7 @@ guarded_extern! {
         count: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -938,7 +960,7 @@ guarded_extern! {
         recvbuf: *mut c_void,
         recvcount: int64_t,
         datatype_tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -950,7 +972,7 @@ guarded_extern! {
         displs: *const int32_t,
         datatype_tag: int32_t,
         root: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -962,7 +984,7 @@ guarded_extern! {
         recvcount: int64_t,
         datatype_tag: int32_t,
         root: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -973,7 +995,7 @@ guarded_extern! {
         recvcounts: *const int32_t,
         displs: *const int32_t,
         datatype_tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -985,7 +1007,7 @@ guarded_extern! {
         recvcounts: *const int32_t,
         rdispls: *const int32_t,
         datatype_tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -995,7 +1017,7 @@ guarded_extern! {
         recvcount: int64_t,
         datatype_tag: int32_t,
         op: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -1011,7 +1033,7 @@ guarded_extern! {
     // ============================================================
     pub fn ferrompi_get_processor_name(name: *mut c_char, len: *mut int32_t) -> c_int;
 
-    pub fn ferrompi_abort(comm: int32_t, errorcode: int32_t) -> c_int;
+    pub fn ferrompi_abort(comm: int64_t, errorcode: int32_t) -> c_int;
 
     // ============================================================
     // Custom Datatype Operations
@@ -1061,7 +1083,7 @@ guarded_extern! {
         datatype_handle: int64_t,
         dest: int32_t,
         tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
     ) -> c_int;
 
     pub fn ferrompi_recv_custom(
@@ -1070,7 +1092,7 @@ guarded_extern! {
         datatype_handle: int64_t,
         source: int32_t,
         tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         status: *mut FerrompiStatus,
     ) -> c_int;
 
@@ -1080,7 +1102,7 @@ guarded_extern! {
         datatype_handle: int64_t,
         dest: int32_t,
         tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 
@@ -1090,7 +1112,7 @@ guarded_extern! {
         datatype_handle: int64_t,
         source: int32_t,
         tag: int32_t,
-        comm: int32_t,
+        comm: int64_t,
         request: *mut int64_t,
     ) -> c_int;
 

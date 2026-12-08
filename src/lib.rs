@@ -210,6 +210,7 @@ pub use window::{
 struct ReadmeDoctests;
 
 use std::marker::PhantomData;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 /// Process-wide buffer attached for buffered sends (`MPI_Buffer_attach`).
@@ -465,21 +466,27 @@ impl Mpi {
         };
 
         // Read before `rt::activate`: until then the guard admits this thread
-        // and no other, so only MPI itself can fail these two.
-        let world = Communicator::from_handle(comm::WORLD_HANDLE);
+        // and no other, so only MPI itself can fail this.
+        let mut world = ffi::FerrompiComm::default();
+        // SAFETY: `world` is a local out-parameter that `ferrompi_comm_world`
+        // writes whole on success; MPI is initialized and no other thread can
+        // call MPI yet.
+        let ret = unsafe { ffi::ferrompi_comm_world(&mut world) };
+        let world_read = Error::check_with_op(ret, "comm_world");
+        if world_read.is_ok() {
+            comm::WORLD.store(world.handle, Ordering::Release);
+        }
 
         rt::activate(thread_level);
 
-        let mut mpi = Mpi {
+        let mpi = Mpi {
             thread_level,
-            world_rank: 0,
-            world_size: 0,
+            world_rank: world.rank,
+            world_size: world.size,
             _marker: PhantomData,
         };
         // If the read failed, `?` drops `mpi`, which finalizes MPI.
-        let world = world?;
-        mpi.world_rank = world.rank;
-        mpi.world_size = world.size;
+        world_read?;
         Ok(mpi)
     }
 
@@ -494,7 +501,7 @@ impl Mpi {
     /// initialized, and neither changes afterwards.
     pub fn world(&self) -> Communicator {
         Communicator {
-            handle: comm::WORLD_HANDLE,
+            handle: comm::WORLD.load(Ordering::Acquire),
             rank: self.world_rank,
             size: self.world_size,
         }
@@ -615,8 +622,6 @@ impl Mpi {
     ///   against an MPI older than 4.0 other than Open MPI 5, whatever the
     ///   length of the tag: such a library defines no limit.
     /// - Returns `Err(Error::Mpi { .. })` if the underlying MPI call fails.
-    /// - Returns `Err(`[`Error::ResourceExhausted`]`)` if the communicator
-    ///   table is full.
     ///
     /// # Example
     ///
@@ -652,16 +657,16 @@ impl Mpi {
                 reason: "longer than MPI_MAX_STRINGTAG_LEN allows",
             });
         }
-        let mut new_handle: i32 = -1;
+        let mut new_comm = ffi::FerrompiComm::default();
         // SAFETY: c_tag.as_ptr() is a valid, null-terminated C string that
         // lives for the duration of this call. group.handle is a valid group
         // handle obtained from ferrompi_comm_group or a group-constructor shim.
-        // &mut new_handle is a pointer to a stack-allocated i32.
+        // &mut new_comm is a pointer to a stack-allocated FerrompiComm.
         let ret = unsafe {
-            ffi::ferrompi_comm_create_from_group(group.handle, c_tag.as_ptr(), &mut new_handle)
+            ffi::ferrompi_comm_create_from_group(group.handle, c_tag.as_ptr(), &mut new_comm)
         };
         Error::check_with_op(ret, "comm_create_from_group")?;
-        Communicator::from_optional_handle(new_handle)
+        Ok(Communicator::from_info(new_comm))
     }
 
     /// Attach a user-provided buffer for use by buffered sends.
@@ -1034,10 +1039,7 @@ mod tests {
             | MpiErrorClass::Raw(_) => {}
         };
         let _ = |r: ResourceKind| match r {
-            ResourceKind::Communicator
-            | ResourceKind::Operation
-            | ResourceKind::Window
-            | ResourceKind::Group => {}
+            ResourceKind::Operation | ResourceKind::Window | ResourceKind::Group => {}
         };
         let _ = |op: ReduceOp| match op {
             ReduceOp::Sum
@@ -1120,21 +1122,28 @@ mod tests {
             "waitall(i64::MAX) returned {ret}"
         );
 
-        // A refused create-from-group call writes no handle: the group handle
+        // A refused create-from-group call writes nothing: the group handle
         // is past the table, and where the library lacks
         // MPI_Comm_create_from_group the shim refuses every call.
-        let mut out: i32 = -2;
+        let mut out = crate::ffi::FerrompiComm {
+            handle: -2,
+            rank: -2,
+            size: -2,
+        };
         // SAFETY: the tag is a C string and `out` is a valid out-parameter.
         let ret = unsafe {
             crate::ffi::ferrompi_comm_create_from_group(999, c"refused".as_ptr(), &mut out)
         };
         assert!(
-            ret != 0 && out == -2,
-            "create_from_group(999) returned {ret}, handle {out}"
+            ret != 0 && (out.handle, out.rank, out.size) == (-2, -2, -2),
+            "create_from_group(999) returned {ret}, handle {}, rank {}, size {}",
+            out.handle,
+            out.rank,
+            out.size
         );
 
-        // Four threads duplicate the world communicator at once: every handle
-        // names its own table slot.
+        // Four threads duplicate the world communicator at once: every live
+        // duplicate has its own handle.
         if mpi.thread_level() == ThreadLevel::Multiple {
             let comms = std::sync::Mutex::new(Vec::new());
             std::thread::scope(|s| {
@@ -1148,7 +1157,7 @@ mod tests {
                 }
             });
             let comms = comms.into_inner().expect("mutex poisoned");
-            let unique: std::collections::HashSet<i32> = comms.iter().map(|c| c.handle).collect();
+            let unique: std::collections::HashSet<i64> = comms.iter().map(|c| c.handle).collect();
             assert_eq!((comms.len(), unique.len()), (200, 200));
         }
 

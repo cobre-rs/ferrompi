@@ -144,14 +144,25 @@ struct FerrompiStatus {
     _opaque: [u8; 0],
 }
 
+/// Stands for the C layer's `ferrompi_comm_info`; the signature check compares this
+/// type's name with the header's. The bench passes `handle` to the shim arm as its
+/// world communicator and checks `rank` and `size` against the library's.
+#[repr(C)]
+struct FerrompiComm {
+    handle: i64,
+    rank: i32,
+    size: i32,
+}
+
 extern "C" {
+    fn ferrompi_comm_world(out: *mut FerrompiComm) -> c_int;
     fn ferrompi_isend(
         buf: *const c_void,
         count: i64,
         datatype_tag: i32,
         dest: i32,
         tag: i32,
-        comm: i32,
+        comm: i64,
         request: *mut i64,
     ) -> c_int;
     fn ferrompi_irecv(
@@ -160,7 +171,7 @@ extern "C" {
         datatype_tag: i32,
         source: i32,
         tag: i32,
-        comm: i32,
+        comm: i64,
         request: *mut i64,
         recv_type: *mut i64,
     ) -> c_int;
@@ -173,9 +184,7 @@ extern "C" {
     ) -> c_int;
 }
 
-/// The shim's own values, not MPI handles: the world communicator's table index and
-/// the `f64` datatype tag.
-const SHIM_WORLD: i32 = 0;
+/// The shim's own value, not an MPI handle: the `f64` datatype tag.
 const SHIM_F64: i32 = 1;
 /// `FERROMPI_HANDLE_NULL`: the receive datatype a send passes to `ferrompi_wait`.
 const SHIM_NULL: i64 = -1;
@@ -315,7 +324,7 @@ fn ferrompi_threads(name: &str, threads: usize, iters: usize, ferrompi: impl Fn(
 /// One pass of each shim arm outside the timing: every return code is 0 and every
 /// receive got what was sent. The timed closures ignore return codes, as the raw arm
 /// does, so this is the only place a shim failure shows.
-fn check_shim_arm() {
+fn check_shim_arm(shim_world: i64) {
     let ok = |call: &str, rc: c_int| assert_eq!(rc, 0, "{call} returned {rc}");
     let send: [f64; BATCH] = std::array::from_fn(|i| (i + 1) as f64);
     let (mut recv1, mut recv8) = ([0.0f64], [0.0f64; BATCH]);
@@ -332,12 +341,12 @@ fn check_shim_arm() {
             SHIM_F64,
             0,
             0,
-            SHIM_WORLD,
+            shim_world,
             &mut rreq,
             &mut rtype,
         );
         ok("ferrompi_irecv", rc);
-        let rc = ferrompi_isend(sp.cast(), 1, SHIM_F64, 0, 0, SHIM_WORLD, &mut sreq);
+        let rc = ferrompi_isend(sp.cast(), 1, SHIM_F64, 0, 0, shim_world, &mut sreq);
         ok("ferrompi_isend", rc);
         ok("ferrompi_wait", ferrompi_wait(&mut rreq, rtype, status));
         ok("ferrompi_wait", ferrompi_wait(&mut sreq, SHIM_NULL, status));
@@ -355,11 +364,11 @@ fn check_shim_arm() {
     unsafe {
         for (i, (req, rtype)) in rreqs.iter_mut().zip(&mut rtypes).enumerate() {
             let buf = rp8.add(i).cast();
-            let rc = ferrompi_irecv(buf, 1, SHIM_F64, 0, i as i32, SHIM_WORLD, req, rtype);
+            let rc = ferrompi_irecv(buf, 1, SHIM_F64, 0, i as i32, shim_world, req, rtype);
             ok("ferrompi_irecv", rc);
         }
         for (i, req) in sreqs.iter_mut().enumerate() {
-            let rc = ferrompi_isend(sp.add(i).cast(), 1, SHIM_F64, 0, i as i32, SHIM_WORLD, req);
+            let rc = ferrompi_isend(sp.add(i).cast(), 1, SHIM_F64, 0, i as i32, shim_world, req);
             ok("ferrompi_isend", rc);
         }
         let rc = ferrompi_waitall(n, reqs.as_mut_ptr(), done.as_mut_ptr(), &mut failed);
@@ -896,7 +905,22 @@ fn main() {
     // The request cases with a shim arm. The raw and Rust arms repeat the arms of the
     // isend+irecv and 8x cases above on buffers of their own; the shim arm is checked
     // once first, and its timed closures ignore return codes.
-    check_shim_arm();
+    let mut info = FerrompiComm {
+        handle: 0,
+        rank: -1,
+        size: -1,
+    };
+    // SAFETY: `info` is a local out-parameter that `ferrompi_comm_world` writes whole
+    // on success; MPI is initialized and this is the thread that initialized it.
+    let rc = unsafe { ferrompi_comm_world(&mut info) };
+    assert_eq!(rc, 0, "ferrompi_comm_world returned {rc}");
+    assert_eq!(
+        (info.rank, info.size),
+        (world.rank(), world.size()),
+        "ferrompi_comm_world disagrees with the world communicator"
+    );
+    let shim_world = info.handle;
+    check_shim_arm(shim_world);
     {
         let (send_r, mut recv_r) = ([1.0f64], [0.0f64]);
         let (sp_r, rp_r) = (send_r.as_ptr(), recv_r.as_mut_ptr());
@@ -922,8 +946,8 @@ fn main() {
             // the two ferrompi_wait calls below complete both requests before it
             // returns, and write back the null handle, so nothing frees them again.
             unsafe {
-                ferrompi_irecv(rbuf, 1, SHIM_F64, 0, 0, SHIM_WORLD, &mut rreq, &mut rtype);
-                ferrompi_isend(sbuf, 1, SHIM_F64, 0, 0, SHIM_WORLD, &mut sreq);
+                ferrompi_irecv(rbuf, 1, SHIM_F64, 0, 0, shim_world, &mut rreq, &mut rtype);
+                ferrompi_isend(sbuf, 1, SHIM_F64, 0, 0, shim_world, &mut sreq);
                 ferrompi_wait(&mut rreq, rtype, std::ptr::null_mut());
                 ferrompi_wait(&mut sreq, SHIM_NULL, std::ptr::null_mut());
             }
@@ -978,11 +1002,11 @@ fn main() {
             unsafe {
                 for (i, (req, rtype)) in rreqs.iter_mut().zip(&mut rtypes).enumerate() {
                     let buf = rp_s8.add(i).cast();
-                    ferrompi_irecv(buf, 1, SHIM_F64, 0, i as i32, SHIM_WORLD, req, rtype);
+                    ferrompi_irecv(buf, 1, SHIM_F64, 0, i as i32, shim_world, req, rtype);
                 }
                 for (i, req) in sreqs.iter_mut().enumerate() {
                     let buf = sp_s8.add(i).cast();
-                    ferrompi_isend(buf, 1, SHIM_F64, 0, i as i32, SHIM_WORLD, req);
+                    ferrompi_isend(buf, 1, SHIM_F64, 0, i as i32, shim_world, req);
                 }
                 ferrompi_waitall(n, reqs.as_mut_ptr(), done.as_mut_ptr(), &mut failed);
             }

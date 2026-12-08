@@ -941,11 +941,15 @@ error:</p>
 
 <p>Once finalizing has begun it returns <code>None</code> and the drop makes
 no MPI call; the C layer’s finalize has freed, or will free, what is left in
-its tables (<a href="10-the-c-shim.html#finalize">chapter 10</a>). Below
+its tables (<a href="10-the-c-shim.html#finalize">chapter 10</a>), and a
+communicator is in no table. Below
 <code>Serialized</code> a drop on the wrong thread can neither call MPI nor
 return an error, so it aborts with
 <code>ferrompi: Communicator dropped on thread …</code>, naming the type and
-the thread. <code>examples/test_drop_wrong_thread.rs</code> checks it.</p>
+the thread. <code>examples/test_drop_wrong_thread.rs</code> checks it. The
+world communicator is the exception: its drop makes no MPI call, so it is
+allowed on any thread, and <code>examples/test_thread_funneled.rs</code> drops
+one on a worker thread.</p>
 
 <h3 id="tokens">What Mpi’s drop waits for</h3>
 
@@ -1017,9 +1021,9 @@ finalize. Then
 </div>
 
 <p>Those are all the cases in which <code>MPI_Finalize</code> is skipped. A
-communicator or group still alive is not one of them: the C layer’s
-finalize frees it, and its own drop later makes no MPI call. Nor is a datatype
-still alive: it is in no table, so finalize leaves it, and its own drop makes no
+group still alive is not one of them: the C layer’s finalize frees it, and its
+own drop later makes no MPI call. Nor is a communicator or a datatype still
+alive: it is in no table, so finalize leaves it, and its own drop makes no
 MPI call. Each skip writes
 one line, in a single write so that lines from several ranks cannot
 interleave, and the state stays <code>Finalizing</code> until the process
@@ -1039,12 +1043,13 @@ The <code>unsafe impl</code> on <code>Communicator</code> carries the
 argument:</p>
 
 <pre data-lang="rust" data-source="src/comm/mod.rs"><code>pub struct Communicator {
-    pub(crate) handle: i32,
+    pub(crate) handle: i64,
     pub(crate) rank: i32,
     pub(crate) size: i32,
 }
 
-// SAFETY: Communicator handles are integer indices into a C-side table.
+// SAFETY: A Communicator holds its MPI_Comm by value, widened to an i64, and
+// the rank and size read when it was made.
 // Every MPI call goes through the lifecycle guard (`rt::enter`): below
 // `ThreadLevel::Serialized` (Single or Funneled), it rejects a call from any
 // thread other than the one that called `Mpi::init`/`init_thread`, with
@@ -1053,19 +1058,15 @@ argument:</p>
 // process on a wrong-thread drop below `Serialized`. At `Serialized`, the
 // caller must serialize its own calls (debug builds detect two overlapping
 // calls). At `Multiple`, calls from any thread may run concurrently.
-//
-// The C layer's handle tables claim slots lock-free with a C11 atomic
-// compare-exchange, so there are no data races under MPI_THREAD_MULTIPLE.
-// See docs/adr/0002-handle-tables.md for the full rationale and design.
 unsafe impl Send for Communicator {}
 // SAFETY: &amp;Communicator exposes only reads of immutable fields and FFI calls
 // gated by the same lifecycle guard described above, so its thread safety
 // follows the requested `ThreadLevel` the same way.
 unsafe impl Sync for Communicator {}</code></pre>
 
-<p>The fields are three <code>i32</code>, so the compiler would derive both
-traits anyway. The <code>unsafe impl</code> is there to state the argument,
-which rests on the guard and on the C tables, not on the fields.
+<p>The fields are an <code>i64</code> and two <code>i32</code>, so the compiler
+would derive both traits anyway. The <code>unsafe impl</code> is there to state
+the argument, which rests on the guard, not on the fields.
 <code>Group</code> and <code>CustomDatatype</code> carry the same pair.
 <code>Mpi</code> is the exception:</p>
 

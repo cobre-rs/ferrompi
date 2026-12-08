@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   persistent call returns `Error::ResourceExhausted`, and
   `ResourceKind::Request` is removed. Migration: delete any match arm that
   names `ResourceKind::Request`.
+- **Communicators are no longer held in a 256-slot table.** A communicator is
+  the `MPI_Comm` the library returned, passed by value, so no constructor
+  returns `Error::ResourceExhausted` for a full table, and
+  `ResourceKind::Communicator` is removed. Migration: delete any match arm that
+  names `ResourceKind::Communicator`.
 
 ### Added
 

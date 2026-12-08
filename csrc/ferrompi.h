@@ -1,11 +1,11 @@
 /**
  * ferrompi.h - the C interface between ferrompi's Rust code and MPI. Rust
- * calls only these functions. Messages, datatypes and requests cross the FFI
- * by value, as an int64_t holding the MPI object itself (FERROMPI_BY_VALUE).
- * Communicators, windows, groups and user operations are held in fixed-size
- * C handle tables and cross as integer handles. Every status-returning
- * function returns an MPI error code (MPI_SUCCESS = 0) or one of the
- * negative ferrompi sentinels below. MPI 4.0 operations are compiled only
+ * calls only these functions. Messages, datatypes, requests and communicators
+ * cross the FFI by value, as an int64_t holding the MPI object itself
+ * (FERROMPI_BY_VALUE). Windows, groups and user operations are held in
+ * fixed-size C handle tables and cross as integer handles. Every
+ * status-returning function returns an MPI error code (MPI_SUCCESS = 0) or one
+ * of the negative ferrompi sentinels below. MPI 4.0 operations are compiled only
  * where the library provides them. Fixed-width types are used at the FFI
  * boundary.
  */
@@ -13,6 +13,7 @@
 #ifndef ferrompi_H
 #define ferrompi_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -57,13 +58,14 @@ extern "C" {
  * ============================================================ */
 
 /* Internal resource-exhaustion sentinels, returned when a fixed-size handle
- * table is full: the communicator, op, window and group tables. Negative so
+ * table is full: the op, window and group tables. Negative so
  * they never collide with MPI return codes (which are non-negative);
  * src/error.rs maps each to a typed Error::ResourceExhausted.
  * These MUST stay in sync with the mirrored consts in src/error.rs. */
 /* -7001 is retired: it was the request table's full code, removed in 0.8.0.
  * Do not reuse it. */
-#define FERROMPI_ERR_COMMS_FULL      (-7002)
+/* -7002 is retired: it was the communicator table's full code, removed in 0.8.0.
+ * Do not reuse it. */
 /* -7003 is retired: it was the datatype table's full code, removed in 0.8.0.
  * Do not reuse it. */
 #define FERROMPI_ERR_OPS_FULL        (-7004)
@@ -93,10 +95,12 @@ extern "C" {
 #define FERROMPI_ANY_TAG    (-1)
 
 /* The one null handle of the FFI, for every handle that crosses by value (a
- * request, a receive datatype). A completion shim writes it back into a
- * request MPI nulled, and takes it for MPI_REQUEST_NULL and, as a receive
- * datatype, for MPI_DATATYPE_NULL. A posting shim never returns it. Compare it
- * only with == and !=. */
+ * request, a receive datatype, a communicator). A completion shim writes it
+ * back into a request MPI nulled, and takes it for MPI_REQUEST_NULL and, as a
+ * receive datatype, for MPI_DATATYPE_NULL. A communicator shim takes it for
+ * MPI_COMM_NULL, and a constructor writes it as the handle of the
+ * ferrompi_comm_info it fills when MPI gives this process no communicator. A
+ * posting shim never returns it. Compare it only with == and !=. */
 #define FERROMPI_HANDLE_NULL (-1)
 
 /* Op codes at or above FERROMPI_OP_USER_BASE name the user op in slot
@@ -125,57 +129,85 @@ int ferrompi_finalized(int* flag);
  * Communicator Operations
  * ============================================================ */
 
-int ferrompi_comm_rank(int32_t comm, int32_t* rank);
+/* A communicator by value, with this process's rank and size in it, as the
+ * calls below write it. handle is the MPI_Comm in an int64_t, or
+ * FERROMPI_HANDLE_NULL for MPI_COMM_NULL, with rank and size 0. The layout
+ * MUST stay in sync with FerrompiComm in src/ffi.rs. */
+typedef struct {
+    int64_t handle;
+    int32_t rank;
+    int32_t size;
+} ferrompi_comm_info;
 
-int ferrompi_comm_size(int32_t comm, int32_t* size);
+_Static_assert(sizeof(ferrompi_comm_info) == 16, "ferrompi_comm_info size");
+_Static_assert(offsetof(ferrompi_comm_info, handle) == 0, "handle offset");
+_Static_assert(offsetof(ferrompi_comm_info, rank) == 8, "rank offset");
+_Static_assert(offsetof(ferrompi_comm_info, size) == 12, "size offset");
 
-int ferrompi_comm_dup(int32_t comm, int32_t* newcomm);
+/* ferrompi_comm_world and the constructors below (dup, split, split_type,
+ * create, create_group, create_from_group) write their ferrompi_comm_info
+ * only on success, with MPI_ERRORS_RETURN installed on the communicator. If
+ * MPI created a communicator and installing the handler, or reading its rank
+ * or size, then fails, the error is returned, *out is left alone and the
+ * communicator is not freed: MPI_Comm_free is collective, and freeing it on
+ * this rank alone can hang or mismatch collectives. */
 
-int ferrompi_comm_free(int32_t comm);
+/* MPI_COMM_WORLD. Legal while MPI is being initialized, before any other call
+ * is admitted from another thread. */
+int ferrompi_comm_world(ferrompi_comm_info* out);
 
-/** Split a communicator (MPI_Comm_split). color=-1 opts out (MPI_UNDEFINED); newcomm is set to -1. */
-int ferrompi_comm_split(int32_t comm, int32_t color, int32_t key, int32_t* newcomm);
+int ferrompi_comm_dup(int64_t comm, ferrompi_comm_info* newcomm);
 
-/** Split a communicator by type (MPI_Comm_split_type). newcomm is set to -1 if the split yields MPI_COMM_NULL. */
-int ferrompi_comm_split_type(int32_t comm, int32_t split_type, int32_t key, int32_t* newcomm);
+/* Frees the communicator it is given. Rust never passes MPI_COMM_WORLD or
+ * MPI_COMM_NULL. */
+int ferrompi_comm_free(int64_t comm);
+
+/** Split a communicator (MPI_Comm_split). color=-1 opts out (MPI_UNDEFINED); newcomm->handle is then FERROMPI_HANDLE_NULL. */
+int ferrompi_comm_split(int64_t comm, int32_t color, int32_t key, ferrompi_comm_info* newcomm);
+
+/** Split a communicator by type (MPI_Comm_split_type). newcomm->handle is FERROMPI_HANDLE_NULL if the split yields MPI_COMM_NULL. */
+int ferrompi_comm_split_type(int64_t comm, int32_t split_type, int32_t key, ferrompi_comm_info* newcomm);
 
 /**
  * Create a sub-communicator from a parent communicator and a group (MPI_Comm_create).
  * Collective over comm_handle: every rank in comm_handle must call, even ranks
- * not in group_handle. Ranks not in group_handle receive newcomm_handle = -1.
+ * not in group_handle. Ranks not in group_handle receive
+ * newcomm_handle->handle = FERROMPI_HANDLE_NULL.
  * Returns FERROMPI_ERR_GROUP_NOT_IN_COMM, before the MPI call, when group_handle
  * has a member that is not in comm_handle.
  */
-int ferrompi_comm_create(int32_t comm_handle,
+int ferrompi_comm_create(int64_t comm_handle,
                          int32_t group_handle,
-                         int32_t* newcomm_handle);
+                         ferrompi_comm_info* newcomm_handle);
 
 /**
  * Create a sub-communicator from a parent communicator and a group
  * (MPI_Comm_create_group). Collective over group_handle only: its members
  * call with the same group and tag. For a rank not in group_handle the call
- * is local and newcomm_handle is set to -1. A tag below 0 or above MPI_TAG_UB
- * returns MPI_ERR_TAG on every rank, one not in group_handle included.
+ * is local and newcomm_handle->handle is FERROMPI_HANDLE_NULL. A tag below 0
+ * or above MPI_TAG_UB returns MPI_ERR_TAG on every rank, one not in
+ * group_handle included.
  * Returns FERROMPI_ERR_GROUP_NOT_IN_COMM, before the MPI call, when group_handle
  * has a member that is not in comm_handle.
  */
-int ferrompi_comm_create_group(int32_t comm_handle,
+int ferrompi_comm_create_group(int64_t comm_handle,
                                int32_t group_handle,
                                int32_t tag,
-                               int32_t* newcomm_handle);
+                               ferrompi_comm_info* newcomm_handle);
 
 /**
  * Create a communicator from a group without a parent communicator
  * (MPI_Comm_create_from_group, MPI 4.0, or Open MPI 5). Collective only over the processes
  * sharing the same group and stringtag, not over an existing communicator.
  * For the empty group, and for a caller that is not in group_handle, the call
- * is local: it makes no MPI call and newcomm_handle is set to -1.
+ * is local: it makes no MPI call and newcomm_handle->handle is
+ * FERROMPI_HANDLE_NULL.
  * Returns FERROMPI_ERR_NOT_SUPPORTED when built against a library without
  * MPI_Comm_create_from_group.
  */
 int ferrompi_comm_create_from_group(int32_t group_handle,
                                     const char* stringtag,
-                                    int32_t* newcomm_handle);
+                                    ferrompi_comm_info* newcomm_handle);
 
 /**
  * The most bytes the stringtag of ferrompi_comm_create_from_group may take,
@@ -190,7 +222,7 @@ int64_t ferrompi_max_stringtag_len(void);
  * Synchronization
  * ============================================================ */
 
-int ferrompi_barrier(int32_t comm);
+int ferrompi_barrier(int64_t comm);
 
 /* ============================================================
  * Generic Point-to-Point Communication
@@ -220,7 +252,7 @@ int ferrompi_send(
     int32_t datatype_tag,
     int32_t dest,
     int32_t tag,
-    int32_t comm
+    int64_t comm
 );
 
 int ferrompi_recv(
@@ -229,7 +261,7 @@ int ferrompi_recv(
     int32_t datatype_tag,
     int32_t source,
     int32_t tag,
-    int32_t comm,
+    int64_t comm,
     ferrompi_status* status
 );
 
@@ -239,7 +271,7 @@ int ferrompi_isend(
     int32_t datatype_tag,
     int32_t dest,
     int32_t tag,
-    int32_t comm,
+    int64_t comm,
     int64_t* request
 );
 
@@ -252,7 +284,7 @@ int ferrompi_irecv(
     int32_t datatype_tag,
     int32_t source,
     int32_t tag,
-    int32_t comm,
+    int64_t comm,
     int64_t* request,
     int64_t* recv_type
 );
@@ -268,7 +300,7 @@ int ferrompi_sendrecv(
     int32_t recv_datatype_tag,
     int32_t source,
     int32_t recvtag,
-    int32_t comm,
+    int64_t comm,
     ferrompi_status* status
 );
 
@@ -279,7 +311,7 @@ int ferrompi_sendrecv(
 int ferrompi_probe(
     int32_t source,
     int32_t tag,
-    int32_t comm,
+    int64_t comm,
     ferrompi_status* status,
     int32_t datatype_tag
 );
@@ -287,7 +319,7 @@ int ferrompi_probe(
 int ferrompi_iprobe(
     int32_t source,
     int32_t tag,
-    int32_t comm,
+    int64_t comm,
     int32_t* flag,
     ferrompi_status* status,
     int32_t datatype_tag
@@ -308,7 +340,7 @@ int ferrompi_iprobe(
 int ferrompi_mprobe(
     int32_t source,
     int32_t tag,
-    int32_t comm,
+    int64_t comm,
     int64_t* message,
     int64_t* bytes,
     ferrompi_status* status,
@@ -323,7 +355,7 @@ int ferrompi_mprobe(
 int ferrompi_improbe(
     int32_t source,
     int32_t tag,
-    int32_t comm,
+    int64_t comm,
     int32_t* flag,
     int64_t* message,
     int64_t* bytes,
@@ -348,7 +380,7 @@ int ferrompi_mrecv(
  * Generic Collective Operations - Blocking
  * ============================================================ */
 
-int ferrompi_bcast(void* buf, int64_t count, int32_t datatype_tag, int32_t root, int32_t comm);
+int ferrompi_bcast(void* buf, int64_t count, int32_t datatype_tag, int32_t root, int64_t comm);
 
 /**
  * In-place collectives (generic): reduce, allreduce, gather, allgather,
@@ -361,28 +393,28 @@ int ferrompi_bcast(void* buf, int64_t count, int32_t datatype_tag, int32_t root,
  */
 
 /** Reduce (generic). NULL sendbuf maps to MPI_IN_PLACE (valid only at root). */
-int ferrompi_reduce(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int32_t root, int32_t comm);
+int ferrompi_reduce(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int32_t root, int64_t comm);
 
 /** All-reduce (generic). NULL sendbuf maps to MPI_IN_PLACE. */
-int ferrompi_allreduce(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int32_t comm);
+int ferrompi_allreduce(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int64_t comm);
 
-int ferrompi_scan(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int32_t comm);
+int ferrompi_scan(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int64_t comm);
 
-int ferrompi_exscan(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int32_t comm);
+int ferrompi_exscan(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int64_t comm);
 
 /** Gather (generic). NULL sendbuf maps to MPI_IN_PLACE (valid only at root). */
-int ferrompi_gather(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t root, int32_t comm);
+int ferrompi_gather(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t root, int64_t comm);
 
 /** All-gather (generic). NULL sendbuf maps to MPI_IN_PLACE. */
-int ferrompi_allgather(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t comm);
+int ferrompi_allgather(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int64_t comm);
 
 /** Scatter (generic). NULL recvbuf maps to MPI_IN_PLACE (valid only at root). */
-int ferrompi_scatter(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t root, int32_t comm);
+int ferrompi_scatter(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t root, int64_t comm);
 
 /** All-to-all (generic, MPI_Alltoall). NULL sendbuf maps to MPI_IN_PLACE. */
-int ferrompi_alltoall(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t comm);
+int ferrompi_alltoall(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int64_t comm);
 
-int ferrompi_reduce_scatter_block(const void* sendbuf, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t op, int32_t comm);
+int ferrompi_reduce_scatter_block(const void* sendbuf, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t op, int64_t comm);
 
 /* ============================================================
  * Generic V-Collectives (variable-count)
@@ -391,66 +423,66 @@ int ferrompi_reduce_scatter_block(const void* sendbuf, void* recvbuf, int64_t re
 int ferrompi_gatherv(
     const void* sendbuf, int64_t sendcount,
     void* recvbuf, const int32_t* recvcounts, const int32_t* displs,
-    int32_t datatype_tag, int32_t root, int32_t comm
+    int32_t datatype_tag, int32_t root, int64_t comm
 );
 
 int ferrompi_scatterv(
     const void* sendbuf, const int32_t* sendcounts, const int32_t* displs,
     void* recvbuf, int64_t recvcount,
-    int32_t datatype_tag, int32_t root, int32_t comm
+    int32_t datatype_tag, int32_t root, int64_t comm
 );
 
 int ferrompi_allgatherv(
     const void* sendbuf, int64_t sendcount,
     void* recvbuf, const int32_t* recvcounts, const int32_t* displs,
-    int32_t datatype_tag, int32_t comm
+    int32_t datatype_tag, int64_t comm
 );
 
 int ferrompi_alltoallv(
     const void* sendbuf, const int32_t* sendcounts, const int32_t* sdispls,
     void* recvbuf, const int32_t* recvcounts, const int32_t* rdispls,
-    int32_t datatype_tag, int32_t comm
+    int32_t datatype_tag, int64_t comm
 );
 
 /* ============================================================
  * Generic Collective Operations - Nonblocking
  * ============================================================ */
 
-int ferrompi_ibcast(void* buf, int64_t count, int32_t datatype_tag, int32_t root, int32_t comm, int64_t* request);
+int ferrompi_ibcast(void* buf, int64_t count, int32_t datatype_tag, int32_t root, int64_t comm, int64_t* request);
 
 /** Nonblocking all-reduce (generic). NULL sendbuf maps to MPI_IN_PLACE. */
-int ferrompi_iallreduce(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int32_t comm, int64_t* request);
+int ferrompi_iallreduce(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int64_t comm, int64_t* request);
 
 /** Nonblocking reduce (generic). NULL sendbuf maps to MPI_IN_PLACE (valid only at root). */
-int ferrompi_ireduce(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int32_t root, int32_t comm, int64_t* request);
+int ferrompi_ireduce(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int32_t root, int64_t comm, int64_t* request);
 
 /** Nonblocking gather (generic). NULL sendbuf maps to MPI_IN_PLACE (valid only at root). */
-int ferrompi_igather(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t root, int32_t comm, int64_t* request);
+int ferrompi_igather(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t root, int64_t comm, int64_t* request);
 
 /** Nonblocking all-gather (generic). NULL sendbuf maps to MPI_IN_PLACE. */
-int ferrompi_iallgather(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t comm, int64_t* request);
+int ferrompi_iallgather(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int64_t comm, int64_t* request);
 
 /** Nonblocking scatter (generic). NULL recvbuf maps to MPI_IN_PLACE (valid only at root). */
-int ferrompi_iscatter(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t root, int32_t comm, int64_t* request);
+int ferrompi_iscatter(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t root, int64_t comm, int64_t* request);
 
-int ferrompi_ibarrier(int32_t comm, int64_t* request);
+int ferrompi_ibarrier(int64_t comm, int64_t* request);
 
-int ferrompi_iscan(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int32_t comm, int64_t* request);
+int ferrompi_iscan(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int64_t comm, int64_t* request);
 
-int ferrompi_iexscan(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int32_t comm, int64_t* request);
+int ferrompi_iexscan(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int64_t comm, int64_t* request);
 
 /** Nonblocking all-to-all (generic). NULL sendbuf maps to MPI_IN_PLACE. */
-int ferrompi_ialltoall(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t comm, int64_t* request);
+int ferrompi_ialltoall(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int64_t comm, int64_t* request);
 
-int ferrompi_igatherv(const void* sendbuf, int64_t sendcount, void* recvbuf, const int32_t* recvcounts, const int32_t* displs, int32_t datatype_tag, int32_t root, int32_t comm, int64_t* request);
+int ferrompi_igatherv(const void* sendbuf, int64_t sendcount, void* recvbuf, const int32_t* recvcounts, const int32_t* displs, int32_t datatype_tag, int32_t root, int64_t comm, int64_t* request);
 
-int ferrompi_iscatterv(const void* sendbuf, const int32_t* sendcounts, const int32_t* displs, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t root, int32_t comm, int64_t* request);
+int ferrompi_iscatterv(const void* sendbuf, const int32_t* sendcounts, const int32_t* displs, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t root, int64_t comm, int64_t* request);
 
-int ferrompi_iallgatherv(const void* sendbuf, int64_t sendcount, void* recvbuf, const int32_t* recvcounts, const int32_t* displs, int32_t datatype_tag, int32_t comm, int64_t* request);
+int ferrompi_iallgatherv(const void* sendbuf, int64_t sendcount, void* recvbuf, const int32_t* recvcounts, const int32_t* displs, int32_t datatype_tag, int64_t comm, int64_t* request);
 
-int ferrompi_ialltoallv(const void* sendbuf, const int32_t* sendcounts, const int32_t* sdispls, void* recvbuf, const int32_t* recvcounts, const int32_t* rdispls, int32_t datatype_tag, int32_t comm, int64_t* request);
+int ferrompi_ialltoallv(const void* sendbuf, const int32_t* sendcounts, const int32_t* sdispls, void* recvbuf, const int32_t* recvcounts, const int32_t* rdispls, int32_t datatype_tag, int64_t comm, int64_t* request);
 
-int ferrompi_ireduce_scatter_block(const void* sendbuf, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t op, int32_t comm, int64_t* request);
+int ferrompi_ireduce_scatter_block(const void* sendbuf, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t op, int64_t comm, int64_t* request);
 
 /* ============================================================
  * Persistent Point-to-Point (MPI 1.1+)
@@ -462,7 +494,7 @@ int ferrompi_send_init(
     int32_t datatype_tag,
     int32_t dest,
     int32_t tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 );
 
@@ -473,7 +505,7 @@ int ferrompi_recv_init(
     int32_t datatype_tag,
     int32_t source,
     int32_t tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle,
     int64_t* recv_type
 );
@@ -484,7 +516,7 @@ int ferrompi_rsend_init(
     int32_t datatype_tag,
     int32_t dest,
     int32_t tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 );
 
@@ -494,7 +526,7 @@ int ferrompi_ssend_init(
     int32_t datatype_tag,
     int32_t dest,
     int32_t tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 );
 
@@ -517,7 +549,7 @@ int ferrompi_bsend_init(
     int32_t datatype_tag,
     int32_t dest,
     int32_t tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 );
 
@@ -525,47 +557,47 @@ int ferrompi_bsend_init(
  * Generic Persistent Collectives (MPI 4.0, or Open MPI 5)
  * ============================================================ */
 
-int ferrompi_barrier_init(int32_t comm, int64_t* request);
+int ferrompi_barrier_init(int64_t comm, int64_t* request);
 
-int ferrompi_bcast_init(void* buf, int64_t count, int32_t datatype_tag, int32_t root, int32_t comm, int64_t* request);
+int ferrompi_bcast_init(void* buf, int64_t count, int32_t datatype_tag, int32_t root, int64_t comm, int64_t* request);
 
 /** Initialize persistent all-reduce (generic). NULL sendbuf maps to MPI_IN_PLACE. */
-int ferrompi_allreduce_init(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int32_t comm, int64_t* request);
+int ferrompi_allreduce_init(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int64_t comm, int64_t* request);
 
 /** Initialize persistent gather (generic). NULL sendbuf maps to MPI_IN_PLACE (valid only at root). */
-int ferrompi_gather_init(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t root, int32_t comm, int64_t* request);
+int ferrompi_gather_init(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t root, int64_t comm, int64_t* request);
 
 /** Initialize persistent reduce (generic). NULL sendbuf maps to MPI_IN_PLACE (valid only at root). */
-int ferrompi_reduce_init(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int32_t root, int32_t comm, int64_t* request);
+int ferrompi_reduce_init(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int32_t root, int64_t comm, int64_t* request);
 
 /** Initialize persistent scatter (generic). NULL recvbuf maps to MPI_IN_PLACE (valid only at root). */
-int ferrompi_scatter_init(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t root, int32_t comm, int64_t* request);
+int ferrompi_scatter_init(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t root, int64_t comm, int64_t* request);
 
 /** Initialize persistent all-gather (generic). NULL sendbuf maps to MPI_IN_PLACE. */
-int ferrompi_allgather_init(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t comm, int64_t* request);
+int ferrompi_allgather_init(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int64_t comm, int64_t* request);
 
-int ferrompi_scan_init(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int32_t comm, int64_t* request);
+int ferrompi_scan_init(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int64_t comm, int64_t* request);
 
-int ferrompi_exscan_init(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int32_t comm, int64_t* request);
+int ferrompi_exscan_init(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag, int32_t op, int64_t comm, int64_t* request);
 
 /** Initialize persistent all-to-all (generic). NULL sendbuf maps to MPI_IN_PLACE. */
-int ferrompi_alltoall_init(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t comm, int64_t* request);
+int ferrompi_alltoall_init(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int64_t comm, int64_t* request);
 
-int ferrompi_gatherv_init(const void* sendbuf, int64_t sendcount, void* recvbuf, const int32_t* recvcounts, const int32_t* displs, int32_t datatype_tag, int32_t root, int32_t comm, int64_t* request);
+int ferrompi_gatherv_init(const void* sendbuf, int64_t sendcount, void* recvbuf, const int32_t* recvcounts, const int32_t* displs, int32_t datatype_tag, int32_t root, int64_t comm, int64_t* request);
 
-int ferrompi_scatterv_init(const void* sendbuf, const int32_t* sendcounts, const int32_t* displs, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t root, int32_t comm, int64_t* request);
+int ferrompi_scatterv_init(const void* sendbuf, const int32_t* sendcounts, const int32_t* displs, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t root, int64_t comm, int64_t* request);
 
-int ferrompi_allgatherv_init(const void* sendbuf, int64_t sendcount, void* recvbuf, const int32_t* recvcounts, const int32_t* displs, int32_t datatype_tag, int32_t comm, int64_t* request);
+int ferrompi_allgatherv_init(const void* sendbuf, int64_t sendcount, void* recvbuf, const int32_t* recvcounts, const int32_t* displs, int32_t datatype_tag, int64_t comm, int64_t* request);
 
-int ferrompi_alltoallv_init(const void* sendbuf, const int32_t* sendcounts, const int32_t* sdispls, void* recvbuf, const int32_t* recvcounts, const int32_t* rdispls, int32_t datatype_tag, int32_t comm, int64_t* request);
+int ferrompi_alltoallv_init(const void* sendbuf, const int32_t* sendcounts, const int32_t* sdispls, void* recvbuf, const int32_t* recvcounts, const int32_t* rdispls, int32_t datatype_tag, int64_t comm, int64_t* request);
 
-int ferrompi_reduce_scatter_block_init(const void* sendbuf, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t op, int32_t comm, int64_t* request);
+int ferrompi_reduce_scatter_block_init(const void* sendbuf, void* recvbuf, int64_t recvcount, int32_t datatype_tag, int32_t op, int64_t comm, int64_t* request);
 
 /* ============================================================
  * Group Operations
  * ============================================================ */
 
-int ferrompi_comm_group(int32_t comm_handle, int32_t* group_handle);
+int ferrompi_comm_group(int64_t comm_handle, int32_t* group_handle);
 
 int ferrompi_group_incl(int32_t group_handle, int32_t n, const int32_t* ranks, int32_t* newgroup_handle);
 
@@ -699,13 +731,13 @@ int ferrompi_startall(int64_t count, int64_t* requests, uint8_t* started);
 #define FERROMPI_LOCK_SHARED    1
 
 /* The three creating shims leave *win unchanged when MPI created no window, and set it to FERROMPI_WIN_LEAKED when MPI created the window but zeroing it failed or the handle table was full (that window is never freed). *win holds the real non-negative handle only on success. ferrompi_win_allocate_shared also writes *unified: 0 on entry, then 1 only when MPI created the window and its MPI_WIN_MODEL attribute is MPI_WIN_UNIFIED, so it is 0 when no window was created or the query failed or found no attribute. */
-int ferrompi_win_allocate_shared(int64_t size, int32_t disp_unit, int32_t comm,
+int ferrompi_win_allocate_shared(int64_t size, int32_t disp_unit, int64_t comm,
                                   void** baseptr, int32_t* win, int32_t* unified);
 
-int ferrompi_win_create(void* base, int64_t size, int32_t disp_unit, int32_t comm,
+int ferrompi_win_create(void* base, int64_t size, int32_t disp_unit, int64_t comm,
                          int32_t* win);
 
-int ferrompi_win_allocate(int64_t size, int32_t disp_unit, int32_t comm,
+int ferrompi_win_allocate(int64_t size, int32_t disp_unit, int64_t comm,
                            void** baseptr, int32_t* win);
 
 int ferrompi_win_shared_query(int32_t win, int32_t rank,
@@ -798,7 +830,7 @@ int ferrompi_get_processor_name(char* name, int32_t* len);
 
 double ferrompi_wtime(void);
 
-int ferrompi_abort(int32_t comm, int32_t errorcode);
+int ferrompi_abort(int64_t comm, int32_t errorcode);
 
 /* ============================================================
  * Custom Datatype Operations
@@ -847,7 +879,7 @@ int ferrompi_send_custom(
     int64_t datatype,
     int32_t dest,
     int32_t tag,
-    int32_t comm
+    int64_t comm
 );
 
 int ferrompi_recv_custom(
@@ -856,7 +888,7 @@ int ferrompi_recv_custom(
     int64_t datatype,
     int32_t source,
     int32_t tag,
-    int32_t comm,
+    int64_t comm,
     ferrompi_status* status
 );
 
@@ -866,7 +898,7 @@ int ferrompi_isend_custom(
     int64_t datatype,
     int32_t dest,
     int32_t tag,
-    int32_t comm,
+    int64_t comm,
     int64_t* request
 );
 
@@ -876,7 +908,7 @@ int ferrompi_irecv_custom(
     int64_t datatype,
     int32_t source,
     int32_t tag,
-    int32_t comm,
+    int64_t comm,
     int64_t* request
 );
 

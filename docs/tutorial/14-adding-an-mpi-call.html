@@ -163,8 +163,8 @@ section 7.4.2 of MPI 4.1. For each question, the answer for
   <tbody>
     <tr><td>Which MPI version defines it?</td><td>3.0</td><td>No version test. A call from MPI 4.0 compiles under a version test, with a stub for older libraries (<a href="#moving-data">below</a>).</td></tr>
     <tr><td>Over which processes is it collective?</td><td>The members of the group</td><td>What the method’s documentation says, and which ranks the test lets skip the call.</td></tr>
-    <tr><td>What does it return, and where?</td><td><code>MPI_COMM_NULL</code> to a process outside the group</td><td><code>-1</code> in C, <code>None</code> in Rust.</td></tr>
-    <tr><td>Does it create an MPI object?</td><td>A communicator</td><td>A slot in the communicator table, <code>MPI_ERRORS_RETURN</code> on the new communicator, and an error for a full table.</td></tr>
+    <tr><td>What does it return, and where?</td><td><code>MPI_COMM_NULL</code> to a process outside the group</td><td>The null handle <code>-1</code> in C, <code>None</code> in Rust.</td></tr>
+    <tr><td>Does it create an MPI object?</td><td>A communicator</td><td>The new communicator’s handle, rank and size, written through a pointer, and <code>MPI_ERRORS_RETURN</code> on the new communicator. No table slot is taken, so no table can be full.</td></tr>
     <tr><td>Does it move data?</td><td>No</td><td>No count, element type or buffer to check.</td></tr>
     <tr><td>Which of its values does MPI check?</td><td>The tag</td><td>Nothing to check in Rust: MPI returns an error of class <code>Tag</code>.</td></tr>
     <tr><td>Which of its rules may a library leave unchecked?</td><td>The group is a subset of the parent’s; every member passes the same group and tag</td><td>What each library does when a rule is broken, which has to be measured.</td></tr>
@@ -187,23 +187,26 @@ other functions that create a communicator:</p>
  * Create a sub-communicator from a parent communicator and a group
  * (MPI_Comm_create_group). Collective over group_handle only: its members
  * call with the same group and tag. For a rank not in group_handle the call
- * is local and newcomm_handle is set to -1. A tag below 0 or above MPI_TAG_UB
- * returns MPI_ERR_TAG on every rank, one not in group_handle included.
+ * is local and newcomm_handle-&gt;handle is FERROMPI_HANDLE_NULL. A tag below 0
+ * or above MPI_TAG_UB returns MPI_ERR_TAG on every rank, one not in
+ * group_handle included.
  * Returns FERROMPI_ERR_GROUP_NOT_IN_COMM, before the MPI call, when group_handle
  * has a member that is not in comm_handle.
  */
-int ferrompi_comm_create_group(int32_t comm_handle,
+int ferrompi_comm_create_group(int64_t comm_handle,
                                int32_t group_handle,
-                               int32_t tag,</code></pre>
+                               int32_t tag,
+                               ferrompi_comm_info* newcomm_handle);</code></pre>
 
 <p>It keeps the header’s rules
-(<a href="10-the-c-shim.html#the-contract">chapter 10</a>): handles are
-<code>int32_t</code>, the new handle comes back through a pointer, and the
-return value is an MPI error code or a negative ferrompi code. The comment
-says over which processes the call is collective, what a process outside the
-group receives, and which ferrompi code it can return. The Rust declaration
-and the safe method repeat those facts, and the header is where a reader of
-the C layer finds them.</p>
+(<a href="10-the-c-shim.html#the-contract">chapter 10</a>): a communicator
+crosses as an <code>int64_t</code>, and a new one comes back through a pointer
+to a <code>ferrompi_comm_info</code>, which holds its handle, rank and size;
+the other handles are <code>int32_t</code>, and the return value is an MPI
+error code or a negative ferrompi code. The comment says over which processes
+the call is collective, what a process outside the group receives, and which
+ferrompi code it can return. The Rust declaration and the safe method repeat
+those facts, and the header is where a reader of the C layer finds them.</p>
 
 <h2 id="the-c-function">The C function</h2>
 
@@ -211,11 +214,11 @@ the C layer finds them.</p>
 functions there, once the answer for a process outside the group is left out;
 that comes after it:</p>
 
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_comm_create_group(int32_t comm_h,
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_comm_create_group(int64_t comm_h,
                                int32_t group_h,
                                int32_t tag,
-                               int32_t* out_h) {
-    MPI_Comm parent = get_comm(comm_h);
+                               ferrompi_comm_info* out_h) {
+    MPI_Comm parent = comm_in(comm_h);
     MPI_Group g = get_group(group_h);
     if (parent == MPI_COMM_NULL || g == MPI_GROUP_NULL) return MPI_ERR_ARG;
     int in_ret = check_group_in_comm(parent, g);
@@ -227,18 +230,23 @@ that comes after it:</p>
     return store_comm(new_comm, out_h);
 }</code></pre>
 
-<p>It turns the two handles into MPI objects through the tables
-(<a href="10-the-c-shim.html#six-tables">chapter 10</a>). A handle that names
-no object returns <code>MPI_ERR_ARG</code>; safe Rust cannot pass one, since a
+<p>It turns the two handles into MPI objects: <code>comm_in</code> rebuilds the
+<code>MPI_Comm</code> from its <code>int64_t</code> value
+(<a href="10-the-c-shim.html#by-value">chapter 10</a>), and
+<code>get_group</code> looks the group up in its table
+(<a href="10-the-c-shim.html#six-tables">chapter 10</a>). The null
+communicator handle, or a group handle that names no group, returns
+<code>MPI_ERR_ARG</code>; safe Rust cannot pass one, since a
 <code>Communicator</code> and a <code>Group</code> each own their handle until
 they are dropped. It then checks the group, answers a process outside the
 group itself (next section), calls MPI with the tag unchanged, and hands the
 result to <code>store_comm</code>, which every function that
 gets a communicator from MPI shares
-(<a href="10-the-c-shim.html#table-full">chapter 10</a>): it writes
-<code>-1</code> for <code>MPI_COMM_NULL</code>, installs
-<code>MPI_ERRORS_RETURN</code> on the new communicator, and takes a slot for
-it. When the table is full, it returns the full-table code and leaves the
+(<a href="10-the-c-shim.html#table-full">chapter 10</a>): it writes the null
+handle for <code>MPI_COMM_NULL</code>, installs
+<code>MPI_ERRORS_RETURN</code> on the new communicator, reads its rank and
+size, and writes the handle, rank and size to the pointer. When one of those
+calls fails, it returns the error, leaves the pointer alone and leaves the
 communicator allocated, since freeing it is collective over its
 members.</p>
 
@@ -247,8 +255,9 @@ members.</p>
 <p>The standard makes the call local for a process that is not in the group,
 and its result is <code>MPI_COMM_NULL</code>. The C layer answers it itself.
 It asks <code>MPI_Group_rank</code> for the caller’s rank in the group, and for
-<code>MPI_UNDEFINED</code> it writes <code>-1</code> and returns without calling
-MPI:</p>
+<code>MPI_UNDEFINED</code> it hands <code>MPI_COMM_NULL</code> to
+<code>store_comm</code>, which writes the null handle, and returns without
+calling MPI:</p>
 
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>    int group_rank;
     int rank_ret = MPI_Group_rank(g, &amp;group_rank);
@@ -260,8 +269,7 @@ MPI:</p>
          * 6.0.0rc4). The tag is checked as MPI checks it for a member. */
         int tag_ret = check_tag_bound(tag);
         if (tag_ret != MPI_SUCCESS) return tag_ret;
-        *out_h = -1;
-        return MPI_SUCCESS;
+        return store_comm(MPI_COMM_NULL, out_h);
     }</code></pre>
 
 <p>Answering it here keeps the call away from two defects: in MPICH 5.0.x the
@@ -351,11 +359,11 @@ them: no build step compares the two numbers. A unit test in
 <code>src/error.rs</code> checks that the Rust constant maps to
 <code>Error::InvalidArgument</code>, which runs without MPI
 (<a href="13-testing.html#unit-tests">chapter 13</a>). The C layer’s
-codes run from <code>-7002</code> to <code>-7009</code>, with two gaps:
-<code>-7003</code> reported a full datatype table, removed in 0.8.0, and
-<code>-7007</code> a full info table, removed in 0.7.0. <code>-7001</code>
-reported a full table of requests, removed in 0.8.0 too. The header marks all three
-numbers retired, so a new code never reuses them. Those from
+codes run from <code>-7004</code> to <code>-7009</code>, with one gap:
+<code>-7007</code> reported a full info table, removed in 0.7.0.
+<code>-7001</code>, <code>-7002</code> and <code>-7003</code> reported a full
+table of requests, communicators and datatypes, removed in 0.8.0. The header
+marks all four numbers retired, so a new code never reuses them. Those from
 <code>-7101</code> on are the guard’s, defined in Rust alone, since C never
 returns them.</p>
 
@@ -364,10 +372,10 @@ returns them.</p>
 <p><code>src/ffi.rs</code> declares the function again, in Rust:</p>
 
 <pre data-lang="rust" data-source="src/ffi.rs"><code>    pub fn ferrompi_comm_create_group(
-        comm: int32_t,
+        comm: int64_t,
         group: int32_t,
         tag: int32_t,
-        newcomm: *mut int32_t,
+        newcomm: *mut FerrompiComm,
     ) -&gt; c_int;</code></pre>
 
 <p>The declaration sits inside the <code>guarded_extern!</code> block, so the
@@ -387,8 +395,9 @@ instead. It requires an <code>extern</code> for every <code>ferrompi_*</code>
 prototype and a prototype for every <code>extern</code>, with the same number
 of parameters and corresponding types: <code>int</code> is
 <code>c_int</code>, <code>int32_t</code> is <code>int32_t</code> or
-<code>i32</code>, <code>const T*</code> is <code>*const T</code> and
-<code>T*</code> is <code>*mut T</code>. It runs in CI and in the pre-commit
+<code>i32</code>, <code>const T*</code> is <code>*const T</code>,
+<code>T*</code> is <code>*mut T</code>, and <code>ferrompi_comm_info</code> is
+<code>FerrompiComm</code>. It runs in CI and in the pre-commit
 hook that CONTRIBUTING.md describes. It does not compare parameter names, and
 a prototype that has no Rust caller by design goes in its
 <code>UNBOUND_PROTOTYPES</code> list, with the reason.</p>
@@ -413,37 +422,36 @@ make a communicator:</p>
     /// `group` has a member that is not in `self`, to a member of `group` and
     /// to any other caller alike; [`Error::Mpi`] with class
     /// [`MpiErrorClass::Tag`](crate::MpiErrorClass::Tag) if `tag` is negative
-    /// or above the library's tag limit; or
-    /// [`Error::ResourceExhausted`](crate::Error::ResourceExhausted) if the
-    /// communicator table is full.
+    /// or above the library's tag limit.
     // …
     pub fn create_group(&amp;self, group: &amp;Group, tag: i32) -&gt; Result&lt;Option&lt;Communicator&gt;&gt; {
-        let mut new_handle: i32 = -1;
+        let mut new_comm = ffi::FerrompiComm::default();
         // SAFETY: self.handle is owned by this Communicator; group.handle is owned by the Group
-        // argument and remains valid for the duration of this call.
+        // argument and remains valid for the duration of this call; new_comm is an exclusive output.
         let ret = unsafe {
-            ffi::ferrompi_comm_create_group(self.handle, group.handle, tag, &amp;mut new_handle)
+            ffi::ferrompi_comm_create_group(self.handle, group.handle, tag, &amp;mut new_comm)
         };
         Error::check_with_op(ret, "comm_create_group")?;
-        Self::from_optional_handle(new_handle)
+        Ok(Self::from_info(new_comm))
     }</code></pre>
 
-<p>The body is the pattern every method follows: an out-value set to
-<code>-1</code>, one <code>unsafe</code> call with its
-<code>SAFETY</code> comment, which clippy requires, the return code checked by
+<p>The body is the pattern every method follows: an out-value left at its
+default, one <code>unsafe</code> call with its <code>SAFETY</code> comment,
+which clippy requires, the return code checked by
 <code>Error::check_with_op</code> under the name of the C function without
-its <code>ferrompi_</code> prefix, and the handle turned into the value Rust
-returns:</p>
+its <code>ferrompi_</code> prefix, and what the C function wrote turned into
+the value Rust returns:</p>
 
-<pre data-lang="rust" data-source="src/comm/mgmt.rs"><code>    /// Convert a communicator-handle result into `Option&lt;Self&gt;`, treating a
-    /// negative handle as `MPI_COMM_NULL` (used by split, split_type, create,
-    /// create_group and `Mpi::create_from_group`).
-    pub(crate) fn from_optional_handle(new_handle: i32) -&gt; Result&lt;Option&lt;Self&gt;&gt; {
-        if new_handle &lt; 0 {
-            Ok(None)
-        } else {
-            Self::from_handle(new_handle).map(Some)
-        }
+<pre data-lang="rust" data-source="src/comm/mod.rs"><code>    /// The communicator a constructor wrote into `info`, with the rank and size
+    /// it read, so [`rank()`](Self::rank) / [`size()`](Self::size) require no FFI
+    /// round-trip; `None` when MPI gave this process no communicator
+    /// (`MPI_COMM_NULL`).
+    pub(crate) fn from_info(info: ffi::FerrompiComm) -&gt; Option&lt;Self&gt; {
+        (info.handle != ffi::NULL_HANDLE).then_some(Communicator {
+            handle: info.handle,
+            rank: info.rank,
+            size: info.size,
+        })
     }</code></pre>
 
 <p>The method checks nothing itself. It has no rank, count or buffer to check,
@@ -515,7 +523,7 @@ including rank 2, which is in neither the communicator nor the group. Each
 outcome comes from a different layer:</p>
 
 <figure>
-  <div class="canvas"><svg viewBox="0 0 900 408" role="img" aria-label="One call to create_group goes down through four layers, and the first that refuses it returns. The guard in src/ffi.rs returns Error::Finalized once the Mpi value has been dropped. The C function ferrompi_comm_create_group returns ferrompi’s code -7009 for a group with a member outside the communicator, which Rust turns into Error::InvalidArgument. MPI_Comm_create_group refuses a tag it does not accept, which becomes Error::Mpi with class Tag. Last, store_comm turns the result into a handle: MPI_COMM_NULL becomes -1 and Ok(None), a free slot becomes Ok(Some(comm)), and a full table returns -7002, which becomes Error::ResourceExhausted. A process outside the group never gets that far: the C function returns -1 for it before MPI is called." style="min-width: 46rem">
+  <div class="canvas"><svg viewBox="0 0 900 372" role="img" aria-label="One call to create_group goes down through four layers, and the first that refuses it returns. The guard in src/ffi.rs returns Error::Finalized once the Mpi value has been dropped. The C function ferrompi_comm_create_group returns ferrompi’s code -7009 for a group with a member outside the communicator, which Rust turns into Error::InvalidArgument. MPI_Comm_create_group refuses a tag it does not accept, which becomes Error::Mpi with class Tag. Last, store_comm writes the communicator’s handle, rank and size: MPI_COMM_NULL becomes the null handle -1 and Ok(None), and any other communicator becomes Ok(Some(comm)). A process outside the group never gets that far: the C function returns -1 for it before MPI is called." style="min-width: 46rem">
   <defs>
     <marker id="out-down" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M0 0L10 5L0 10z" class="f-muted"/>
@@ -560,17 +568,13 @@ outcome comes from a different layer:</p>
   <rect x="630" y="280" width="250" height="32" rx="4" class="f-accent-soft s-accent" stroke-width="1.5"/>
   <text x="755" y="300" text-anchor="middle" class="t-mono">Ok(None)</text>
   <path d="M284 306 C 300 306, 300 338, 330 338 H626" fill="none" class="s-accent" stroke-width="1.5" marker-end="url(#out-ok)"/>
-  <text x="340" y="331" class="t-small f-muted">a free slot</text>
+  <text x="340" y="331" class="t-small f-muted">a communicator</text>
   <rect x="630" y="322" width="250" height="32" rx="4" class="f-accent-soft s-accent" stroke-width="1.5"/>
   <text x="755" y="342" text-anchor="middle" class="t-mono">Ok(Some(comm))</text>
-  <path d="M284 306 C 300 306, 300 380, 330 380 H626" fill="none" class="s-copper" stroke-width="1.5" marker-end="url(#out-bad)"/>
-  <text x="340" y="373" class="t-small f-muted">a full table: -7002</text>
-  <rect x="630" y="364" width="250" height="32" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
-  <text x="755" y="384" text-anchor="middle" class="t-mono">Error::ResourceExhausted</text>
 </svg></div>
   <figcaption>The first layer that refuses a call returns, and the layers below
   it never run. The program reaches the C layer’s refusal, MPI’s, and one of
-  <code>store_comm</code>’s ends, a free slot. The <code>Ok(None)</code> that
+  <code>store_comm</code>’s ends, a communicator. The <code>Ok(None)</code> that
   rank 2 gets is not the one drawn: the C function answers it before MPI is
   called (<a href="#outside-the-group">a process outside the group</a>). A <code>Communicator</code> can outlive the
   <code>Mpi</code> value, so the guard’s refusal can be reached; it also
@@ -688,9 +692,9 @@ function:</p>
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
-    int32_t comm_handle
+    int64_t comm_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     MPI_Op mpi_op = get_op(op);
@@ -762,7 +766,7 @@ for an unsupported call, and Rust maps it to
 
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_comm_create_from_group(int32_t group_h,
                                     const char* stringtag,
-                                    int32_t* out_h) {
+                                    ferrompi_comm_info* out_h) {
 #ifdef FERROMPI_HAVE_MPI4_COLLECTIVES
     /* ... */
 #else
@@ -787,10 +791,10 @@ scope violation. What a reviewer reads in each:</p>
   <thead><tr><th>Place</th><th>What is checked</th></tr></thead>
   <tbody>
     <tr><td><code>csrc/ferrompi.h</code></td><td>Fixed-width types and an <code>int</code> result. The comment says over which processes the call is collective, what a process outside it gets, and which ferrompi codes it returns.</td></tr>
-    <tr><td><code>csrc/ferrompi.c</code></td><td>Handles decoded through the tables, and one that names nothing refused. Every value MPI does not fix translated here. <code>MPI_ERRORS_RETURN</code> on a new communicator before Rust sees it. The large-count branch, or the reason there is none. A call from MPI 4.0 under the version test, with its stub. The group lock around a local group call only, never around a collective. No new compiler warning.</td></tr>
+    <tr><td><code>csrc/ferrompi.c</code></td><td>Handles decoded, by value or through a table, and one that names nothing refused. Every value MPI does not fix translated here. <code>MPI_ERRORS_RETURN</code> on a new communicator before Rust sees it. The large-count branch, or the reason there is none. A call from MPI 4.0 under the version test, with its stub. The group lock around a local group call only, never around a collective. No new compiler warning.</td></tr>
     <tr><td><code>src/error.rs</code></td><td>A new code defined with the same number as in the header, a comment on each side naming the other, an arm that maps it, and a unit test.</td></tr>
     <tr><td><code>src/ffi.rs</code></td><td>Inside the guarded block, unless the function is one of the kinds outside it. <code>check-ffi-signatures.py</code> compares the types with the header’s.</td></tr>
-    <tr><td>The method</td><td>Every buffer, rank and count that MPI cannot check, checked before the call. A <code>SAFETY</code> comment that says why the call is sound. The name given to <code>check_with_op</code>. <code>-1</code> mapped to <code>None</code>. Documentation that says who calls, what is checked, and each error.</td></tr>
+    <tr><td>The method</td><td>Every buffer, rank and count that MPI cannot check, checked before the call. A <code>SAFETY</code> comment that says why the call is sound. The name given to <code>check_with_op</code>. The null handle mapped to <code>None</code>. Documentation that says who calls, what is checked, and each error.</td></tr>
     <tr><td>The test</td><td>A directive. Steps ordered so that a likely mistake fails before a step where it would hang. Every step through <code>common::check</code>. Runs at each process count the directive allows, on MPICH and Open MPI in CI.</td></tr>
     <tr><td><code>CHANGELOG.md</code></td><td>An entry under <code>[Unreleased]</code> that says what a user can now do.</td></tr>
   </tbody>

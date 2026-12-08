@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>10. The C shim · ferrompi tutorial</title>
-<meta name="description" content="A reading of csrc/ferrompi.c, the only part of ferrompi that sees mpi.h: why it exists, the interface Rust calls, the four tables that hold MPI’s handles, how threads share them, what happens when one is full, the values it translates, the codes it returns itself, the user-operation trampolines, finalize, and the rules a change to it follows.">
+<meta name="description" content="A reading of csrc/ferrompi.c, the only part of ferrompi that sees mpi.h: why it exists, the interface Rust calls, the three tables that hold MPI’s handles, how threads share them, what happens when one is full, the values it translates, the codes it returns itself, the user-operation trampolines, finalize, and the rules a change to it follows.">
 <link rel="stylesheet" href="tutorial.css">
 </head>
 <body>
@@ -24,7 +24,7 @@
     <ol>
       <li><a href="#why-c">Why a C layer</a></li>
       <li><a href="#the-contract">The contract</a></li>
-      <li><a href="#six-tables">Four tables</a></li>
+      <li><a href="#six-tables">Three tables</a></li>
       <li><a href="#threads">Threads and the tables</a></li>
       <li><a href="#table-full">When a table is full</a></li>
       <li><a href="#translating">Translating values</a></li>
@@ -99,12 +99,12 @@ both languages.</p>
 
 <pre data-lang="c" data-source="csrc/ferrompi.h"><code>/**
  * ferrompi.h - the C interface between ferrompi's Rust code and MPI. Rust
- * calls only these functions. Messages, datatypes and requests cross the FFI
- * by value, as an int64_t holding the MPI object itself (FERROMPI_BY_VALUE).
- * Communicators, windows, groups and user operations are held in fixed-size
- * C handle tables and cross as integer handles. Every status-returning
- * function returns an MPI error code (MPI_SUCCESS = 0) or one of the
- * negative ferrompi sentinels below. MPI 4.0 operations are compiled only
+ * calls only these functions. Messages, datatypes, requests and communicators
+ * cross the FFI by value, as an int64_t holding the MPI object itself
+ * (FERROMPI_BY_VALUE). Windows, groups and user operations are held in
+ * fixed-size C handle tables and cross as integer handles. Every
+ * status-returning function returns an MPI error code (MPI_SUCCESS = 0) or one
+ * of the negative ferrompi sentinels below. MPI 4.0 operations are compiled only
  * where the library provides them. Fixed-width types are used at the FFI
  * boundary.
  */</code></pre>
@@ -115,15 +115,15 @@ both languages.</p>
 <table>
   <thead><tr><th>What</th><th>C type</th><th>Example</th></tr></thead>
   <tbody>
-    <tr><td>a communicator, group, window or user operation</td><td><code>int32_t</code> handle</td><td><code>0</code> is <code>MPI_COMM_WORLD</code></td></tr>
-    <tr><td>a request</td><td><code>int64_t</code></td><td>the <code>MPI_Request</code> itself, and <code>-1</code> for <code>MPI_REQUEST_NULL</code></td></tr>
+    <tr><td>a group, window or user operation</td><td><code>int32_t</code> handle</td><td>a slot of a C table; group <code>0</code> is <code>MPI_GROUP_EMPTY</code></td></tr>
+    <tr><td>a communicator or a request</td><td><code>int64_t</code></td><td>the <code>MPI_Comm</code> or <code>MPI_Request</code> itself, and <code>-1</code> for the null one</td></tr>
     <tr><td>a matched message or a derived datatype</td><td><code>int64_t</code></td><td>the <code>MPI_Message</code> or <code>MPI_Datatype</code> itself</td></tr>
     <tr><td>a buffer</td><td><code>const void*</code>, <code>void*</code></td><td>a null send buffer means in place</td></tr>
     <tr><td>an element count</td><td><code>int64_t</code></td><td>above <code>INT_MAX</code>, a <code>_c</code> call</td></tr>
     <tr><td>an element type</td><td><code>int32_t</code> tag</td><td><code>1</code> is <code>f64</code>, <code>MPI_DOUBLE</code></td></tr>
     <tr><td>a reduction</td><td><code>int32_t</code> code</td><td><code>0</code> is <code>MPI_SUM</code>; <code>64</code> and up, a user operation</td></tr>
     <tr><td>a rank or a tag</td><td><code>int32_t</code></td><td><code>-1</code> is any source</td></tr>
-    <tr><td>a result</td><td>a pointer to fill</td><td>a rank, a new handle, a status</td></tr>
+    <tr><td>a result</td><td>a pointer to fill</td><td>a rank, a new handle, a status, a new communicator</td></tr>
     <tr><td>the outcome</td><td><code>int</code> return value</td><td><code>0</code>, an MPI error code, or a negative ferrompi code</td></tr>
   </tbody>
 </table>
@@ -137,10 +137,11 @@ chapter 7 the translation of the wildcard ranks and tags
 ferrompi builds</a>). The rest of this section is the two things both sides
 have to agree on.</p>
 
-<h3 id="one-struct-twice">One struct, written twice</h3>
+<h3 id="two-structs-twice">Two structs, each written twice</h3>
 
-<p>A receive’s status comes back in a struct, the only one that crosses. The
-header declares it:</p>
+<p>Two structs cross the boundary. A receive’s status comes back in the first,
+and a call that makes a communicator writes the second. The header declares
+the status:</p>
 
 <pre data-lang="c" data-source="csrc/ferrompi.h"><code>typedef struct {
     int32_t source;
@@ -179,6 +180,45 @@ _Static_assert(offsetof(ferrompi_status, error) == 16, "ferrompi_status.error of
 
 <p>A field added on one side only stops one of the two builds.</p>
 
+<p>The second struct is a communicator by value, with this process’s rank and
+size in it, so that <code>Communicator::rank</code> and
+<code>Communicator::size</code> never call MPI. The header declares it and
+asserts its layout in the same place:</p>
+
+<pre data-lang="c" data-source="csrc/ferrompi.h"><code>/* A communicator by value, with this process's rank and size in it, as the
+ * calls below write it. handle is the MPI_Comm in an int64_t, or
+ * FERROMPI_HANDLE_NULL for MPI_COMM_NULL, with rank and size 0. The layout
+ * MUST stay in sync with FerrompiComm in src/ffi.rs. */
+typedef struct {
+    int64_t handle;
+    int32_t rank;
+    int32_t size;
+} ferrompi_comm_info;
+
+_Static_assert(sizeof(ferrompi_comm_info) == 16, "ferrompi_comm_info size");
+_Static_assert(offsetof(ferrompi_comm_info, handle) == 0, "handle offset");
+_Static_assert(offsetof(ferrompi_comm_info, rank) == 8, "rank offset");
+_Static_assert(offsetof(ferrompi_comm_info, size) == 12, "size offset");</code></pre>
+
+<p>and <code>src/ffi.rs</code> declares and asserts it again:</p>
+
+<pre data-lang="rust" data-source="src/ffi.rs"><code>/// Mirror of the C `ferrompi_comm_info`: a communicator by value, with this
+/// process's rank and size in it. `handle` is the `MPI_Comm` widened to an
+/// `int64_t`, or `NULL_HANDLE` (with rank and size 0) when MPI gave this
+/// process no communicator.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FerrompiComm {
+    pub handle: int64_t,
+    pub rank: int32_t,
+    pub size: int32_t,
+}
+
+const _: () = assert!(std::mem::size_of::&lt;FerrompiComm&gt;() == 16);
+const _: () = assert!(std::mem::offset_of!(FerrompiComm, handle) == 0);
+const _: () = assert!(std::mem::offset_of!(FerrompiComm, rank) == 8);
+const _: () = assert!(std::mem::offset_of!(FerrompiComm, size) == 12);</code></pre>
+
 <h3 id="mirrored-values">Values with a mirror</h3>
 
 <p>Tags, operation codes and ferrompi’s own error codes are numbers that each
@@ -199,15 +239,16 @@ pub(crate) const USER_OP_CODE_BASE: i32 = 64;</code></pre>
 
 <h3 id="by-value">Handles that cross by value</h3>
 
-<p>A matched message, a derived datatype and a request are the exceptions to
-the tables below. Each crosses as the MPI handle itself, copied into an
-<code>int64_t</code> by a macro that has one instantiation for each kind:</p>
+<p>A matched message, a derived datatype, a request and a communicator are
+the exceptions to the tables below. Each crosses as the MPI handle itself,
+copied into an <code>int64_t</code> by a macro that has one instantiation for
+each kind:</p>
 
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>// A handle that crosses to Rust by value (a matched message, a committed
-// derived datatype, a request) travels in an int64_t: an integer handle in
-// MPICH, a pointer in Open MPI and in the MPI 5.0 ABI. The int64_t is
-// zero-filled before the handle is copied in, and the _Static_assert stops
-// the build against a library whose handle is larger.
+// derived datatype, a request, a communicator) travels in an int64_t: an
+// integer handle in MPICH, a pointer in Open MPI and in the MPI 5.0 ABI. The
+// int64_t is zero-filled before the handle is copied in, and the
+// _Static_assert stops the build against a library whose handle is larger.
 #define FERROMPI_BY_VALUE(T, name)                                        \
     _Static_assert(sizeof(T) &lt;= sizeof(int64_t),                          \
                    #T " must fit in the int64_t that carries it");        \
@@ -224,18 +265,20 @@ the tables below. Each crosses as the MPI handle itself, copied into an
 
 FERROMPI_BY_VALUE(MPI_Message, message)
 FERROMPI_BY_VALUE(MPI_Datatype, datatype)
-FERROMPI_BY_VALUE(MPI_Request, request)</code></pre>
+FERROMPI_BY_VALUE(MPI_Request, request)
+FERROMPI_BY_VALUE(MPI_Comm, comm)</code></pre>
 
 <p>The <code>_Static_assert</code> stops the build against a library whose
-<code>MPI_Message</code>, <code>MPI_Datatype</code> or <code>MPI_Request</code>
-is larger.
+<code>MPI_Message</code>, <code>MPI_Datatype</code>, <code>MPI_Request</code> or
+<code>MPI_Comm</code> is larger.
 <a href="https://github.com/cobre-rs/ferrompi/blob/main/docs/adr/0006-mpi5-abi-direction.md">ADR
 0006</a> makes storing every handle this way, instead of in the tables, the
 condition for testing ferrompi at run time against the MPI 5.0 ABI.</p>
 
-<p>A request also has a null. <code>-1</code>, <code>FERROMPI_HANDLE_NULL</code>
-in the header, stands for <code>MPI_REQUEST_NULL</code>, and two small
-functions translate it:</p>
+<p>A request and a communicator also have a null. <code>-1</code>,
+<code>FERROMPI_HANDLE_NULL</code> in the header, stands for
+<code>MPI_REQUEST_NULL</code> and for <code>MPI_COMM_NULL</code>. Two small
+functions translate the request’s:</p>
 
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>// MPI_REQUEST_NULL crosses as FERROMPI_HANDLE_NULL, the one null handle of the
 // FFI. A posting shim never returns it: only completion write-back does.
@@ -245,6 +288,19 @@ static inline MPI_Request request_in(int64_t v) {
 
 static inline int64_t request_out(MPI_Request r) {
     return r == MPI_REQUEST_NULL ? FERROMPI_HANDLE_NULL : request_to_i64(r);
+}</code></pre>
+
+<p>and two the communicator’s:</p>
+
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>// MPI_COMM_NULL crosses as FERROMPI_HANDLE_NULL. A constructor writes it into
+// the ferrompi_comm_info of a process that is in no new communicator; Rust
+// never passes it back.
+static inline MPI_Comm comm_in(int64_t v) {
+    return v == FERROMPI_HANDLE_NULL ? MPI_COMM_NULL : comm_from_i64(v);
+}
+
+static inline int64_t comm_out(MPI_Comm c) {
+    return c == MPI_COMM_NULL ? FERROMPI_HANDLE_NULL : comm_to_i64(c);
 }</code></pre>
 
 <p>A call that posts a request never returns <code>-1</code>. A call that
@@ -280,9 +336,9 @@ failed persistent request, which some libraries free.</p>
 
 <p>Request handles never reach your program, but the C layer can be called
 without Rust. The build leaves it in a static library,
-<code>libferrompi.a</code>, which a C program can link. This one posts a
-message to itself, shows its two requests before and after their waits, and
-waits on the receive again:</p>
+<code>libferrompi.a</code>, which a C program can link. This one asks for the
+world communicator, posts a message to itself, shows its two requests before
+and after their waits, and waits on the receive again:</p>
 
 <pre data-lang="c"><code>/* Calls ferrompi's C layer with no Rust in the program. */
 #include &lt;stdio.h&gt;
@@ -305,12 +361,14 @@ static void show(const char* what, int64_t h) {
 int main(void) {
     int provided;
     ferrompi_init_thread(0, &amp;provided);
+    ferrompi_comm_info world;
+    ferrompi_comm_world(&amp;world);
+    printf("world: rank %d of %d\n", world.rank, world.size);
     int32_t out = 42, in = 0;
     int64_t recv, send, recv_type;
-    /* A message to this process itself: datatype tag 2 is i32, comm 0 is
-     * MPI_COMM_WORLD. */
-    ferrompi_irecv(&amp;in, 1, 2, 0, 0, 0, &amp;recv, &amp;recv_type);
-    ferrompi_isend(&amp;out, 1, 2, 0, 0, 0, &amp;send);
+    /* A message to this process itself: datatype tag 2 is i32. */
+    ferrompi_irecv(&amp;in, 1, 2, 0, 0, world.handle, &amp;recv, &amp;recv_type);
+    ferrompi_isend(&amp;out, 1, 2, 0, 0, world.handle, &amp;send);
     printf("posted\n");
     show("receive", recv);
     show("send   ", send);
@@ -332,7 +390,8 @@ build</code> left:</p>
 mpicc -I csrc -o probe probe.c "$(find target/debug/build -name libferrompi.a | head -n 1)"
 mpiexec -n 1 ./probe</code></pre>
 
-<pre class="output"><code>posted
+<pre class="output"><code>world: rank 0 of 1
+posted
   receive: a live handle
   send   : a live handle
 waited, and received 42
@@ -340,7 +399,9 @@ waited, and received 42
   send   : FERROMPI_HANDLE_NULL
 a second wait on the receive returned 0</code></pre>
 
-<p>Each wait wrote <code>FERROMPI_HANDLE_NULL</code> over its request, and the
+<p>The first line comes from the struct <code>ferrompi_comm_world</code>
+filled, whose handle both posts took. Each wait wrote
+<code>FERROMPI_HANDLE_NULL</code> over its request, and the
 second wait on the null receive returned success without waiting for anything.
 Nothing between the program and the C layer checks the thread or the
 lifecycle: the guard is Rust. The two stub functions stand in for the Rust
@@ -348,16 +409,16 @@ functions the C layer calls back, which a program without user operations
 never reaches. A program like this is the quickest way to try a change to the
 C layer on its own.</p>
 
-<h2 id="six-tables">Four tables</h2>
+<h2 id="six-tables">Three tables</h2>
 
-<p>Every other MPI object that outlives a call is kept in a table in
-<code>csrc/ferrompi.c</code>: an array of MPI handles, an array of flags that
-say which slots are in use, and a hint of where to look for a free one. The
-handle Rust holds is the slot’s index:</p>
+<p>The MPI objects that outlive a call and do not cross by value are kept in a
+table in <code>csrc/ferrompi.c</code>: an array of MPI handles, an array of
+flags that say which slots are in use, and a hint of where to look for a free
+one. The handle Rust holds is the slot’s index. The window table shows it:</p>
 
 <figure>
 <div class="canvas">
-<svg viewBox="0 0 940 280" role="img" aria-label="The communicator table: two arrays of 256 slots, comm_used holding a flag per slot and comm_table holding an MPI_Comm per slot. Slot 0 holds MPI_COMM_WORLD, set at init and never freed. Slots 1, 2 and 4 are in use, holding a duplicate, a split and another duplicate, with flag 1. Slots 3 and 5 are free, with flag 0 and MPI_COMM_NULL: slot 3 was freed, by storing MPI_COMM_NULL and then flag 0. Your program’s Communicator holds handle 2; get_comm(2) checks slot 2’s flag and reads slot 2. next_comm_hint points at slot 5, after the last slot claimed, so the next alloc_comm compares and swaps slot 5’s flag from 0 to 1 and then stores the new MPI_Comm there." style="min-width: 46rem">
+<svg viewBox="0 0 940 280" role="img" aria-label="The window table: two arrays of 256 slots, win_used holding a flag per slot and win_table holding an MPI_Win per slot. Slots 0, 1, 2 and 4 are in use, each holding a window, with flag 1. Slots 3 and 5 are free, with flag 0 and MPI_WIN_NULL: slot 3 was freed, by storing MPI_WIN_NULL and then flag 0. Your program’s Win holds handle 2; get_win(2) checks slot 2’s flag and reads slot 2. next_win_hint points at slot 5, after the last slot claimed, so the next alloc_win compares and swaps slot 5’s flag from 0 to 1 and then stores the new MPI_Win there." style="min-width: 46rem">
   <defs>
     <marker id="tab-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M0 0L10 5L0 10z" class="f-accent"/>
@@ -365,66 +426,63 @@ handle Rust holds is the slot’s index:</p>
   </defs>
   <text x="40" y="38" class="t-head">your program</text>
   <rect x="322" y="16" width="260" height="36" rx="4" class="f-accent-soft s-accent" stroke-width="1.5"/>
-  <text x="452" y="38" text-anchor="middle" class="t-mono">Communicator { handle: 2, … }</text>
+  <text x="452" y="38" text-anchor="middle" class="t-mono">Win { win_handle: 2, … }</text>
   <line x1="452" y1="52" x2="452" y2="92" class="s-accent" stroke-width="1.5" marker-end="url(#tab-arrow)"/>
-  <text x="462" y="78" class="t-small f-muted">get_comm(2): the flag, then the slot</text>
-  <text x="40" y="116" class="t-mono">comm_used</text>
-  <text x="40" y="156" class="t-mono">comm_table</text>
+  <text x="462" y="78" class="t-small f-muted">get_win(2): the flag, then the slot</text>
+  <text x="40" y="116" class="t-mono">win_used</text>
+  <text x="40" y="156" class="t-mono">win_table</text>
   <rect x="150" y="96" width="116" height="32" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
   <text x="208" y="116" text-anchor="middle" class="t-mono">1</text>
   <rect x="150" y="136" width="116" height="32" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
-  <text x="208" y="156" text-anchor="middle" class="t-mono">MPI_COMM_WORLD</text>
+  <text x="208" y="156" text-anchor="middle" class="t-mono">a window</text>
   <text x="208" y="186" text-anchor="middle" class="t-small f-muted">slot 0</text>
   <rect x="272" y="96" width="116" height="32" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
   <text x="330" y="116" text-anchor="middle" class="t-mono">1</text>
   <rect x="272" y="136" width="116" height="32" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
-  <text x="330" y="156" text-anchor="middle" class="t-mono">a duplicate</text>
+  <text x="330" y="156" text-anchor="middle" class="t-mono">a window</text>
   <text x="330" y="186" text-anchor="middle" class="t-small f-muted">slot 1</text>
   <rect x="394" y="96" width="116" height="32" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
   <text x="452" y="116" text-anchor="middle" class="t-mono">1</text>
   <rect x="394" y="136" width="116" height="32" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
-  <text x="452" y="156" text-anchor="middle" class="t-mono">a split</text>
+  <text x="452" y="156" text-anchor="middle" class="t-mono">a window</text>
   <text x="452" y="186" text-anchor="middle" class="t-small f-muted">slot 2</text>
   <rect x="516" y="96" width="116" height="32" rx="4" fill="none" class="s-rule" stroke-width="1.2" stroke-dasharray="3 3"/>
   <text x="574" y="116" text-anchor="middle" class="t-mono f-muted">0</text>
   <rect x="516" y="136" width="116" height="32" rx="4" fill="none" class="s-rule" stroke-width="1.2" stroke-dasharray="3 3"/>
-  <text x="574" y="156" text-anchor="middle" class="t-mono f-muted">MPI_COMM_NULL</text>
+  <text x="574" y="156" text-anchor="middle" class="t-mono f-muted">MPI_WIN_NULL</text>
   <text x="574" y="186" text-anchor="middle" class="t-small f-muted">slot 3</text>
   <rect x="638" y="96" width="116" height="32" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
   <text x="696" y="116" text-anchor="middle" class="t-mono">1</text>
   <rect x="638" y="136" width="116" height="32" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
-  <text x="696" y="156" text-anchor="middle" class="t-mono">a duplicate</text>
+  <text x="696" y="156" text-anchor="middle" class="t-mono">a window</text>
   <text x="696" y="186" text-anchor="middle" class="t-small f-muted">slot 4</text>
   <rect x="760" y="96" width="116" height="32" rx="4" fill="none" class="s-rule" stroke-width="1.2" stroke-dasharray="3 3"/>
   <text x="818" y="116" text-anchor="middle" class="t-mono f-muted">0</text>
   <rect x="760" y="136" width="116" height="32" rx="4" fill="none" class="s-rule" stroke-width="1.2" stroke-dasharray="3 3"/>
-  <text x="818" y="156" text-anchor="middle" class="t-mono f-muted">MPI_COMM_NULL</text>
+  <text x="818" y="156" text-anchor="middle" class="t-mono f-muted">MPI_WIN_NULL</text>
   <text x="818" y="186" text-anchor="middle" class="t-small f-muted">slot 5</text>
   <text x="890" y="136" class="t-mono f-muted">… 255</text>
-  <text x="208" y="214" text-anchor="middle" class="t-small f-muted">set at init,</text>
-  <text x="208" y="230" text-anchor="middle" class="t-small f-muted">never freed</text>
-  <text x="574" y="214" text-anchor="middle" class="t-small f-muted">freed: MPI_COMM_NULL,</text>
+  <text x="574" y="214" text-anchor="middle" class="t-small f-muted">freed: MPI_WIN_NULL,</text>
   <text x="574" y="230" text-anchor="middle" class="t-small f-muted">then flag 0</text>
   <line x1="818" y1="226" x2="818" y2="196" class="s-accent" stroke-width="1.5" marker-end="url(#tab-arrow)"/>
-  <text x="818" y="244" text-anchor="middle" class="t-mono">next_comm_hint</text>
-  <text x="876" y="264" text-anchor="end" class="t-small f-muted">the next claim: flag 0 → 1, then the MPI_Comm</text>
+  <text x="818" y="244" text-anchor="middle" class="t-mono">next_win_hint</text>
+  <text x="876" y="264" text-anchor="end" class="t-small f-muted">the next claim: flag 0 → 1, then the MPI_Win</text>
 </svg>
 </div>
-<figcaption>The communicator table. A <code>Communicator</code> holds a slot
-number, and <code>get_comm</code> turns it into the <code>MPI_Comm</code> in
+<figcaption>The window table. A <code>Win</code> holds a slot
+number, and <code>get_win</code> turns it into the <code>MPI_Win</code> in
 that slot after checking its flag. A free slot holds
-<code>MPI_COMM_NULL</code> and flag 0. The next allocation starts at the
+<code>MPI_WIN_NULL</code> and flag 0. The next allocation starts at the
 hint, the slot after the last one claimed, so it takes slot 5 before slot
 3.</figcaption>
 </figure>
 
-<p>The four tables differ in size, and in the slot each keeps for itself:</p>
+<p>The three tables differ in size, and in the slot each keeps for itself:</p>
 
 <div class="table-scroll">
 <table>
   <thead><tr><th>Table</th><th>Slots</th><th>Reserved</th><th>Rust values that hold a slot</th></tr></thead>
   <tbody>
-    <tr><td><code>comm_table</code></td><td>256</td><td>slot 0, <code>MPI_COMM_WORLD</code></td><td><code>Communicator</code></td></tr>
     <tr><td><code>group_table</code></td><td>64</td><td>handle 0 is <code>MPI_GROUP_EMPTY</code>, and slot 0 is never used</td><td><code>Group</code></td></tr>
     <tr><td><code>win_table</code></td><td>256</td><td></td><td><code>Win</code></td></tr>
     <tr><td><code>op_table</code></td><td>16</td><td></td><td><code>UserOp</code></td></tr>
@@ -432,8 +490,8 @@ hint, the slot after the last one claimed, so it takes slot 5 before slot
 </table>
 </div>
 
-<p>This program makes communicators, groups and user operations until each
-table refuses one, keeping every value alive so that each holds its slot:</p>
+<p>This program makes groups and user operations until each table refuses
+one, keeping every value alive so that each holds its slot:</p>
 
 <pre data-lang="rust" data-run="2" id="limits"><code>use ferrompi::{Mpi, UserOp};
 
@@ -458,7 +516,6 @@ fn main() -&gt; ferrompi::Result&lt;()&gt; {
     let world = mpi.world();
 
     // Every value made stays alive, so each one holds a slot.
-    let (comms, comm_line) = fill("communicators", || world.duplicate());
     let (groups, group_line) = fill("groups", || world.group());
     let (ops, op_line) = fill("operations", || {
         UserOp::&lt;f64&gt;::new(|a, b| {
@@ -469,26 +526,25 @@ fn main() -&gt; ferrompi::Result&lt;()&gt; {
     });
 
     // Dropping a value frees its slot.
-    drop((comms, groups, ops));
-    let again = world.duplicate()?;
+    drop((groups, ops));
+    let again = world.group()?;
 
     if world.rank() == 0 {
-        println!("{comm_line}");
         println!("{group_line}");
         println!("{op_line}");
-        println!("after the drops, a duplicate of size {}", again.size());
+        println!("after the drops, a group of size {}", again.size()?);
     }
     Ok(())
 }</code></pre>
 
-<pre class="output" data-output-of="limits"><code>communicators: 255 made, then: ferrompi communicator table is full
-groups: 63 made, then: ferrompi group table is full
+<pre class="output" data-output-of="limits"><code>groups: 63 made, then: ferrompi group table is full
 operations: 16 made, then: ferrompi operation table is full
-after the drops, a duplicate of size 2</code></pre>
+after the drops, a group of size 2</code></pre>
 
-<p>A program gets 255 communicators besides <code>world</code>, since
-<code>MPI_COMM_WORLD</code> takes slot 0, and 63 groups. The sizes are
-constants at the top of the file
+<p>A program gets 63 groups, since handle 0 is <code>MPI_GROUP_EMPTY</code>,
+and sixteen user operations. No table limits the communicators: each is the
+<code>MPI_Comm</code> itself, so a program makes as many as MPI allows. The
+sizes are constants at the top of the file
 (<a href="09-a-tour-of-the-layers.html#where-state-lives">chapter 9</a>
 quoted them), so a program that needs more changes them and rebuilds
 ferrompi. The tables are fixed so that the C layer never allocates for them,
@@ -497,62 +553,71 @@ growing.</p>
 
 <h3 id="claiming-a-slot">Claiming and freeing a slot</h3>
 
-<p>The four tables work alike; <code>alloc_comm</code> shows how a slot is
+<p>The three tables work alike; <code>alloc_win</code> shows how a slot is
 claimed:</p>
 
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>static int32_t alloc_comm(MPI_Comm comm) {
-    int hint = atomic_load_explicit(&amp;next_comm_hint, memory_order_relaxed);
-    for (int i = 0; i &lt; MAX_COMMS; i++) {
-        int idx = (hint + i) % MAX_COMMS;
-        if (idx == 0) continue;  // slot 0 is MPI_COMM_WORLD; never reuse
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>static int32_t alloc_win(MPI_Win win) {
+    int hint = atomic_load_explicit(&amp;next_win_hint, memory_order_relaxed);
+    for (int i = 0; i &lt; MAX_WINDOWS; i++) {
+        int idx = (hint + i) % MAX_WINDOWS;
         int expected = 0;
         if (atomic_compare_exchange_strong_explicit(
-                &amp;comm_used[idx], &amp;expected, 1,
+                &amp;win_used[idx], &amp;expected, 1,
                 memory_order_acq_rel, memory_order_relaxed)) {
-            comm_table[idx] = comm;
-            atomic_store_explicit(&amp;next_comm_hint,
-                (idx + 1) % MAX_COMMS, memory_order_relaxed);
+            win_table[idx] = win;
+            atomic_store_explicit(&amp;next_win_hint,
+                (idx + 1) % MAX_WINDOWS, memory_order_relaxed);
             return (int32_t)idx;
         }
     }
     return -1;  // No space
 }</code></pre>
 
-<p>The scan starts at the hint and wraps around the table once, skipping slot
-0. <code>atomic_compare_exchange_strong_explicit</code> changes a flag from 0
+<p>The scan starts at the hint and wraps around the table once.
+<code>atomic_compare_exchange_strong_explicit</code> changes a flag from 0
 to 1 only if it is still 0, so of two threads that reach the same free slot,
 one claims it and the other moves on. Then the slot gets its
-<code>MPI_Comm</code>, and the hint moves past it. A return of −1 becomes
-<code>FERROMPI_ERR_COMMS_FULL</code> in the caller.</p>
+<code>MPI_Win</code>, and the hint moves past it. A return of −1 becomes
+<code>FERROMPI_ERR_WINDOWS_FULL</code> in the caller.</p>
 
-<p>Freeing runs the other way:</p>
+<p>Freeing runs the other way. <code>free_win</code> writes the null handle, and
+only then marks the slot free:</p>
 
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_comm_free(int32_t comm_handle) {
-    if (comm_handle == 0) {
-        return MPI_ERR_COMM;  // Cannot free COMM_WORLD
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>static void free_win(int32_t handle) {
+    if (handle &gt;= 0 &amp;&amp; handle &lt; MAX_WINDOWS) {
+        win_table[handle] = MPI_WIN_NULL;
+        atomic_store_explicit(&amp;win_used[handle], 0, memory_order_release);
     }
-    if (comm_handle &lt; 0 || comm_handle &gt;= MAX_COMMS) {
-        return MPI_ERR_COMM;
+}</code></pre>
+
+<p>Every lookup reads the flag first, with an acquire load, so a free slot is
+refused whatever the table still holds:</p>
+
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>static MPI_Win get_win(int32_t handle) {
+    if (handle &lt; 0 || handle &gt;= MAX_WINDOWS ||
+            !atomic_load_explicit(&amp;win_used[handle], memory_order_acquire)) {
+        return MPI_WIN_NULL;
     }
-    if (!atomic_load_explicit(&amp;comm_used[comm_handle], memory_order_acquire)) {
-        return MPI_SUCCESS;  // Already freed
-    }
-    MPI_Comm comm = comm_table[comm_handle];
-    int ret = MPI_Comm_free(&amp;comm);
-    comm_table[comm_handle] = MPI_COMM_NULL;
-    atomic_store_explicit(&amp;comm_used[comm_handle], 0, memory_order_release);
+    return win_table[handle];
+}</code></pre>
+
+<p>A call that finds <code>MPI_WIN_NULL</code> returns
+<code>MPI_ERR_WIN</code>. The call that frees a window frees it in MPI first,
+and its slot only then, whatever <code>MPI_Win_free</code> returned:</p>
+
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_win_free(int32_t win_handle) {
+    MPI_Win* winp = get_win_ptr(win_handle);
+    if (!winp) return MPI_SUCCESS;
+    int ret = MPI_Win_free(winp);
+    free_win(win_handle);
     return ret;
 }</code></pre>
 
-<p>Handle 0 is refused, so <code>MPI_COMM_WORLD</code> is never freed. A
-handle whose slot is free already returns success, and a live one is freed in
-MPI, set to <code>MPI_COMM_NULL</code>, and only then marked free, whatever
-<code>MPI_Comm_free</code> returned. <code>get_comm</code>, quoted in
-<a href="09-a-tour-of-the-layers.html#the-c-layer">chapter 9</a>, gives
-<code>MPI_COMM_NULL</code> for a free slot, and MPI then fails the call with
-class <code>Comm</code>.</p>
+<p>A handle whose slot is free returns success at once, since
+<code>get_win_ptr</code>, the pointer form of <code>get_win</code>, gives
+<code>NULL</code> for it.</p>
 
-<p>Groups, windows and user operations have the same three
+<p>Groups and user operations have the same three
 functions, under their own names. The group table differs in one place:
 handle 0 stands for <code>MPI_GROUP_EMPTY</code>, a predefined group the
 program must not free, which <code>get_group</code> returns without looking at
@@ -563,7 +628,7 @@ a slot.</p>
 <p>At <code>ThreadLevel::Multiple</code>, any thread can call into the C layer
 at any time
 (<a href="06-threads-and-hybrid-mpi.html#multiple">chapter 6</a>), and every
-call that makes a communicator, group, window or user operation claims a slot.
+call that makes a group, window or user operation claims a slot.
 The tables take no lock for that. Each
 operation on a slot uses one atomic access, with the ordering that makes the
 others safe:</p>
@@ -584,7 +649,7 @@ others safe:</p>
 <em>after</em> the claim, so a thread that receives a ferrompi handle from
 another needs the two threads ordered by something else. In safe Rust it
 always is: a value reaches another thread only through something that orders
-the two, such as a channel, a mutex, or the start or join of a thread. The comment above <code>alloc_comm</code> discusses this, and
+the two, such as a channel, a mutex, or the start or join of a thread. The comment above <code>alloc_win</code> discusses this, and
 <a href="https://github.com/cobre-rs/ferrompi/blob/main/docs/adr/0002-handle-tables.md">ADR
 0002</a> compares the choice with a mutex, which would put every wait and test
 behind one lock, and with a lock-free free list, whose correctness is harder
@@ -653,7 +718,7 @@ rank 1: 4 threads, 4000 of 4000 exchanges matched</code></pre>
 
 <p>Nothing in the program locks anything. The repository’s
 <code>test_request_concurrency</code> and
-<code>test_comm_table_concurrency</code> examples do the same with more
+<code>test_comm_concurrency</code> examples do the same with more
 threads, in every CI test job.</p>
 
 <h3 id="one-lock">The one lock</h3>
@@ -686,31 +751,63 @@ call at a time, never across a collective.</p>
 part. The object exists, and the C layer has to decide what to do with an
 object it cannot hand back. A request never meets this case: it is not kept in
 a table, so no nonblocking or persistent call returns
-<code>ResourceExhausted</code>. A communicator is kept:</p>
+<code>ResourceExhausted</code>. Nor does a communicator, but MPI can make one
+that the C layer then cannot finish:</p>
 
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>/* Hand a communicator that MPI returned to Rust: -1 for MPI_COMM_NULL (this
- * process is not in it), otherwise a table slot, after MPI_ERRORS_RETURN is
- * installed on it. When that cannot be installed, or the table is full, the
- * error is returned without freeing the communicator: MPI created it on every
- * rank that belongs to it, MPI_Comm_free is collective over those ranks, and
- * freeing it on this rank alone can hang or mismatch collectives. It stays
- * allocated until MPI_Finalize. A full table leaves -1 in *out_h; a failed
- * install leaves *out_h alone. */
-static int store_comm(MPI_Comm comm, int32_t* out_h) {
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>/* Write the ferrompi_comm_info of a communicator that MPI returned to Rust: the
+ * null handle with rank and size 0 for MPI_COMM_NULL (this process is in no
+ * such communicator), otherwise the handle, rank and size, after
+ * MPI_ERRORS_RETURN is installed on it. When that cannot be installed, or the
+ * rank or size cannot be read, the error is returned, *out is left alone and
+ * the communicator is leaked on this rank: MPI created it on every rank that
+ * belongs to it, MPI_Comm_free is collective over those ranks, and freeing it
+ * on this rank alone can hang or mismatch collectives. */
+static int store_comm(MPI_Comm comm, ferrompi_comm_info* out) {
     if (comm == MPI_COMM_NULL) {
-        *out_h = -1;
+        out-&gt;handle = FERROMPI_HANDLE_NULL;
+        out-&gt;rank = 0;
+        out-&gt;size = 0;
         return MPI_SUCCESS;
     }
-    int eh_ret = install_errors_return(comm);
-    if (eh_ret != MPI_SUCCESS) return eh_ret;
-    *out_h = alloc_comm(comm);
-    if (*out_h &lt; 0) return FERROMPI_ERR_COMMS_FULL;
+    int ret = install_errors_return(comm);
+    if (ret != MPI_SUCCESS) return ret;
+    int rank, size;
+    ret = MPI_Comm_rank(comm, &amp;rank);
+    if (ret != MPI_SUCCESS) return ret;
+    ret = MPI_Comm_size(comm, &amp;size);
+    if (ret != MPI_SUCCESS) return ret;
+    out-&gt;handle = comm_out(comm);
+    out-&gt;rank = (int32_t)rank;
+    out-&gt;size = (int32_t)size;
     return MPI_SUCCESS;
 }</code></pre>
 
-<p>Freeing it is a collective call, and only this process has failed, so the
-C layer leaves it allocated. A group is local to the process, so
-<code>store_group</code> frees it:</p>
+<p>The communicator exists on every rank that belongs to it, and freeing it is
+a collective call, so the C layer leaves it allocated on this rank, returns the
+error and writes nothing into the caller’s struct. A window is kept in a
+table, and the table can be full:</p>
+
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_win_create(void* base, int64_t size, int32_t disp_unit, int64_t comm_handle,
+                         int32_t* win_handle) {
+    MPI_Comm comm = comm_in(comm_handle);
+    if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
+    MPI_Win win;
+    int ret = MPI_Win_create(base, (MPI_Aint)size, disp_unit, MPI_INFO_NULL, comm, &amp;win);
+    if (ret == MPI_SUCCESS) {
+        install_errors_return_win(win);
+        *win_handle = alloc_win(win);
+        if (*win_handle &lt; 0) {
+            *win_handle = FERROMPI_WIN_LEAKED;
+            return FERROMPI_ERR_WINDOWS_FULL;
+        }
+    }
+    return ret;
+}</code></pre>
+
+<p>The window stays allocated, and its handle is written as
+<code>FERROMPI_WIN_LEAKED</code>, which Rust takes for a window that is never
+freed. A group is local to the process, so <code>store_group</code> frees
+it:</p>
 
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>static int store_group(MPI_Group group, int32_t* out_h) {
     if (group == MPI_GROUP_EMPTY) {
@@ -729,21 +826,22 @@ C layer leaves it allocated. A group is local to the process, so
 
 <div class="table-scroll">
 <table>
-  <thead><tr><th>Table full when</th><th>The C layer</th><th>Left behind</th></tr></thead>
+  <thead><tr><th>Failure</th><th>The C layer</th><th>Left behind</th></tr></thead>
   <tbody>
-    <tr><td>a communicator is made</td><td>leaves it</td><td>the communicator, until <code>MPI_Finalize</code></td></tr>
-    <tr><td>a window is made</td><td>leaves it</td><td>the window and its memory; <code>Mpi</code> then skips <code>MPI_Finalize</code></td></tr>
-    <tr><td>a group is made</td><td>frees it</td><td>nothing</td></tr>
-    <tr><td>a user operation is made</td><td>claims the slot first, so stops before <code>MPI_Op_create</code></td><td>nothing</td></tr>
+    <tr><td>a communicator’s error handler cannot be installed, or its rank or size cannot be read</td><td>leaves it</td><td>the communicator, never freed</td></tr>
+    <tr><td>a window is made and the table is full</td><td>leaves it</td><td>the window and its memory; <code>Mpi</code> then skips <code>MPI_Finalize</code></td></tr>
+    <tr><td>a group is made and the table is full</td><td>frees it</td><td>nothing</td></tr>
+    <tr><td>a user operation is made and the table is full</td><td>claims the slot first, so stops before <code>MPI_Op_create</code></td><td>nothing</td></tr>
   </tbody>
 </table>
 </div>
 
-<p>The communicator and window rows are the ones to plan for. A process
-whose table had room holds the new object, and a collective call on it cannot
-complete without this process. The
+<p>The communicator and window rows are the ones to plan for. The other
+processes hold the new object, and a collective call on it cannot complete
+without this process. The
 <a href="../ferrompi/enum.Error.html#variant.ResourceExhausted"><code>Error::ResourceExhausted</code></a>
-documentation says the same.</p>
+documentation says the same of a window. A communicator’s failure comes back
+as an <code>Error::Mpi</code>.</p>
 
 <h2 id="translating">Translating values</h2>
 
@@ -771,8 +869,8 @@ C layer turns it into −1 on the way out, as the count of a status and a rank
 that <code>translate_ranks</code> cannot find, and −1 into it on the way in,
 as the colour of a split:</p>
 
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_comm_split(int32_t comm_handle, int32_t color, int32_t key, int32_t* newcomm_handle) {
-    MPI_Comm comm = get_comm(comm_handle);
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_comm_split(int64_t comm_handle, int32_t color, int32_t key, ferrompi_comm_info* newcomm_handle) {
+    MPI_Comm comm = comm_in(comm_handle);
     int mpi_color = (color == -1) ? MPI_UNDEFINED : color;
     MPI_Comm newcomm;
     int ret = MPI_Comm_split(comm, mpi_color, key, &amp;newcomm);
@@ -780,7 +878,7 @@ as the colour of a split:</p>
     return store_comm(newcomm, newcomm_handle);
 }</code></pre>
 
-<p>Rust turns −1 into <code>None</code>, so
+<p>Rust turns the null handle into <code>None</code>, so
 <code>world.split(None, 0)</code> opts out and returns <code>None</code>.</p>
 
 <p>Some translations exist only where they have been checked. Two of the
@@ -820,10 +918,10 @@ main ones:</p>
     <tr><td><code>MPI_ERR_TYPE</code></td><td>a datatype tag that names no datatype</td><td><code>Error::Mpi</code>, class <code>Type</code></td></tr>
     <tr><td><code>MPI_ERR_OP</code></td><td>an operation code that names no operation, in a one-sided call</td><td><code>Error::Mpi</code>, class <code>Op</code></td></tr>
     <tr><td><code>MPI_ERR_WIN</code></td><td>a window handle that names no window</td><td><code>Error::Mpi</code>, class <code>Win</code></td></tr>
-    <tr><td><code>MPI_ERR_COMM</code></td><td>freeing handle 0, or a handle out of range</td><td><code>Error::Mpi</code>, class <code>Comm</code></td></tr>
+    <tr><td><code>MPI_ERR_COMM</code></td><td>a window made on <code>MPI_COMM_NULL</code></td><td><code>Error::Mpi</code>, class <code>Comm</code></td></tr>
     <tr><td><code>MPI_ERR_ARG</code></td><td>an argument it checks itself, such as a freed group or a negative length</td><td><code>Error::Mpi</code>, class <code>Arg</code></td></tr>
     <tr><td><code>MPI_ERR_NO_MEM</code></td><td>a scratch array it cannot allocate, for a batch of more than 64 requests or a struct datatype</td><td><code>Error::Mpi</code>, class <code>Raw</code>, since ferrompi names no class for it</td></tr>
-    <tr><td>−7002, −7004 to −7006</td><td>a full table</td><td><code>Error::ResourceExhausted</code></td></tr>
+    <tr><td>−7004 to −7006</td><td>a full table</td><td><code>Error::ResourceExhausted</code></td></tr>
     <tr><td>−7008</td><td>an MPI 4.0 call the library lacks</td><td><code>Error::NotSupported</code></td></tr>
     <tr><td>−7009</td><td>a group with a member outside the communicator</td><td><code>Error::InvalidArgument</code></td></tr>
   </tbody>
@@ -899,7 +997,6 @@ it may refer to:</p>
     <tr><td>user operations</td><td>frees each with <code>ferrompi_op_free</code>, which drops its closure</td></tr>
     <tr><td>groups</td><td><code>MPI_Group_free</code> on each</td></tr>
     <tr><td>windows</td><td>nothing: <code>Mpi</code> skips finalize while one is alive</td></tr>
-    <tr><td>communicators</td><td><code>MPI_Comm_free</code> on each but slot 0</td></tr>
   </tbody>
 </table>
 </div>
@@ -916,10 +1013,11 @@ it may refer to:</p>
     }</code></pre>
 
 <p>A slot still in use at finalize belongs to a Rust value that is still
-alive, such as a communicator kept after the <code>Mpi</code> handle was
-dropped. The sweep frees its MPI object, and its own drop, later, makes no MPI
-call: the guard skips every MPI call in a drop once finalizing has
-begun.</p>
+alive, such as a group kept after the <code>Mpi</code> handle was dropped. The
+sweep frees its MPI object, and its own drop, later, makes no MPI call: the
+guard skips every MPI call in a drop once finalizing has begun. A communicator
+has no slot to sweep: one still alive at finalize is not freed, and its own
+drop makes no MPI call either.</p>
 
 <h2 id="rules">Rules for the C layer</h2>
 
@@ -931,8 +1029,8 @@ ABI invariants</a>:</p>
 <ul>
   <li>Only fixed-width integers and addresses cross. A new kind of MPI object
   gets a table, or crosses by value through <code>FERROMPI_BY_VALUE</code>,
-  which asserts its size, as <code>MPI_Message</code>, <code>MPI_Datatype</code>
-  and <code>MPI_Request</code> do.</li>
+  which asserts its size, as <code>MPI_Message</code>, <code>MPI_Datatype</code>,
+  <code>MPI_Request</code> and <code>MPI_Comm</code> do.</li>
   <li>Every function that can fail returns an <code>int</code>: an MPI code or
   a negative ferrompi code that <code>src/error.rs</code> knows.</li>
   <li>A value MPI does not fix, such as <code>MPI_UNDEFINED</code>, a wildcard
@@ -961,7 +1059,7 @@ each place.</p>
   <li>Print <code>recv</code> in hexadecimal after the post and after the
   wait. The first value depends on the MPI library; why is the second the same
   on every library?</li>
-  <li>In the limits program, make the groups before the communicators.
+  <li>In the limits program, make the operations before the groups.
   Do the numbers change? Then make each group from <code>world.group()</code>
   and <code>include(&amp;[0])</code>, and count again.</li>
   <li>Run the threads program with one, two and four threads, and time
@@ -979,21 +1077,25 @@ each place.</p>
   and the set of functions change from one library and version to the next,
   and user operations need C functions of their own.</li>
   <li><code>csrc/ferrompi.h</code> is the contract: fixed-width integers and
-  addresses in, an <code>int</code> code out. The status struct is checked on
+  addresses in, an <code>int</code> code out. The two structs are checked on
   both sides at compile time; the other shared numbers rely on a comment
   naming their mirror.</li>
-  <li>Four fixed tables hold MPI’s handles, and Rust holds slot numbers.
-  <code>MPI_COMM_WORLD</code> and <code>MPI_GROUP_EMPTY</code> have handle 0.
-  A matched message, a derived datatype and a request cross by value.</li>
-  <li>A request is the <code>MPI_Request</code> itself, with <code>-1</code>
-  for the null request. Every call that completes one writes back what MPI
-  left, so a request that has completed is never passed to MPI again.</li>
+  <li>Three fixed tables hold MPI’s handles for windows, groups and user
+  operations, and Rust holds slot numbers. <code>MPI_GROUP_EMPTY</code> has
+  handle 0. A matched message, a derived datatype, a request and a communicator
+  cross by value.</li>
+  <li>A request or a communicator is the MPI object itself, with
+  <code>-1</code> for the null one. Every call that completes a request writes
+  back what MPI left, so a request that has completed is never passed to MPI
+  again. A call that makes a communicator writes it with this process’s rank
+  and size in one checked struct.</li>
   <li>Slots are claimed with a compare-and-swap, freed with a release store,
   and looked up with an acquire load. The tables take no lock; the one mutex
   is for MPI’s group calls.</li>
   <li>A full table returns <code>ResourceExhausted</code> after MPI has done
-  its part: a communicator or a window is left behind on every process that
-  made it.</li>
+  its part, and a window is left behind. A communicator that MPI made but the C
+  layer could not finish is left too, and comes back as an
+  <code>Error::Mpi</code>.</li>
   <li>Sixteen generated functions let MPI call sixteen Rust closures, and
   finalize frees what is left in each table before <code>MPI_Finalize</code>.
   A C program can link <code>libferrompi.a</code> and call the C layer with

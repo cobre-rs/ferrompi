@@ -4,7 +4,7 @@
 src/ffi.rs declares every function of the C layer by hand, and nothing in the
 build compares those declarations with the header: an extern with the wrong
 parameter count, parameter type or return type still compiles and links, and
-fails only at run time. benches/ffi_overhead.rs declares the four shim functions
+fails only at run time. benches/ffi_overhead.rs declares the five shim functions
 its shim arm calls the same way. This check reads the three files and requires
 that
 
@@ -66,6 +66,7 @@ C_TYPES = {
     "char": "c_char",
     "void": "c_void",
     "ferrompi_status": "FerrompiStatus",
+    "ferrompi_comm_info": "FerrompiComm",
 }
 
 # The Rust base types src/ffi.rs uses, each with its canonical name. int32_t
@@ -82,6 +83,7 @@ RUST_TYPES = {
     "c_char": "c_char",
     "c_void": "c_void",
     "FerrompiStatus": "FerrompiStatus",
+    "FerrompiComm": "FerrompiComm",
 }
 
 # Header prototypes that src/ffi.rs deliberately does not declare, each mapped
