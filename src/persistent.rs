@@ -613,6 +613,7 @@ impl<T> PersistentRequest<T> {
         }
 
         let mut failed: i64 = -1;
+        let release = rt::HandleTokenRelease::new();
         // SAFETY: with_handles provides a valid, contiguous [i64] of the
         // persistent-request handles, which the call writes back, and a
         // same-length [u8] done buffer, both sized to the count we pass;
@@ -637,10 +638,13 @@ impl<T> PersistentRequest<T> {
             |r, value, done| {
                 if done {
                     r.handle = value;
-                    r.token = None;
+                    if let Some(token) = r.token.take() {
+                        release.put(token);
+                    }
                 }
             },
         );
+        drop(release);
         crate::request::check_batch(ret, "waitall", failed)
     }
 }

@@ -59,7 +59,9 @@
 
 use std::cell::Cell;
 use std::io::Write;
+use std::mem::ManuallyDrop;
 use std::os::raw::c_int;
+use std::ptr;
 #[cfg(debug_assertions)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -175,7 +177,8 @@ impl Drop for ScopeToken {
 /// until MPI received it. Unlike a [`ScopeToken`] it is movable: it keeps
 /// no thread-local count and can be dropped on any thread, so it always counts in
 /// its shard and [`begin_finalize`] never waits for it. [`live_handle_tokens`]
-/// feeds the skip decision of `Mpi::drop`.
+/// feeds the skip decision of `Mpi::drop`. A token may also be released through
+/// a [`HandleTokenRelease`].
 #[must_use]
 pub(crate) struct HandleToken(&'static Shard);
 
@@ -217,6 +220,49 @@ impl Drop for HandleTokens {
             // Release: as in `HandleToken`'s drop.
             self.shard.0.fetch_sub(left, Ordering::Release);
         }
+    }
+}
+
+/// Releases the [`HandleToken`]s put into it, with one decrement per run of
+/// consecutive tokens counted in the same shard; the last run is released when
+/// this drops. The release-side twin of [`HandleTokens`].
+#[must_use]
+pub(crate) struct HandleTokenRelease {
+    shard: Cell<Option<&'static Shard>>,
+    held: Cell<usize>,
+}
+
+impl HandleTokenRelease {
+    pub(crate) fn new() -> Self {
+        Self {
+            shard: Cell::new(None),
+            held: Cell::new(0),
+        }
+    }
+
+    /// Takes over `token`'s count, subtracted when its run ends.
+    #[inline]
+    pub(crate) fn put(&self, token: HandleToken) {
+        let shard = ManuallyDrop::new(token).0;
+        if !self.shard.get().is_some_and(|held| ptr::eq(held, shard)) {
+            self.release_run();
+            self.shard.set(Some(shard));
+        }
+        self.held.set(self.held.get() + 1);
+    }
+
+    fn release_run(&self) {
+        if let Some(shard) = self.shard.get() {
+            // Release: as in `HandleToken`'s drop.
+            shard.0.fetch_sub(self.held.replace(0), Ordering::Release);
+        }
+    }
+}
+
+impl Drop for HandleTokenRelease {
+    #[inline]
+    fn drop(&mut self) {
+        self.release_run();
     }
 }
 
@@ -875,8 +921,8 @@ mod tests {
     use super::{
         begin_init, check, check_completion, drain_shards, enter, enter_completion, init_failed,
         live_handle_tokens, open_handle_tokens, open_scope, scopes_on_this_thread, shard, Error,
-        HandleToken, HandleTokens, InFlight, Shard, COUNTED_HERE, FERROMPI_ERR_NOT_INITIALIZED,
-        IN_FLIGHT, LIVE_HANDLES, LIVE_SCOPES, ON_INIT_THREAD, SHARDS,
+        HandleToken, HandleTokenRelease, HandleTokens, InFlight, Shard, COUNTED_HERE,
+        FERROMPI_ERR_NOT_INITIALIZED, IN_FLIGHT, LIVE_HANDLES, LIVE_SCOPES, ON_INIT_THREAD, SHARDS,
     };
     #[cfg(debug_assertions)]
     use super::{release_in_call_flag, take_in_call_flag, CallFlag};
@@ -1160,5 +1206,30 @@ mod tests {
         assert_eq!(UNDER_TEST.0.load(Ordering::SeqCst), 1);
         drop(token);
         assert_eq!(UNDER_TEST.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn handle_token_release_subtracts_once_per_shard_run() {
+        static FIRST: Shard = Shard(AtomicUsize::new(0));
+        static SECOND: Shard = Shard(AtomicUsize::new(0));
+        let counts = || {
+            (
+                FIRST.0.load(Ordering::SeqCst),
+                SECOND.0.load(Ordering::SeqCst),
+            )
+        };
+
+        FIRST.0.fetch_add(3, Ordering::SeqCst);
+        SECOND.0.fetch_add(1, Ordering::SeqCst);
+        let release = HandleTokenRelease::new();
+        release.put(HandleToken(&FIRST));
+        release.put(HandleToken(&FIRST));
+        assert_eq!(counts(), (3, 1));
+        release.put(HandleToken(&SECOND));
+        assert_eq!(counts(), (1, 1));
+        release.put(HandleToken(&FIRST));
+        assert_eq!(counts(), (1, 0));
+        drop(release);
+        assert_eq!(counts(), (0, 0));
     }
 }
