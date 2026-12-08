@@ -108,10 +108,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the MPI standard allows. A user op's closure is dropped when its last
   `UserOp` or request is dropped, also after finalize. Active persistent
   requests and unreceived matched messages still make `Mpi` skip
-  `MPI_Finalize`. MPICH 4.2.3's `MPI_Finalize` frees an inactive persistent
-  request it finds and prints a line for each one:
-  `MPICH: freeing inactive persistent request … on communicator ….` Dropping
-  the persistent requests before `Mpi` avoids it.
+  `MPI_Finalize`, as do, as before, a live window (`rma`) and an open `scope`
+  on the dropping thread. MPICH 4.2.3's `MPI_Finalize` frees each inactive
+  persistent request still on `MPI_COMM_WORLD` or `MPI_COMM_SELF` and prints a
+  line for each one:
+  `MPICH: freeing inactive persistent request … on communicator ….` It
+  reports no request on another communicator. Dropping the persistent requests
+  before `Mpi` avoids the line.
 - **A user-op `CollectiveOp`'s `Debug` prints `OpRegistration { slot: N, .. }`**
   instead of `OpRegistration { slot: N }`: the registration now also holds the
   `MPI_Op`, which `Debug` leaves out.

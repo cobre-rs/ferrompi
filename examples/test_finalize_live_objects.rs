@@ -11,9 +11,10 @@
 //!   when it is dropped;
 //! - an idle `send_init`, never started;
 //! - when the library has persistent collectives, an idle `allreduce_init` with
-//!   `ReduceOp::Sum`, never started. Without them, `allreduce_init` returns
-//!   `Error::NotSupported`; the example then prints that it omitted the request
-//!   and goes on with five objects.
+//!   `ReduceOp::Sum`, never started. On a library without them (Open MPI 4.1),
+//!   `allreduce_init` returns `Error::NotSupported`; the example then prints that
+//!   it omitted the request and goes on with five objects. Any other error fails
+//!   the example, as does `NotSupported` where the library has them.
 //!
 //! None of them is started, because an active persistent request makes the drop
 //! skip `MPI_Finalize`.
@@ -27,10 +28,11 @@
 //! whose allreduce is refused too. The checks are rank-local:
 //! - the drop left the user op's closure alive, because `op` is still held;
 //! - the requests, the datatype, the group and the duplicate are dropped. None of
-//!   them is expected to make an MPI call, which would be invalid after
-//!   `MPI_Finalize`; the example does not check that itself;
+//!   them may make an MPI call; MPI itself is the oracle: a call that reaches MPI
+//!   after `MPI_Finalize` aborts the process on MPICH and Open MPI, which fails
+//!   the run;
 //! - dropping `op` drops its closure, which the captured value reports. This is
-//!   the only effect of a late drop that the example can observe.
+//!   the only effect of a late drop that the example reads itself.
 //!
 //! A failed check prints `FAIL:` and exits with status 2, which the runner reports
 //! as a failure.
@@ -84,7 +86,9 @@ fn main() {
         .expect("send_init failed");
     let coll = match world.allreduce_init(vec![1.0f64; 2], vec![0.0f64; 2], ReduceOp::Sum) {
         Ok(request) => Some(request),
-        Err(Error::NotSupported(_)) => {
+        Err(Error::NotSupported(op))
+            if op == "allreduce_init" && !common::has_mpi4_collectives() =>
+        {
             println!("persistent collective: not supported by this MPI, omitted");
             None
         }
