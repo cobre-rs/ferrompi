@@ -181,7 +181,9 @@ it because MPI was never started:</p>
     #[cfg_attr(miri, ignore = "calls the C layer")]
     fn create_from_group_checks_the_length_of_the_tag() {
         let mpi = stub_mpi();
-        let g = group::Group { handle: 0 };
+        let g = group::Group {
+            handle: crate::ffi::NULL_HANDLE,
+        };
         // …
         let result = mpi.create_from_group(&amp;g, &amp;"t".repeat(longest));
         assert!(
@@ -194,7 +196,12 @@ it because MPI was never started:</p>
             "a tag of {longest} bytes passes the length check"
         );
         // …
+        std::mem::forget(g);
     }</code></pre>
+
+<p>The <code>Group</code> is a stub as well. Its handle is the null handle, and the
+test forgets it, because dropping a <code>Group</code> passes through the
+lifecycle guard and calls into MPI.</p>
 
 <p>Such a test depends on a fact about its process rather than about the code
 under test: MPI must never have been started in it. Several of the unit
@@ -203,7 +210,7 @@ tests need that fact, and one test needs the opposite.</p>
 <h2 id="the-singleton">The one test that starts MPI</h2>
 
 <p>Some checks need a crate-private item and a running MPI at once, such as
-handing the C layer a group handle past the end of its table. They all go in
+handing the C layer a count above <code>INT_MAX</code>. They all go in
 one test:</p>
 
 <pre data-lang="rust" data-source="src/lib.rs"><code>    /// The one test that initializes MPI. Other tests of this binary need a

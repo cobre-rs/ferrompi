@@ -132,7 +132,7 @@ check flagged h 's/^int ferrompi_barrier\(int64_t comm\);/int ferrompi_barrier(s
   'ferrompi_barrier: cannot read its types'
 check flagged h 's/^int ferrompi_barrier\(int64_t comm\);/int ferrompi_barrier(int (*cb)(int));/' \
   'ferrompi_barrier: cannot read this declaration'
-check clean h 's/^(int ferrompi_group_incl\(int32_t group_handle, int32_t n, )const int32_t\* ranks/\1int32_t const* ranks/' \
+check clean h 's/^(int ferrompi_group_incl\(int64_t group_handle, int32_t n, )const int32_t\* ranks/\1int32_t const* ranks/' \
   'OK: '
 check clean h 's/^int ferrompi_barrier\(int64_t comm\);/int ferrompi_barrier(int64_t \/* handle *\/ comm);/' \
   'OK: '

@@ -810,7 +810,6 @@ MPI_Error_class
 MPI_Error_string
 MPI_Finalize
 MPI_Finalized
-MPI_Group_free
 MPI_Init_thread
 MPI_Op_free</code></pre>
 
@@ -819,8 +818,8 @@ sends two billion elements: <code>ferrompi_allreduce</code> names it, so the
 program needs it, and a library without it would fail to load the program.
 Built against a library older than MPI 4.0, the <code>#if</code> leaves the
 name out. The free functions come from the drops of a communicator and an
-operation, and from finalize, which frees the groups and operations left in
-the C layer’s tables.</p>
+operation, and from finalize, which frees the operations left in the C
+layer’s table.</p>
 
 <h2 id="what-the-layers-cost">What the layers cost</h2>
 
@@ -883,25 +882,22 @@ few statics:</p>
     <tr><td><code>REGISTRY</code></td><td><code>src/op.rs</code></td><td>the closures of user-defined operations, by slot</td></tr>
     <tr><td><code>LIVE_WINDOWS</code></td><td><code>src/window.rs</code></td><td>the number of windows alive, which keeps finalize from running under one</td></tr>
     <tr><td><code>WORLD</code></td><td><code>src/comm/mod.rs</code></td><td>the handle of <code>MPI_COMM_WORLD</code>, written once at init: a drop of a communicator that holds it makes no call</td></tr>
-    <tr><td><code>win_table</code>, <code>group_table</code>, <code>op_table</code></td><td><code>csrc/ferrompi.c</code></td><td>MPI’s own handles, by the index Rust holds</td></tr>
+    <tr><td><code>win_table</code>, <code>op_table</code></td><td><code>csrc/ferrompi.c</code></td><td>MPI’s own handles, by the index Rust holds</td></tr>
   </tbody>
 </table>
 </div>
 
 <p>Each C table has a fixed size, set in the source:</p>
 
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>// Maximum number of concurrent MPI_Group objects
-#define MAX_GROUPS 64
-
-// Maximum number of concurrent RMA windows
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>// Maximum number of concurrent RMA windows
 #define MAX_WINDOWS 256
 /* ... */
 // Maximum number of concurrent user-defined MPI_Op objects
 #define MAX_OPS 16</code></pre>
 
 <p>A program that holds more of one kind at once gets
-<code>Error::ResourceExhausted</code>. A communicator is not held in a table, so
-no number of them does. The architecture guide’s
+<code>Error::ResourceExhausted</code>. A communicator and a group are not held
+in a table, so no number of them does. The architecture guide’s
 <a href="../ferrompi/doc/architecture/index.html#handle-tables">handle
 tables</a> section describes how slots are claimed and freed, and
 <a href="10-the-c-shim.html#threads">chapter 10</a> shows how threads share

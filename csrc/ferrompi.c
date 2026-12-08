@@ -26,9 +26,9 @@
  * ============================================================ */
 
 // A handle that crosses to Rust by value (a matched message, a committed
-// derived datatype, a request, a communicator) travels in an int64_t: an
-// integer handle in MPICH, a pointer in Open MPI and in the MPI 5.0 ABI. The
-// int64_t is zero-filled before the handle is copied in, and the
+// derived datatype, a request, a communicator, a group) travels in an
+// int64_t: an integer handle in MPICH, a pointer in Open MPI and in the MPI
+// 5.0 ABI. The int64_t is zero-filled before the handle is copied in, and the
 // _Static_assert stops the build against a library whose handle is larger.
 #define FERROMPI_BY_VALUE(T, name)                                        \
     _Static_assert(sizeof(T) <= sizeof(int64_t),                          \
@@ -48,6 +48,7 @@ FERROMPI_BY_VALUE(MPI_Message, message)
 FERROMPI_BY_VALUE(MPI_Datatype, datatype)
 FERROMPI_BY_VALUE(MPI_Request, request)
 FERROMPI_BY_VALUE(MPI_Comm, comm)
+FERROMPI_BY_VALUE(MPI_Group, group)
 
 // MPI_REQUEST_NULL crosses as FERROMPI_HANDLE_NULL, the one null handle of the
 // FFI. A posting shim never returns it: only completion write-back does.
@@ -76,6 +77,16 @@ static inline int64_t comm_out(MPI_Comm c) {
     return c == MPI_COMM_NULL ? FERROMPI_HANDLE_NULL : comm_to_i64(c);
 }
 
+// MPI_GROUP_NULL crosses as FERROMPI_HANDLE_NULL. MPI_GROUP_EMPTY, the
+// predefined empty group, crosses as its own value, like any other group.
+static inline MPI_Group group_in(int64_t v) {
+    return v == FERROMPI_HANDLE_NULL ? MPI_GROUP_NULL : group_from_i64(v);
+}
+
+static inline int64_t group_out(MPI_Group g) {
+    return g == MPI_GROUP_NULL ? FERROMPI_HANDLE_NULL : group_to_i64(g);
+}
+
 /* ============================================================
  * Internal State and Handle Management
  * ============================================================ */
@@ -99,9 +110,6 @@ static inline int64_t comm_out(MPI_Comm c) {
 #define FERROMPI_HAVE_MPI4_COLLECTIVES 1
 #endif
 
-// Maximum number of concurrent MPI_Group objects
-#define MAX_GROUPS 64
-
 // Maximum number of concurrent RMA windows
 #define MAX_WINDOWS 256
 
@@ -109,18 +117,11 @@ static inline int64_t comm_out(MPI_Comm c) {
 // win_used uses C11 atomics to eliminate data races under MPI_THREAD_MULTIPLE.
 // alloc_win uses a CAS loop; free_win uses atomic_store (release); readers use
 // atomic_load (acquire).  See docs/adr/0002-handle-tables.md for the full
-// rationale.  (The small fixed tables — windows, ops, groups — use the dense
+// rationale.  (The small fixed tables — windows and ops — use the dense
 // per-slot used-flag scan.)
 static MPI_Win win_table[MAX_WINDOWS];
 static atomic_int win_used[MAX_WINDOWS];  // 1 if slot is in use
 static atomic_int next_win_hint;
-
-// Group table. Handle 0 stands for MPI_GROUP_EMPTY and has no slot of its
-// own to free; no slot holds MPI_GROUP_EMPTY (store_group).
-// group_used uses C11 atomics for the same reason as win_used above.
-static MPI_Group group_table[MAX_GROUPS];
-static atomic_int group_used[MAX_GROUPS];  // 1 if slot is in use
-static atomic_int next_group_hint;
 
 // Serialises the MPI group calls that can write an object two threads share.
 // MPICH 4.2 builds a group's ordered member list on first use, inside
@@ -198,11 +199,6 @@ static void init_tables(void) {
         atomic_init(&win_used[i], 0);
     }
     atomic_init(&next_win_hint, 0);
-    for (int i = 0; i < MAX_GROUPS; i++) {
-        group_table[i] = MPI_GROUP_NULL;
-        atomic_init(&group_used[i], 0);
-    }
-    atomic_init(&next_group_hint, 0);
     for (int i = 0; i < MAX_OPS; i++) {
         atomic_init(&op_table[i], MPI_OP_NULL);
         atomic_init(&op_used[i], 0);
@@ -304,80 +300,6 @@ static void free_win(int32_t handle) {
     if (handle >= 0 && handle < MAX_WINDOWS) {
         win_table[handle] = MPI_WIN_NULL;
         atomic_store_explicit(&win_used[handle], 0, memory_order_release);
-    }
-}
-
-// Allocate a group handle (thread-safe via C11 CAS, mirrors alloc_win).
-// Handle 0 stands for MPI_GROUP_EMPTY and has no slot (see store_group); the
-// index below is always in 1..MAX_GROUPS-1, so it is never returned. The scan
-// starts after the slot taken last (the hint) and wraps from MAX_GROUPS-1 to 1.
-static int32_t alloc_group(MPI_Group group) {
-    int hint = atomic_load_explicit(&next_group_hint, memory_order_relaxed);
-    for (int i = 0; i < MAX_GROUPS - 1; i++) {
-        int idx = (hint + i) % (MAX_GROUPS - 1) + 1;  // slots 1..MAX_GROUPS-1
-        int expected = 0;
-        if (atomic_compare_exchange_strong_explicit(
-                &group_used[idx], &expected, 1,
-                memory_order_acq_rel, memory_order_relaxed)) {
-            group_table[idx] = group;
-            atomic_store_explicit(&next_group_hint,
-                idx % (MAX_GROUPS - 1), memory_order_relaxed);
-            return (int32_t)idx;
-        }
-    }
-    return -1;  // No space
-}
-
-/* Get MPI_Group from handle (thread-safe: acquire load).
- *
- * Sentinel contract (depended on by all callers in this file):
- *   handle == 0                → MPI_GROUP_EMPTY (the reserved handle)
- *   handle out of range        → MPI_GROUP_NULL  (invalid handle error)
- *   handle in range, unused    → MPI_GROUP_NULL  (handle was freed)
- *   handle in range, used      → group_table[handle]
- *
- * The MPI_GROUP_NULL sentinel pairs with the
- *   `if (g == MPI_GROUP_NULL) return MPI_ERR_ARG;`
- * guards at ferrompi_comm_create, ferrompi_comm_create_group,
- * ferrompi_comm_create_from_group, and the group-operation shims.
- * Callers without that guard (group_incl, group_excl, group_size,
- * group_rank) correctly defer to MPI's own MPI_ERR_GROUP for invalid
- * handles. */
-static MPI_Group get_group(int32_t handle) {
-    if (handle == 0) {
-        return MPI_GROUP_EMPTY;
-    }
-    if (handle < 0 || handle >= MAX_GROUPS) {
-        return MPI_GROUP_NULL;
-    }
-    if (!atomic_load_explicit(&group_used[handle], memory_order_acquire)) {
-        return MPI_GROUP_NULL;
-    }
-    return group_table[handle];
-}
-
-/* Hand a group that MPI returned to Rust: handle 0 for MPI_GROUP_EMPTY, a
- * predefined object that the user must not free (MPI-4.1 2.5.1), otherwise a
- * table slot. With the table full, frees the group and returns
- * FERROMPI_ERR_GROUPS_FULL. */
-static int store_group(MPI_Group group, int32_t* out_h) {
-    if (group == MPI_GROUP_EMPTY) {
-        *out_h = 0;
-        return MPI_SUCCESS;
-    }
-    *out_h = alloc_group(group);
-    if (*out_h < 0) {
-        MPI_Group_free(&group);
-        return FERROMPI_ERR_GROUPS_FULL;
-    }
-    return MPI_SUCCESS;
-}
-
-// Free a group handle (thread-safe: release store; does NOT call MPI_Group_free).
-static void free_group(int32_t handle) {
-    if (handle > 0 && handle < MAX_GROUPS) {
-        group_table[handle] = MPI_GROUP_NULL;
-        atomic_store_explicit(&group_used[handle], 0, memory_order_release);
     }
 }
 
@@ -545,14 +467,6 @@ int ferrompi_finalize(void) {
         }
     }
 
-    // Clean up any remaining group objects (slot 0 is never allocated)
-    for (int i = 1; i < MAX_GROUPS; i++) {
-        if (atomic_load_explicit(&group_used[i], memory_order_acquire)) {
-            MPI_Group_free(&group_table[i]);
-        }
-        atomic_store_explicit(&group_used[i], 0, memory_order_release);
-    }
-
     // No window slot is occupied here: Mpi skips MPI_Finalize while any window
     // is alive, and every occupied slot belongs to a window still counted.
 
@@ -669,10 +583,10 @@ static int check_group_in_comm(MPI_Comm comm, MPI_Group group) {
 }
 
 int ferrompi_comm_create(int64_t comm_h,
-                         int32_t group_h,
+                         int64_t group_h,
                          ferrompi_comm_info* out) {
     MPI_Comm parent = comm_in(comm_h);
-    MPI_Group g = get_group(group_h);
+    MPI_Group g = group_in(group_h);
     if (parent == MPI_COMM_NULL || g == MPI_GROUP_NULL) return MPI_ERR_ARG;
     int in_ret = check_group_in_comm(parent, g);
     if (in_ret != MPI_SUCCESS) return in_ret;
@@ -696,11 +610,11 @@ static int check_tag_bound(int32_t tag) {
 }
 
 int ferrompi_comm_create_group(int64_t comm_h,
-                               int32_t group_h,
+                               int64_t group_h,
                                int32_t tag,
                                ferrompi_comm_info* out) {
     MPI_Comm parent = comm_in(comm_h);
-    MPI_Group g = get_group(group_h);
+    MPI_Group g = group_in(group_h);
     if (parent == MPI_COMM_NULL || g == MPI_GROUP_NULL) return MPI_ERR_ARG;
     int in_ret = check_group_in_comm(parent, g);
     if (in_ret != MPI_SUCCESS) return in_ret;
@@ -741,11 +655,11 @@ static int order_group_for_world(MPI_Group group) {
 }
 #endif
 
-int ferrompi_comm_create_from_group(int32_t group_h,
+int ferrompi_comm_create_from_group(int64_t group_h,
                                     const char* stringtag,
                                     ferrompi_comm_info* out) {
 #ifdef FERROMPI_HAVE_MPI4_COLLECTIVES
-    MPI_Group g = get_group(group_h);
+    MPI_Group g = group_in(group_h);
     if (g == MPI_GROUP_NULL) return MPI_ERR_ARG;
     int group_rank;
     int rank_ret = MPI_Group_rank(g, &group_rank);
@@ -2828,57 +2742,55 @@ int ferrompi_reduce_scatter_block_init(const void* sendbuf, void* recvbuf, int64
  * Group Operations
  * ============================================================ */
 
-int ferrompi_comm_group(int64_t comm_handle, int32_t* group_handle) {
+int ferrompi_comm_group(int64_t comm_handle, int64_t* group) {
     MPI_Comm comm = comm_in(comm_handle);
     if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
     MPI_Group g;
     int ret;
     GROUP_CALL(ret, MPI_Comm_group(comm, &g));
     if (ret != MPI_SUCCESS) return ret;
-    return store_group(g, group_handle);
+    *group = group_out(g);
+    return MPI_SUCCESS;
 }
 
-int ferrompi_group_incl(int32_t group_handle, int32_t n, const int32_t* ranks, int32_t* newgroup_handle) {
+int ferrompi_group_incl(int64_t group_handle, int32_t n, const int32_t* ranks, int64_t* newgroup) {
     if (n < 0) {
         return MPI_ERR_ARG;
     }
-    MPI_Group group = get_group(group_handle);
-    MPI_Group newgroup;
+    MPI_Group group = group_in(group_handle);
+    MPI_Group new_grp;
     int ret;
-    GROUP_CALL(ret, MPI_Group_incl(group, (int)n, (const int*)ranks, &newgroup));
+    GROUP_CALL(ret, MPI_Group_incl(group, (int)n, (const int*)ranks, &new_grp));
     if (ret != MPI_SUCCESS) return ret;
-    return store_group(newgroup, newgroup_handle);
+    *newgroup = group_out(new_grp);
+    return MPI_SUCCESS;
 }
 
-int ferrompi_group_excl(int32_t group_handle, int32_t n, const int32_t* ranks, int32_t* newgroup_handle) {
+int ferrompi_group_excl(int64_t group_handle, int32_t n, const int32_t* ranks, int64_t* newgroup) {
     if (n < 0) {
         return MPI_ERR_ARG;
     }
-    MPI_Group group = get_group(group_handle);
-    MPI_Group newgroup;
+    MPI_Group group = group_in(group_handle);
+    MPI_Group new_grp;
     int ret;
-    GROUP_CALL(ret, MPI_Group_excl(group, (int)n, (const int*)ranks, &newgroup));
+    GROUP_CALL(ret, MPI_Group_excl(group, (int)n, (const int*)ranks, &new_grp));
     if (ret != MPI_SUCCESS) return ret;
-    return store_group(newgroup, newgroup_handle);
+    *newgroup = group_out(new_grp);
+    return MPI_SUCCESS;
 }
 
-int ferrompi_group_free(int32_t group_handle) {
-    // Handle 0 is MPI_GROUP_EMPTY, which is never freed.
-    if (group_handle <= 0) {
+// MPI_GROUP_EMPTY is predefined and the user must not free it (MPI-4.1 2.5.1),
+// and MPI_GROUP_NULL is no group: neither reaches MPI_Group_free.
+int ferrompi_group_free(int64_t group_handle) {
+    MPI_Group group = group_in(group_handle);
+    if (group == MPI_GROUP_EMPTY || group == MPI_GROUP_NULL) {
         return MPI_SUCCESS;
     }
-    if (group_handle >= MAX_GROUPS ||
-            !atomic_load_explicit(&group_used[group_handle],
-                                  memory_order_acquire)) {
-        return MPI_SUCCESS;
-    }
-    int ret = MPI_Group_free(&group_table[group_handle]);
-    free_group(group_handle);
-    return ret;
+    return MPI_Group_free(&group);
 }
 
-int ferrompi_group_size(int32_t group_handle, int32_t* size) {
-    MPI_Group group = get_group(group_handle);
+int ferrompi_group_size(int64_t group_handle, int32_t* size) {
+    MPI_Group group = group_in(group_handle);
     int s;
     int ret = MPI_Group_size(group, &s);
     if (ret == MPI_SUCCESS) {
@@ -2887,8 +2799,8 @@ int ferrompi_group_size(int32_t group_handle, int32_t* size) {
     return ret;
 }
 
-int ferrompi_group_rank(int32_t group_handle, int32_t* rank) {
-    MPI_Group group = get_group(group_handle);
+int ferrompi_group_rank(int64_t group_handle, int32_t* rank) {
+    MPI_Group group = group_in(group_handle);
     int r;
     int ret = MPI_Group_rank(group, &r);
     if (ret == MPI_SUCCESS) {
@@ -2898,68 +2810,73 @@ int ferrompi_group_rank(int32_t group_handle, int32_t* rank) {
     return ret;
 }
 
-int ferrompi_group_union(int32_t g1_h, int32_t g2_h, int32_t* out_h) {
-    MPI_Group g1 = get_group(g1_h);
-    MPI_Group g2 = get_group(g2_h);
+int ferrompi_group_union(int64_t g1_h, int64_t g2_h, int64_t* newgroup) {
+    MPI_Group g1 = group_in(g1_h);
+    MPI_Group g2 = group_in(g2_h);
     if (g1 == MPI_GROUP_NULL || g2 == MPI_GROUP_NULL) return MPI_ERR_ARG;
     MPI_Group new_grp;
     int ret;
     GROUP_CALL(ret, MPI_Group_union(g1, g2, &new_grp));
     if (ret != MPI_SUCCESS) return ret;
-    return store_group(new_grp, out_h);
+    *newgroup = group_out(new_grp);
+    return MPI_SUCCESS;
 }
 
-int ferrompi_group_intersection(int32_t g1_h, int32_t g2_h, int32_t* out_h) {
-    MPI_Group g1 = get_group(g1_h);
-    MPI_Group g2 = get_group(g2_h);
+int ferrompi_group_intersection(int64_t g1_h, int64_t g2_h, int64_t* newgroup) {
+    MPI_Group g1 = group_in(g1_h);
+    MPI_Group g2 = group_in(g2_h);
     if (g1 == MPI_GROUP_NULL || g2 == MPI_GROUP_NULL) return MPI_ERR_ARG;
     MPI_Group new_grp;
     int ret;
     GROUP_CALL(ret, MPI_Group_intersection(g1, g2, &new_grp));
     if (ret != MPI_SUCCESS) return ret;
-    return store_group(new_grp, out_h);
+    *newgroup = group_out(new_grp);
+    return MPI_SUCCESS;
 }
 
-int ferrompi_group_difference(int32_t g1_h, int32_t g2_h, int32_t* out_h) {
-    MPI_Group g1 = get_group(g1_h);
-    MPI_Group g2 = get_group(g2_h);
+int ferrompi_group_difference(int64_t g1_h, int64_t g2_h, int64_t* newgroup) {
+    MPI_Group g1 = group_in(g1_h);
+    MPI_Group g2 = group_in(g2_h);
     if (g1 == MPI_GROUP_NULL || g2 == MPI_GROUP_NULL) return MPI_ERR_ARG;
     MPI_Group new_grp;
     int ret;
     GROUP_CALL(ret, MPI_Group_difference(g1, g2, &new_grp));
     if (ret != MPI_SUCCESS) return ret;
-    return store_group(new_grp, out_h);
+    *newgroup = group_out(new_grp);
+    return MPI_SUCCESS;
 }
 
-int ferrompi_group_range_incl(int32_t g_h, int32_t n,
+int ferrompi_group_range_incl(int64_t g_h, int32_t n,
                                const int32_t* ranges_flat,
-                               int32_t* out_h) {
+                               int64_t* newgroup) {
     if (n < 0) return MPI_ERR_ARG;
-    MPI_Group g = get_group(g_h);
+    MPI_Group g = group_in(g_h);
     if (g == MPI_GROUP_NULL) return MPI_ERR_ARG;
     MPI_Group new_grp;
     int ret;
     GROUP_CALL(ret, MPI_Group_range_incl(g, n, (int (*)[3])ranges_flat, &new_grp));
     if (ret != MPI_SUCCESS) return ret;
-    return store_group(new_grp, out_h);
+    *newgroup = group_out(new_grp);
+    return MPI_SUCCESS;
 }
 
-int ferrompi_group_range_excl(int32_t g_h, int32_t n,
+int ferrompi_group_range_excl(int64_t g_h, int32_t n,
                                const int32_t* ranges_flat,
-                               int32_t* out_h) {
+                               int64_t* newgroup) {
     if (n < 0) return MPI_ERR_ARG;
-    MPI_Group g = get_group(g_h);
+    MPI_Group g = group_in(g_h);
     if (g == MPI_GROUP_NULL) return MPI_ERR_ARG;
     MPI_Group new_grp;
     int ret;
     GROUP_CALL(ret, MPI_Group_range_excl(g, n, (int (*)[3])ranges_flat, &new_grp));
     if (ret != MPI_SUCCESS) return ret;
-    return store_group(new_grp, out_h);
+    *newgroup = group_out(new_grp);
+    return MPI_SUCCESS;
 }
 
-int ferrompi_group_compare(int32_t g1_h, int32_t g2_h, int32_t* result) {
-    MPI_Group g1 = get_group(g1_h);
-    MPI_Group g2 = get_group(g2_h);
+int ferrompi_group_compare(int64_t g1_h, int64_t g2_h, int32_t* result) {
+    MPI_Group g1 = group_in(g1_h);
+    MPI_Group g2 = group_in(g2_h);
     if (g1 == MPI_GROUP_NULL || g2 == MPI_GROUP_NULL) return MPI_ERR_ARG;
     int mpi_result;
     int ret;
@@ -2972,12 +2889,12 @@ int ferrompi_group_compare(int32_t g1_h, int32_t g2_h, int32_t* result) {
     return MPI_SUCCESS;
 }
 
-int ferrompi_group_translate_ranks(int32_t g1_h, int32_t n,
+int ferrompi_group_translate_ranks(int64_t g1_h, int32_t n,
                                    const int32_t* ranks1,
-                                   int32_t g2_h, int32_t* ranks2) {
+                                   int64_t g2_h, int32_t* ranks2) {
     if (n < 0) return MPI_ERR_ARG;
-    MPI_Group g1 = get_group(g1_h);
-    MPI_Group g2 = get_group(g2_h);
+    MPI_Group g1 = group_in(g1_h);
+    MPI_Group g2 = group_in(g2_h);
     if (g1 == MPI_GROUP_NULL || g2 == MPI_GROUP_NULL) return MPI_ERR_ARG;
     int ret;
     GROUP_CALL(ret, MPI_Group_translate_ranks(g1, n, ranks1, g2, ranks2));
@@ -3692,29 +3609,30 @@ int ferrompi_win_sync(int32_t win_handle) {
     return MPI_Win_sync(win);
 }
 
-int ferrompi_win_post(int32_t group_handle, int32_t assert_val, int32_t win_handle) {
+int ferrompi_win_post(int64_t group_handle, int32_t assert_val, int32_t win_handle) {
     MPI_Win win = get_win(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
-    MPI_Group group = get_group(group_handle);
+    MPI_Group group = group_in(group_handle);
     if (group == MPI_GROUP_NULL) return MPI_ERR_GROUP;
     return MPI_Win_post(group, assert_val, win);
 }
 
-int ferrompi_win_start(int32_t group_handle, int32_t assert_val, int32_t win_handle) {
+int ferrompi_win_start(int64_t group_handle, int32_t assert_val, int32_t win_handle) {
     MPI_Win win = get_win(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
-    MPI_Group group = get_group(group_handle);
+    MPI_Group group = group_in(group_handle);
     if (group == MPI_GROUP_NULL) return MPI_ERR_GROUP;
     return MPI_Win_start(group, assert_val, win);
 }
 
-int ferrompi_win_get_group(int32_t win_handle, int32_t* group_handle) {
+int ferrompi_win_get_group(int32_t win_handle, int64_t* group) {
     MPI_Win win = get_win(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Group g;
     int ret = MPI_Win_get_group(win, &g);
     if (ret != MPI_SUCCESS) return ret;
-    return store_group(g, group_handle);
+    *group = group_out(g);
+    return MPI_SUCCESS;
 }
 
 int ferrompi_win_complete(int32_t win_handle) {
@@ -4163,7 +4081,7 @@ int ferrompi_irecv_custom(
 /* ============================================================
  * User-Defined Reduction Op — Trampolines and Shims
  *
- * Strategy: per-op static slot table following the group_table pattern
+ * Strategy: per-op static slot table following the window-table pattern
  * from ADR-0002.  MAX_OPS distinct trampoline
  * functions are generated by the FERROMPI_DEFINE_OP_TRAMPOLINE macro
  * so that MPI_Op_create receives a unique function pointer per slot,

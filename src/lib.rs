@@ -659,8 +659,8 @@ impl Mpi {
         }
         let mut new_comm = ffi::FerrompiComm::default();
         // SAFETY: c_tag.as_ptr() is a valid, null-terminated C string that
-        // lives for the duration of this call. group.handle is a valid group
-        // handle obtained from ferrompi_comm_group or a group-constructor shim.
+        // lives for the duration of this call. group.handle is the MPI_Group of
+        // a live Group.
         // &mut new_comm is a pointer to a stack-allocated FerrompiComm.
         let ret = unsafe {
             ffi::ferrompi_comm_create_from_group(group.handle, c_tag.as_ptr(), &mut new_comm)
@@ -1039,7 +1039,7 @@ mod tests {
             | MpiErrorClass::Raw(_) => {}
         };
         let _ = |r: ResourceKind| match r {
-            ResourceKind::Operation | ResourceKind::Window | ResourceKind::Group => {}
+            ResourceKind::Operation | ResourceKind::Window => {}
         };
         let _ = |op: ReduceOp| match op {
             ReduceOp::Sum
@@ -1089,21 +1089,6 @@ mod tests {
         // between their calls, which is valid only in a world of one process.
         assert_eq!(world.size(), 1, "this test needs a world of one process");
 
-        // An out-of-range group handle reaches MPI as MPI_GROUP_NULL.
-        let mut size: i32 = 0;
-        // SAFETY: `size` is a valid out-parameter; handle 999 is past the group table.
-        let ret = unsafe { crate::ffi::ferrompi_group_size(999, &mut size) };
-        assert!(
-            matches!(
-                Error::from_code(ret),
-                Error::Mpi {
-                    class: MpiErrorClass::Group,
-                    ..
-                }
-            ),
-            "group_size(999) returned {ret}"
-        );
-
         // A count above INT_MAX is refused before either array is read.
         let mut handle = crate::ffi::NULL_HANDLE;
         let mut done: u8 = 0;
@@ -1120,26 +1105,6 @@ mod tests {
                 }
             ),
             "waitall(i64::MAX) returned {ret}"
-        );
-
-        // A refused create-from-group call writes nothing: the group handle
-        // is past the table, and where the library lacks
-        // MPI_Comm_create_from_group the shim refuses every call.
-        let mut out = crate::ffi::FerrompiComm {
-            handle: -2,
-            rank: -2,
-            size: -2,
-        };
-        // SAFETY: the tag is a C string and `out` is a valid out-parameter.
-        let ret = unsafe {
-            crate::ffi::ferrompi_comm_create_from_group(999, c"refused".as_ptr(), &mut out)
-        };
-        assert!(
-            ret != 0 && (out.handle, out.rank, out.size) == (-2, -2, -2),
-            "create_from_group(999) returned {ret}, handle {}, rank {}, size {}",
-            out.handle,
-            out.rank,
-            out.size
         );
 
         // Four threads duplicate the world communicator at once: every live
@@ -1198,15 +1163,16 @@ mod tests {
 
     /// Verify that a `stringtag` containing a null byte is rejected before
     /// the FFI call is ever invoked.  We test the null-byte path directly
-    /// by calling the public method on a `Group` stub with handle 0
-    /// (MPI_GROUP_EMPTY); the early-return on bad tag means MPI is never
-    /// touched, so no running MPI environment is needed.
+    /// by calling the public method on a `Group` stub with the null handle;
+    /// the early-return on bad tag means MPI is never touched, so no running
+    /// MPI environment is needed. Dropping a `Group` calls into MPI, so the
+    /// stub is forgotten.
     #[test]
     fn create_from_group_null_byte_in_tag() {
         let mpi = stub_mpi();
-        // Group with handle 0 (MPI_GROUP_EMPTY sentinel) — never dereferenced
-        // because the null-byte check fires first.
-        let g = group::Group { handle: 0 };
+        let g = group::Group {
+            handle: crate::ffi::NULL_HANDLE,
+        };
         let result = mpi.create_from_group(&g, "bad\0tag");
         assert!(
             matches!(
@@ -1218,6 +1184,7 @@ mod tests {
             ),
             "expected Err(InvalidArgument) for a NUL byte in the tag"
         );
+        std::mem::forget(g);
     }
 
     /// The longest `stringtag` the linked library allows passes the length
@@ -1228,7 +1195,9 @@ mod tests {
     #[cfg_attr(miri, ignore = "calls the C layer")]
     fn create_from_group_checks_the_length_of_the_tag() {
         let mpi = stub_mpi();
-        let g = group::Group { handle: 0 };
+        let g = group::Group {
+            handle: crate::ffi::NULL_HANDLE,
+        };
         // SAFETY: the call takes no argument and makes no MPI call.
         let limit = unsafe { crate::ffi::ferrompi_max_stringtag_len() };
         // Without `MPI_Comm_create_from_group` the library defines no limit,
@@ -1264,5 +1233,6 @@ mod tests {
                 longest + 1
             );
         }
+        std::mem::forget(g);
     }
 }

@@ -194,16 +194,16 @@ other functions that create a communicator:</p>
  * has a member that is not in comm_handle.
  */
 int ferrompi_comm_create_group(int64_t comm_handle,
-                               int32_t group_handle,
+                               int64_t group_handle,
                                int32_t tag,
                                ferrompi_comm_info* out);</code></pre>
 
 <p>It keeps the header’s rules
 (<a href="10-the-c-shim.html#the-contract">chapter 10</a>): a communicator
-crosses as an <code>int64_t</code>, and a new one comes back through a pointer
-to a <code>ferrompi_comm_info</code>, which holds its handle, rank and size;
-the other handles are <code>int32_t</code>, and the return value is an MPI
-error code or a negative ferrompi code. The comment says over which processes
+and a group cross as an <code>int64_t</code>, and a new communicator comes back
+through a pointer to a <code>ferrompi_comm_info</code>, which holds its handle,
+rank and size; the tag is an <code>int32_t</code>, and the return value is an
+MPI error code or a negative ferrompi code. The comment says over which processes
 the call is collective, what a process outside the group receives, and which
 ferrompi code it can return. The Rust declaration and the safe method repeat
 those facts, and the header is where a reader of the C layer finds them.</p>
@@ -215,11 +215,11 @@ functions there, once the answer for a process outside the group is left out;
 that comes after it:</p>
 
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_comm_create_group(int64_t comm_h,
-                               int32_t group_h,
+                               int64_t group_h,
                                int32_t tag,
                                ferrompi_comm_info* out) {
     MPI_Comm parent = comm_in(comm_h);
-    MPI_Group g = get_group(group_h);
+    MPI_Group g = group_in(group_h);
     if (parent == MPI_COMM_NULL || g == MPI_GROUP_NULL) return MPI_ERR_ARG;
     int in_ret = check_group_in_comm(parent, g);
     if (in_ret != MPI_SUCCESS) return in_ret;
@@ -231,11 +231,10 @@ that comes after it:</p>
 }</code></pre>
 
 <p>It turns the two handles into MPI objects: <code>comm_in</code> rebuilds the
-<code>MPI_Comm</code> from its <code>int64_t</code> value
-(<a href="10-the-c-shim.html#by-value">chapter 10</a>), and
-<code>get_group</code> looks the group up in its table
-(<a href="10-the-c-shim.html#six-tables">chapter 10</a>). The null
-communicator handle, or a group handle that names no group, returns
+<code>MPI_Comm</code> from its <code>int64_t</code> value, and
+<code>group_in</code> rebuilds the <code>MPI_Group</code> the same way
+(<a href="10-the-c-shim.html#by-value">chapter 10</a>). The null
+communicator handle, or the null group handle, returns
 <code>MPI_ERR_ARG</code>; safe Rust cannot pass one, since a
 <code>Communicator</code> and a <code>Group</code> each own their handle until
 they are dropped. It then checks the group, answers a process outside the
@@ -359,11 +358,12 @@ them: no build step compares the two numbers. A unit test in
 <code>src/error.rs</code> checks that the Rust constant maps to
 <code>Error::InvalidArgument</code>, which runs without MPI
 (<a href="13-testing.html#unit-tests">chapter 13</a>). The C layer’s
-codes run from <code>-7004</code> to <code>-7009</code>, with one gap:
-<code>-7007</code> reported a full info table, removed in 0.7.0.
+codes run from <code>-7004</code> to <code>-7009</code>, with two gaps:
+<code>-7006</code> reported a full group table, removed in 0.8.0, and
+<code>-7007</code> a full info table, removed in 0.7.0.
 <code>-7001</code>, <code>-7002</code> and <code>-7003</code> reported a full
 table of requests, communicators and datatypes, removed in 0.8.0. The header
-marks all four numbers retired, so a new code never reuses them. Those from
+marks all six numbers retired, so a new code never reuses them. Those from
 <code>-7101</code> on are the guard’s, defined in Rust alone, since C never
 returns them.</p>
 
@@ -373,7 +373,7 @@ returns them.</p>
 
 <pre data-lang="rust" data-source="src/ffi.rs"><code>    pub fn ferrompi_comm_create_group(
         comm: int64_t,
-        group: int32_t,
+        group: int64_t,
         tag: int32_t,
         newcomm: *mut FerrompiComm,
     ) -&gt; c_int;</code></pre>
@@ -764,7 +764,7 @@ function then has a stub for older libraries, which returns ferrompi’s code
 for an unsupported call, and Rust maps it to
 <code>Error::NotSupported</code>:</p>
 
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_comm_create_from_group(int32_t group_h,
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_comm_create_from_group(int64_t group_h,
                                     const char* stringtag,
                                     ferrompi_comm_info* out) {
 #ifdef FERROMPI_HAVE_MPI4_COLLECTIVES

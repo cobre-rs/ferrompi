@@ -11,9 +11,9 @@ pub type int32_t = i32;
 pub type int64_t = i64;
 
 /// The FFI's one null handle, `FERROMPI_HANDLE_NULL` in the C header: a request
-/// MPI nulled, the receive datatype of a request that is not a receive, and the
-/// handle of a `FerrompiComm` for `MPI_COMM_NULL`. Compare it only with `==`
-/// and `!=`.
+/// MPI nulled, the receive datatype of a request that is not a receive, the
+/// handle of a `FerrompiComm` for `MPI_COMM_NULL`, and `MPI_GROUP_NULL`. Compare
+/// it only with `==` and `!=`.
 pub const NULL_HANDLE: i64 = -1;
 
 /// Mirror of the C `ferrompi_status`.
@@ -83,7 +83,7 @@ extern "C" {
     pub fn ferrompi_initialized(flag: *mut c_int) -> c_int;
     pub fn ferrompi_finalized(flag: *mut c_int) -> c_int;
     pub fn ferrompi_comm_free(comm: int64_t) -> c_int;
-    pub fn ferrompi_group_free(group_handle: int32_t) -> c_int;
+    pub fn ferrompi_group_free(group_handle: int64_t) -> c_int;
     pub fn ferrompi_request_free(request: int64_t) -> c_int;
     pub fn ferrompi_get_library_version(buf: *mut c_char, len: *mut int32_t) -> c_int;
     pub fn ferrompi_get_version(version: *mut c_char, len: *mut int32_t) -> c_int;
@@ -337,19 +337,19 @@ guarded_extern! {
 
     pub fn ferrompi_comm_create(
         comm: int64_t,
-        group: int32_t,
+        group: int64_t,
         newcomm: *mut FerrompiComm,
     ) -> c_int;
 
     pub fn ferrompi_comm_create_group(
         comm: int64_t,
-        group: int32_t,
+        group: int64_t,
         tag: int32_t,
         newcomm: *mut FerrompiComm,
     ) -> c_int;
 
     pub fn ferrompi_comm_create_from_group(
-        group: int32_t,
+        group: int64_t,
         stringtag: *const c_char,
         newcomm: *mut FerrompiComm,
     ) -> c_int;
@@ -357,69 +357,69 @@ guarded_extern! {
     // ============================================================
     // Group Operations
     // ============================================================
-    pub fn ferrompi_comm_group(comm: int64_t, group_handle: *mut int32_t) -> c_int;
+    pub fn ferrompi_comm_group(comm: int64_t, group: *mut int64_t) -> c_int;
 
     pub fn ferrompi_group_incl(
-        group_handle: int32_t,
+        group_handle: int64_t,
         n: int32_t,
         ranks: *const int32_t,
-        newgroup_handle: *mut int32_t,
+        newgroup: *mut int64_t,
     ) -> c_int;
 
     pub fn ferrompi_group_excl(
-        group_handle: int32_t,
+        group_handle: int64_t,
         n: int32_t,
         ranks: *const int32_t,
-        newgroup_handle: *mut int32_t,
+        newgroup: *mut int64_t,
     ) -> c_int;
 
-    pub fn ferrompi_group_size(group_handle: int32_t, size: *mut int32_t) -> c_int;
+    pub fn ferrompi_group_size(group_handle: int64_t, size: *mut int32_t) -> c_int;
 
-    pub fn ferrompi_group_rank(group_handle: int32_t, rank: *mut int32_t) -> c_int;
+    pub fn ferrompi_group_rank(group_handle: int64_t, rank: *mut int32_t) -> c_int;
 
     pub fn ferrompi_group_union(
-        group1_handle: int32_t,
-        group2_handle: int32_t,
-        newgroup_handle: *mut int32_t,
+        group1_handle: int64_t,
+        group2_handle: int64_t,
+        newgroup: *mut int64_t,
     ) -> c_int;
 
     pub fn ferrompi_group_intersection(
-        group1_handle: int32_t,
-        group2_handle: int32_t,
-        newgroup_handle: *mut int32_t,
+        group1_handle: int64_t,
+        group2_handle: int64_t,
+        newgroup: *mut int64_t,
     ) -> c_int;
 
     pub fn ferrompi_group_difference(
-        group1_handle: int32_t,
-        group2_handle: int32_t,
-        newgroup_handle: *mut int32_t,
+        group1_handle: int64_t,
+        group2_handle: int64_t,
+        newgroup: *mut int64_t,
     ) -> c_int;
 
     pub fn ferrompi_group_range_incl(
-        group_handle: int32_t,
+        group_handle: int64_t,
         n: int32_t,
         ranges_flat: *const int32_t,
-        newgroup_handle: *mut int32_t,
+        newgroup: *mut int64_t,
     ) -> c_int;
 
     pub fn ferrompi_group_range_excl(
-        group_handle: int32_t,
+        group_handle: int64_t,
         n: int32_t,
         ranges_flat: *const int32_t,
-        newgroup_handle: *mut int32_t,
+        newgroup: *mut int64_t,
     ) -> c_int;
 
     pub fn ferrompi_group_compare(
-        group1_handle: int32_t,
-        group2_handle: int32_t,
+        group1_handle: int64_t,
+        group2_handle: int64_t,
         result: *mut int32_t,
     ) -> c_int;
 
     pub fn ferrompi_group_translate_ranks(
-        group1_handle: int32_t,
+        group1_handle: int64_t,
         n: int32_t,
         ranks1: *const int32_t,
-        group2_handle: int32_t,
+        group2_handle: int64_t,
         ranks2: *mut int32_t,
     ) -> c_int;
 
@@ -1162,16 +1162,15 @@ guarded_extern! {
     pub fn ferrompi_win_sync(win: int32_t) -> c_int;
 
     #[cfg(feature = "rma")]
-    pub fn ferrompi_win_post(group: int32_t, assert_val: int32_t, win: int32_t) -> c_int;
+    pub fn ferrompi_win_post(group: int64_t, assert_val: int32_t, win: int32_t) -> c_int;
 
     #[cfg(feature = "rma")]
-    pub fn ferrompi_win_start(group: int32_t, assert_val: int32_t, win: int32_t) -> c_int;
+    pub fn ferrompi_win_start(group: int64_t, assert_val: int32_t, win: int32_t) -> c_int;
 
-    /// Allocate a group-table slot for a duplicate of the group of the
-    /// communicator that created `win`, and write its handle to `*group_handle`.
-    /// The caller owns the slot and frees it with `ferrompi_group_free`.
+    /// Write a duplicate of the group of the communicator that created `win` to
+    /// `*group`. The caller owns it and frees it with `ferrompi_group_free`.
     #[cfg(feature = "rma")]
-    pub fn ferrompi_win_get_group(win: int32_t, group_handle: *mut int32_t) -> c_int;
+    pub fn ferrompi_win_get_group(win: int32_t, group: *mut int64_t) -> c_int;
 
     #[cfg(feature = "rma")]
     pub fn ferrompi_put(

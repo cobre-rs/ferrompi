@@ -1,13 +1,12 @@
 /**
  * ferrompi.h - the C interface between ferrompi's Rust code and MPI. Rust
- * calls only these functions. Messages, datatypes, requests and communicators
- * cross the FFI by value, as an int64_t holding the MPI object itself
- * (FERROMPI_BY_VALUE). Windows, groups and user operations are held in
- * fixed-size C handle tables and cross as integer handles. Every
- * status-returning function returns an MPI error code (MPI_SUCCESS = 0) or one
- * of the negative ferrompi sentinels below. MPI 4.0 operations are compiled only
- * where the library provides them. Fixed-width types are used at the FFI
- * boundary.
+ * calls only these functions. Messages, datatypes, requests, communicators and
+ * groups cross the FFI by value, as an int64_t holding the MPI object itself
+ * (FERROMPI_BY_VALUE). Windows and user operations are held in fixed-size C
+ * handle tables and cross as integer handles. Every status-returning function
+ * returns an MPI error code (MPI_SUCCESS = 0) or one of the negative ferrompi
+ * sentinels below. MPI 4.0 operations are compiled only where the library
+ * provides them. Fixed-width types are used at the FFI boundary.
  */
 
 #ifndef ferrompi_H
@@ -58,7 +57,7 @@ extern "C" {
  * ============================================================ */
 
 /* Internal resource-exhaustion sentinels, returned when a fixed-size handle
- * table is full: the op, window and group tables. Negative so
+ * table is full: the op and window tables. Negative so
  * they never collide with MPI return codes (which are non-negative);
  * src/error.rs maps each to a typed Error::ResourceExhausted.
  * These MUST stay in sync with the mirrored consts in src/error.rs. */
@@ -70,7 +69,8 @@ extern "C" {
  * Do not reuse it. */
 #define FERROMPI_ERR_OPS_FULL        (-7004)
 #define FERROMPI_ERR_WINDOWS_FULL    (-7005)
-#define FERROMPI_ERR_GROUPS_FULL     (-7006)
+/* -7006 is retired: it was the group table's full code, removed in 0.8.0.
+ * Do not reuse it. */
 /* -7007 is retired: it was the info table's sentinel, removed in 0.7.0.
  * Do not reuse it. */
 
@@ -95,11 +95,12 @@ extern "C" {
 #define FERROMPI_ANY_TAG    (-1)
 
 /* The one null handle of the FFI, for every handle that crosses by value (a
- * request, a receive datatype, a communicator). A completion shim writes it
- * back into a request MPI nulled, and takes it for MPI_REQUEST_NULL and, as a
- * receive datatype, for MPI_DATATYPE_NULL. A communicator shim takes it for
- * MPI_COMM_NULL, and a constructor writes it as the handle of the
+ * request, a receive datatype, a communicator, a group). A completion shim
+ * writes it back into a request MPI nulled, and takes it for MPI_REQUEST_NULL
+ * and, as a receive datatype, for MPI_DATATYPE_NULL. A communicator shim takes
+ * it for MPI_COMM_NULL, and a constructor writes it as the handle of the
  * ferrompi_comm_info it fills when MPI gives this process no communicator. A
+ * group shim takes it for MPI_GROUP_NULL, which no group constructor writes. A
  * posting shim never returns it. Compare it only with == and !=. */
 #define FERROMPI_HANDLE_NULL (-1)
 
@@ -180,7 +181,7 @@ int ferrompi_comm_split_type(int64_t comm, int32_t split_type, int32_t key, ferr
  * has a member that is not in comm_handle.
  */
 int ferrompi_comm_create(int64_t comm_handle,
-                         int32_t group_handle,
+                         int64_t group_handle,
                          ferrompi_comm_info* out);
 
 /**
@@ -194,7 +195,7 @@ int ferrompi_comm_create(int64_t comm_handle,
  * has a member that is not in comm_handle.
  */
 int ferrompi_comm_create_group(int64_t comm_handle,
-                               int32_t group_handle,
+                               int64_t group_handle,
                                int32_t tag,
                                ferrompi_comm_info* out);
 
@@ -208,7 +209,7 @@ int ferrompi_comm_create_group(int64_t comm_handle,
  * Returns FERROMPI_ERR_NOT_SUPPORTED when built against a library without
  * MPI_Comm_create_from_group.
  */
-int ferrompi_comm_create_from_group(int32_t group_handle,
+int ferrompi_comm_create_from_group(int64_t group_handle,
                                     const char* stringtag,
                                     ferrompi_comm_info* out);
 
@@ -600,43 +601,49 @@ int ferrompi_reduce_scatter_block_init(const void* sendbuf, void* recvbuf, int64
  * Group Operations
  * ============================================================ */
 
-int ferrompi_comm_group(int64_t comm_handle, int32_t* group_handle);
+/* A group crosses by value: the MPI_Group in an int64_t. A constructor
+ * (ferrompi_comm_group, ferrompi_win_get_group, incl, excl, the set and range
+ * calls) writes its out-parameter only on success. MPI_GROUP_EMPTY, which a
+ * constructor can return, crosses as its own value like any other group. */
+int ferrompi_comm_group(int64_t comm_handle, int64_t* group);
 
-int ferrompi_group_incl(int32_t group_handle, int32_t n, const int32_t* ranks, int32_t* newgroup_handle);
+int ferrompi_group_incl(int64_t group_handle, int32_t n, const int32_t* ranks, int64_t* newgroup);
 
-int ferrompi_group_excl(int32_t group_handle, int32_t n, const int32_t* ranks, int32_t* newgroup_handle);
+int ferrompi_group_excl(int64_t group_handle, int32_t n, const int32_t* ranks, int64_t* newgroup);
 
-int ferrompi_group_free(int32_t group_handle);
+/* Frees a group. MPI_GROUP_EMPTY, which is predefined, and MPI_GROUP_NULL
+ * (FERROMPI_HANDLE_NULL) return MPI_SUCCESS without an MPI call. */
+int ferrompi_group_free(int64_t group_handle);
 
-int ferrompi_group_size(int32_t group_handle, int32_t* size);
+int ferrompi_group_size(int64_t group_handle, int32_t* size);
 
 /** Get the calling process's rank in a group (MPI_Group_rank). Returns MPI_UNDEFINED (-1) if not a member. */
-int ferrompi_group_rank(int32_t group_handle, int32_t* rank);
+int ferrompi_group_rank(int64_t group_handle, int32_t* rank);
 
-int ferrompi_group_union(int32_t group1_handle, int32_t group2_handle, int32_t* newgroup_handle);
+int ferrompi_group_union(int64_t group1_handle, int64_t group2_handle, int64_t* newgroup);
 
-int ferrompi_group_intersection(int32_t group1_handle, int32_t group2_handle, int32_t* newgroup_handle);
+int ferrompi_group_intersection(int64_t group1_handle, int64_t group2_handle, int64_t* newgroup);
 
-int ferrompi_group_difference(int32_t group1_handle, int32_t group2_handle, int32_t* newgroup_handle);
+int ferrompi_group_difference(int64_t group1_handle, int64_t group2_handle, int64_t* newgroup);
 
-int ferrompi_group_range_incl(int32_t group_handle, int32_t n,
+int ferrompi_group_range_incl(int64_t group_handle, int32_t n,
                                const int32_t* ranges_flat,
-                               int32_t* newgroup_handle);
+                               int64_t* newgroup);
 
-int ferrompi_group_range_excl(int32_t group_handle, int32_t n,
+int ferrompi_group_range_excl(int64_t group_handle, int32_t n,
                                const int32_t* ranges_flat,
-                               int32_t* newgroup_handle);
+                               int64_t* newgroup);
 
-int ferrompi_group_compare(int32_t group1_handle, int32_t group2_handle,
+int ferrompi_group_compare(int64_t group1_handle, int64_t group2_handle,
                            int32_t* result);
 
 /**
  * Translate ranks between groups (MPI_Group_translate_ranks). Ranks present in
  * group1 but not group2 are written as -1 (normalised from MPI_UNDEFINED).
  */
-int ferrompi_group_translate_ranks(int32_t group1_handle, int32_t n,
+int ferrompi_group_translate_ranks(int64_t group1_handle, int32_t n,
                                    const int32_t* ranks1,
-                                   int32_t group2_handle,
+                                   int64_t group2_handle,
                                    int32_t* ranks2);
 
 /* ============================================================
@@ -771,12 +778,12 @@ int ferrompi_win_flush_local_all(int32_t win);
 
 int ferrompi_win_sync(int32_t win);
 
-int ferrompi_win_post(int32_t group, int32_t assert_val, int32_t win);
+int ferrompi_win_post(int64_t group, int32_t assert_val, int32_t win);
 
-int ferrompi_win_start(int32_t group, int32_t assert_val, int32_t win);
+int ferrompi_win_start(int64_t group, int32_t assert_val, int32_t win);
 
-/* Allocates a group-table slot for a duplicate of the group of the communicator that created the window and writes its handle to *group_handle; the caller frees it with ferrompi_group_free. Returns FERROMPI_ERR_GROUPS_FULL when the table is full. */
-int ferrompi_win_get_group(int32_t win, int32_t* group_handle);
+/* Writes a duplicate of the group of the communicator that created the window to *group; the caller frees it with ferrompi_group_free. */
+int ferrompi_win_get_group(int32_t win, int64_t* group);
 
 int ferrompi_win_complete(int32_t win);
 

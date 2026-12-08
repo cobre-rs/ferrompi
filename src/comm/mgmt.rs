@@ -64,8 +64,7 @@ impl Communicator {
     ///
     /// # Errors
     ///
-    /// Returns an error if the underlying `MPI_Comm_group` call fails or if
-    /// the C-side group table is full.
+    /// Returns an error if the underlying `MPI_Comm_group` call fails.
     ///
     /// # Example
     ///
@@ -78,7 +77,7 @@ impl Communicator {
     /// assert_eq!(g.size().unwrap(), world.size());
     /// ```
     pub fn group(&self) -> Result<Group> {
-        let mut group_handle: i32 = 0;
+        let mut group_handle: i64 = ffi::NULL_HANDLE;
         // SAFETY: self.handle is owned by this Communicator; group_handle is an exclusive output.
         let ret = unsafe { ffi::ferrompi_comm_group(self.handle, &mut group_handle) };
         Error::check_with_op(ret, "comm_group")?;

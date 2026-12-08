@@ -1021,10 +1021,9 @@ finalize. Then
 </div>
 
 <p>Those are all the cases in which <code>MPI_Finalize</code> is skipped. A
-group still alive is not one of them: the C layer’s finalize frees it, and its
-own drop later makes no MPI call. Nor is a communicator or a datatype still
-alive: it is in no table, so finalize leaves it, and its own drop makes no
-MPI call. Each skip writes
+communicator, a group or a datatype still alive is not one of them: it is in no
+table, so finalize leaves it, and its own drop makes no MPI call. Each skip
+writes
 one line, in a single write so that lines from several ranks cannot
 interleave, and the state stays <code>Finalizing</code> until the process
 exits. Together these give the run-time half of the model: a handle that

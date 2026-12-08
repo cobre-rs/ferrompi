@@ -27,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   returns `Error::ResourceExhausted` for a full table, and
   `ResourceKind::Communicator` is removed. Migration: delete any match arm that
   names `ResourceKind::Communicator`.
+- **Groups are no longer held in a 63-slot table.** A group is the
+  `MPI_Group` the library returned, passed by value, so no group constructor
+  returns `Error::ResourceExhausted` for a full table, and
+  `ResourceKind::Group` is removed. Migration: delete any match arm that names
+  `ResourceKind::Group`.
 
 ### Added
 
@@ -94,6 +99,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a dropped `Mpi` skipped `MPI_Finalize`, when MPI is still initialized.
 - **`CustomDatatype`'s `Debug` prints `extent`, `true_lb` and `true_extent`**
   and no longer prints the handle.
+- **Dropping an empty `Group` follows the thread rule of every other `Group`.**
+  The empty group (`MPI_GROUP_EMPTY`) is still never freed, but its drop now
+  passes the lifecycle guard: below `ThreadLevel::Serialized`, dropping it on a
+  thread other than the one that called `Mpi::init` or `Mpi::init_thread`
+  aborts the process, as dropping any other `Group` does.
 
 ### Fixed
 

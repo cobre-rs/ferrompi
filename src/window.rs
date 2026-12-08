@@ -3655,10 +3655,9 @@ impl<T: MpiDatatype> Win<T> {
     /// win.wait_exposure().unwrap();
     /// ```
     pub fn post(&self, group: &Group, assert: WinPscwAssert) -> Result<()> {
-        // SAFETY: `win_handle` is a valid MPI window handle. `group.handle`
-        // returns a valid group handle from the C-layer group table.
-        // `assert.bits()` is either 0 or a combination of MPI_MODE_* constants
-        // returned by the MPI implementation.
+        // SAFETY: `win_handle` is a valid MPI window handle. `group.handle` is
+        // the MPI_Group of a live Group. `assert.bits()` is either 0 or a
+        // combination of MPI_MODE_* constants returned by the MPI implementation.
         let ret = unsafe { ffi::ferrompi_win_post(group.handle, assert.bits(), self.win_handle) };
         // A post that failed may still have opened the epoch (MPI-4.1 §9.4),
         // so the window leaks.
@@ -3695,10 +3694,6 @@ impl<T: MpiDatatype> Win<T> {
     /// - `Error::InvalidArgument` with `arg: "group"` if a member of `group` is
     ///   not a rank of the window's communicator; no MPI call opens the epoch
     ///   and `f` does not run.
-    /// - `Error::ResourceExhausted` with resource
-    ///   [`ResourceKind::Group`](crate::ResourceKind::Group) if the group table
-    ///   has no slot for the window's group, which the translation needs
-    ///   briefly (`f` does not run).
     /// - `Error::Mpi` with `operation: Some("win_get_group")`,
     ///   `Some("group_size")` or `Some("group_translate_ranks")` if translating
     ///   `group` fails (`f` does not run).
@@ -3745,9 +3740,9 @@ impl<T: MpiDatatype> Win<T> {
         f: impl for<'s> FnOnce(&'s ActiveEpoch<'s, 'env, T>) -> Result<R>,
     ) -> Result<R> {
         let access = self.group_access(group)?;
-        // SAFETY: `win_handle` is a valid MPI window handle. `group.handle`
-        // returns a valid group handle from the C-layer group table.
-        // `assert.bits()` is either 0 or a combination of MPI_MODE_* constants.
+        // SAFETY: `win_handle` is a valid MPI window handle. `group.handle` is
+        // the MPI_Group of a live Group. `assert.bits()` is either 0 or a
+        // combination of MPI_MODE_* constants.
         let ret = unsafe { ffi::ferrompi_win_start(group.handle, assert.bits(), self.win_handle) };
         Error::check_with_op(ret, "win_start")?;
         self.run_epoch(
@@ -4053,12 +4048,12 @@ impl<T: MpiDatatype> Win<T> {
     /// window's communicator. A member outside that communicator makes the
     /// group erroneous for `MPI_Win_start` (MPI-4.1 §12.5.2), so it is refused.
     fn group_access(&self, group: &Group) -> Result<Access> {
-        let mut win_group = -1;
+        let mut win_group = ffi::NULL_HANDLE;
         // SAFETY: `win_handle` is a valid MPI window handle, and `win_group` is
         // a valid out-parameter.
         let ret = unsafe { ffi::ferrompi_win_get_group(self.win_handle, &mut win_group) };
         Error::check_with_op(ret, "win_get_group")?;
-        // The window's group owns the slot the call allocated, and frees it.
+        // The Group owns the duplicate the call made, and frees it.
         let win_group = Group { handle: win_group };
         let members: Vec<i32> = (0..group.size()?).collect();
         let mut access = vec![false; self.words.len()];

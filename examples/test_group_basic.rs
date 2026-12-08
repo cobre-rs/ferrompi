@@ -1,8 +1,8 @@
 //! Integration test for MPI Group operations.
 //!
 //! Exercises `Communicator::group`, `Group::size`, `Group::rank`,
-//! `Group::include`, and `Group::exclude`, and checks that an empty group
-//! takes no slot of the group table. All assertions are guarded by
+//! `Group::include`, and `Group::exclude`, and checks that the empty group is
+//! never freed. All assertions are guarded by
 //! a sentinel allreduce(Min) before any `process::exit` so that no rank
 //! exits while others are still inside MPI collective calls.
 //!
@@ -191,9 +191,9 @@ fn main() {
     }
 
     // ========================================================================
-    // Test 6: an empty group takes no slot of the group table.
-    //   The table has 63 slots. 64 empty results of each of the seven calls
-    //   that can return one are held at once, and a group with a member can
+    // Test 6: the empty group is never freed.
+    //   448 empty results (64 of each of the seven calls that can return one)
+    //   are held at once and dropped, and empty and one-member groups can
     //   still be made.
     // ========================================================================
     {
@@ -219,18 +219,23 @@ fn main() {
         let all_empty = held
             .iter()
             .all(|group| group.as_ref().is_ok_and(|g| g.size().ok() == Some(0)));
-        let still_room = world_group
+        let held_count = held.len();
+        drop(held);
+        let empty_after = world_group
+            .include(&[])
+            .is_ok_and(|g| g.size().ok() == Some(0));
+        let one_after = world_group
             .include(&[0])
             .is_ok_and(|g| g.size().ok() == Some(1));
-        if !(all_empty && still_room) {
+        if !(all_empty && empty_after && one_after) {
             eprintln!(
-                "rank {rank}: FAIL Test 6: all empty = {all_empty}, room for one more = {still_room}"
+                "rank {rank}: FAIL Test 6: all empty = {all_empty}, empty group after the drop = {empty_after}, one-member group after the drop = {one_after}"
             );
             local_ok = false;
         }
         common::check(&world, local_ok, "test_group_basic: Tests 5 and 6");
         if rank == 0 {
-            println!("PASS: Test 6 — {} empty groups held at once", held.len());
+            println!("PASS: Test 6 — {held_count} empty groups held at once and dropped");
         }
     }
 }

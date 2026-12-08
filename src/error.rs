@@ -21,7 +21,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 // not reuse it.
 const FERROMPI_ERR_OPS_FULL: i32 = -7004;
 const FERROMPI_ERR_WINDOWS_FULL: i32 = -7005;
-const FERROMPI_ERR_GROUPS_FULL: i32 = -7006;
+// -7006 is retired: it was the group table's full code, removed in 0.8.0. Do
+// not reuse it.
 // -7007 is retired: it was the info table's sentinel, removed in 0.7.0. Do
 // not reuse it.
 
@@ -64,9 +65,6 @@ pub enum ResourceKind {
     /// RMA window table.
     #[error("window")]
     Window,
-    /// Group table.
-    #[error("group")]
-    Group,
 }
 
 impl ResourceKind {
@@ -76,7 +74,6 @@ impl ResourceKind {
         match code {
             FERROMPI_ERR_OPS_FULL => Some(ResourceKind::Operation),
             FERROMPI_ERR_WINDOWS_FULL => Some(ResourceKind::Window),
-            FERROMPI_ERR_GROUPS_FULL => Some(ResourceKind::Group),
             _ => None,
         }
     }
@@ -390,7 +387,7 @@ pub enum Error {
     NotSupported(String),
 
     /// An internal ferrompi handle table is full (too many concurrently live
-    /// operations / windows / groups).
+    /// operations / windows).
     ///
     /// Distinct from a genuine MPI fault ([`Error::Mpi`] with class
     /// `ERR_OTHER`) so a long-running caller can recognize an internal cap,
@@ -700,7 +697,6 @@ mod tests {
         let cases = [
             (-7004, ResourceKind::Operation),
             (-7005, ResourceKind::Window),
-            (-7006, ResourceKind::Group),
         ];
         for (code, expected) in cases {
             match Error::from_code(code) {
@@ -766,9 +762,9 @@ mod tests {
     fn from_code_with_op_preserves_resource_exhaustion() {
         // The operation name is dropped (ResourceExhausted carries no operation
         // field) but the resource must survive the with_op delegation.
-        match Error::from_code_with_op(-7006, "group_incl") {
+        match Error::from_code_with_op(-7004, "op_create") {
             Error::ResourceExhausted { resource } => {
-                assert_eq!(resource, ResourceKind::Group);
+                assert_eq!(resource, ResourceKind::Operation);
             }
             other => panic!("expected ResourceExhausted, got {other:?}"),
         }

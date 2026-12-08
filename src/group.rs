@@ -1,6 +1,6 @@
 //! MPI Group handle for rank-set operations.
 //!
-//! [`Group`] wraps an `MPI_Group` handle via the C-side group table and
+//! [`Group`] wraps an `MPI_Group` handle, which crosses the C shim by value, and
 //! provides methods for querying group size and rank. Use
 //! [`Communicator::group`](crate::Communicator::group) to obtain a `Group`
 //! from an existing communicator, then call [`include`](Group::include) or
@@ -96,9 +96,14 @@ pub struct RankRange {
 /// An MPI group handle.
 ///
 /// This type wraps an `MPI_Group` handle with RAII semantics: the underlying
-/// MPI group object is freed automatically when the `Group` is dropped,
-/// unless it is the empty group: that is MPI's predefined `MPI_GROUP_EMPTY`,
-/// which is never freed.
+/// MPI group object is freed automatically when the `Group` is dropped. The
+/// empty group is MPI's predefined `MPI_GROUP_EMPTY`: nobody frees it, because
+/// the C shim refuses to.
+///
+/// Dropping a `Group`, the empty one included, goes through the same lifecycle
+/// guard as any other MPI call: below `ThreadLevel::Serialized`, dropping it on
+/// a thread other than the one that called `Mpi::init` or `Mpi::init_thread`
+/// aborts the process.
 ///
 /// Obtain a `Group` from a communicator via
 /// [`Communicator::group`](crate::Communicator::group), then use
@@ -110,10 +115,11 @@ pub struct RankRange {
 /// [`rank`](Self::rank) returns `None` when the calling process is not a
 /// member of the group.
 pub struct Group {
-    pub(crate) handle: i32,
+    pub(crate) handle: i64,
 }
 
-// SAFETY: Group handles are integer indices into a C-side table. Every
+// SAFETY: A Group is an `MPI_Group` handle held by value; it points at no Rust
+// memory, so moving it to another thread moves no Rust data. Every
 // MPI call on a Group goes through the lifecycle guard (`rt::enter`, and
 // `rt::drop_guard` in Drop), which enforces the requested ThreadLevel as
 // described on Communicator's Send impl in src/comm/mod.rs.
@@ -145,7 +151,7 @@ impl Group {
     /// ```
     pub fn size(&self) -> Result<i32> {
         let mut size: i32 = 0;
-        // SAFETY: self.handle is owned by this Group and was allocated by the C-side group table.
+        // SAFETY: self.handle is the MPI_Group (or MPI_GROUP_EMPTY) of this live Group.
         let ret = unsafe { ffi::ferrompi_group_size(self.handle, &mut size) };
         Error::check_with_op(ret, "group_size")?;
         Ok(size)
@@ -171,7 +177,7 @@ impl Group {
     /// ```
     pub fn rank(&self) -> Result<Option<i32>> {
         let mut rank: i32 = 0;
-        // SAFETY: self.handle is owned by this Group and was allocated by the C-side group table.
+        // SAFETY: self.handle is the MPI_Group (or MPI_GROUP_EMPTY) of this live Group.
         let ret = unsafe { ffi::ferrompi_group_rank(self.handle, &mut rank) };
         Error::check_with_op(ret, "group_rank")?;
         Ok(if rank == -1 { None } else { Some(rank) })
@@ -188,8 +194,7 @@ impl Group {
     ///
     /// # Errors
     ///
-    /// Returns an error if any rank in `ranks` is out of range for this group,
-    /// or if the C-side group table is full.
+    /// Returns an error if any rank in `ranks` is out of range for this group.
     ///
     /// # Example
     ///
@@ -202,7 +207,7 @@ impl Group {
     /// assert_eq!(sub.size().unwrap(), 2);
     /// ```
     pub fn include(&self, ranks: &[i32]) -> Result<Group> {
-        let mut new_handle: i32 = 0;
+        let mut new_handle: i64 = ffi::NULL_HANDLE;
         // SAFETY: self.handle is owned; ranks.as_ptr() is valid for ranks.len() elements
         // for the duration of this call.
         let ret = unsafe {
@@ -224,8 +229,7 @@ impl Group {
     ///
     /// # Errors
     ///
-    /// Returns an error if the underlying MPI call fails or the C-side group
-    /// table is full.
+    /// Returns an error if the underlying MPI call fails.
     ///
     /// # Example
     ///
@@ -240,7 +244,7 @@ impl Group {
     /// assert_eq!(g1.union(&g2).unwrap().size().unwrap(), 3);
     /// ```
     pub fn union(&self, other: &Group) -> Result<Group> {
-        let mut h: i32 = -1;
+        let mut h: i64 = ffi::NULL_HANDLE;
         // SAFETY: both self.handle and other.handle are owned by their respective Groups.
         let ret = unsafe { ffi::ferrompi_group_union(self.handle, other.handle, &mut h) };
         Error::check_with_op(ret, "group_union")?;
@@ -253,8 +257,7 @@ impl Group {
     ///
     /// # Errors
     ///
-    /// Returns an error if the underlying MPI call fails or the C-side group
-    /// table is full.
+    /// Returns an error if the underlying MPI call fails.
     ///
     /// # Example
     ///
@@ -269,7 +272,7 @@ impl Group {
     /// assert_eq!(g1.intersection(&g2).unwrap().size().unwrap(), 1);
     /// ```
     pub fn intersection(&self, other: &Group) -> Result<Group> {
-        let mut h: i32 = -1;
+        let mut h: i64 = ffi::NULL_HANDLE;
         // SAFETY: both self.handle and other.handle are owned by their respective Groups.
         let ret = unsafe { ffi::ferrompi_group_intersection(self.handle, other.handle, &mut h) };
         Error::check_with_op(ret, "group_intersection")?;
@@ -283,8 +286,7 @@ impl Group {
     ///
     /// # Errors
     ///
-    /// Returns an error if the underlying MPI call fails or the C-side group
-    /// table is full.
+    /// Returns an error if the underlying MPI call fails.
     ///
     /// # Example
     ///
@@ -299,7 +301,7 @@ impl Group {
     /// assert_eq!(g1.difference(&g2).unwrap().size().unwrap(), 1);
     /// ```
     pub fn difference(&self, other: &Group) -> Result<Group> {
-        let mut h: i32 = -1;
+        let mut h: i64 = ffi::NULL_HANDLE;
         // SAFETY: both self.handle and other.handle are owned by their respective Groups.
         let ret = unsafe { ffi::ferrompi_group_difference(self.handle, other.handle, &mut h) };
         Error::check_with_op(ret, "group_difference")?;
@@ -363,8 +365,7 @@ impl Group {
     ///
     /// # Errors
     ///
-    /// Returns an error if any rank in `ranks` is out of range for this group,
-    /// or if the C-side group table is full.
+    /// Returns an error if any rank in `ranks` is out of range for this group.
     ///
     /// # Example
     ///
@@ -377,7 +378,7 @@ impl Group {
     /// assert_eq!(sub.size().unwrap(), 2); // 4-rank world minus ranks 1 and 3
     /// ```
     pub fn exclude(&self, ranks: &[i32]) -> Result<Group> {
-        let mut new_handle: i32 = 0;
+        let mut new_handle: i64 = ffi::NULL_HANDLE;
         // SAFETY: self.handle is owned; ranks.as_ptr() is valid for ranks.len() elements
         // for the duration of this call.
         let ret = unsafe {
@@ -405,7 +406,7 @@ impl Group {
     /// # Errors
     ///
     /// Returns an error if MPI validation rejects any triple (e.g., zero
-    /// stride), or if the C-side group table is full.
+    /// stride).
     ///
     /// # Example
     ///
@@ -425,7 +426,7 @@ impl Group {
             .iter()
             .flat_map(|r| [r.first, r.last, r.stride])
             .collect();
-        let mut h: i32 = -1;
+        let mut h: i64 = ffi::NULL_HANDLE;
         // SAFETY: self.handle is owned; flat is a contiguous Vec<i32> with 3*ranges.len() elements
         // and outlives this call.
         let ret = unsafe {
@@ -447,7 +448,7 @@ impl Group {
     /// # Errors
     ///
     /// Returns an error if MPI validation rejects any triple (e.g., zero
-    /// stride), or if the C-side group table is full.
+    /// stride).
     ///
     /// # Example
     ///
@@ -467,7 +468,7 @@ impl Group {
             .iter()
             .flat_map(|r| [r.first, r.last, r.stride])
             .collect();
-        let mut h: i32 = -1;
+        let mut h: i64 = ffi::NULL_HANDLE;
         // SAFETY: self.handle is owned; flat is a contiguous Vec<i32> with 3*ranges.len() elements
         // and outlives this call.
         let ret = unsafe {
@@ -536,14 +537,12 @@ impl Group {
 
 impl Drop for Group {
     fn drop(&mut self) {
-        // Handle 0 is MPI_GROUP_EMPTY, which must not be freed.
-        if self.handle <= 0 {
-            return;
-        }
         let Some(_call) = rt::drop_guard("Group") else {
             return;
         };
-        // SAFETY: self.handle is owned and valid; Drop runs exactly once, so no double-free.
+        // SAFETY: self.handle is the MPI_Group of a Group a constructor returned, or
+        // MPI_GROUP_EMPTY, which the shim never frees. Drop takes &mut self and runs
+        // at most once per value, so this cannot double-free the handle.
         unsafe { ffi::ferrompi_group_free(self.handle) };
     }
 }
@@ -551,31 +550,27 @@ impl Drop for Group {
 #[cfg(test)]
 mod tests {
     use super::Group;
-
-    #[test]
-    fn group_drop_with_zero_handle_is_no_op() {
-        // Handle 0 is MPI_GROUP_EMPTY, which takes no table slot and is never freed.
-        // The Drop impl guards against handle == 0, so this must not
-        // call ferrompi_group_free and must not panic or segfault.
-        let g = Group { handle: 0 };
-        drop(g); // Must complete without panicking
-    }
+    use crate::ffi;
 
     /// Empty-input fast path: translate_ranks with an empty slice must return
     /// Ok(vec![]) without calling FFI (which would require an active MPI session).
     ///
     /// This test is safe to run without `mpiexec` because the wrapper
     /// short-circuits on `ranks.is_empty()` before touching any MPI handle.
+    /// Dropping a `Group` calls into MPI, so both stubs are forgotten.
     #[test]
     fn translate_ranks_empty_input_returns_empty_vec() {
-        let g = Group { handle: 0 };
+        let g = Group {
+            handle: ffi::NULL_HANDLE,
+        };
+        let other = Group {
+            handle: ffi::NULL_HANDLE,
+        };
         let result = g
-            .translate_ranks(&[], &Group { handle: 0 })
+            .translate_ranks(&[], &other)
             .expect("translate_ranks with empty slice must succeed");
         assert!(result.is_empty(), "expected empty Vec, got {result:?}");
-        // Prevent Drop from calling ferrompi_group_free on handle 0 twice.
-        // The guard in Drop already skips handle 0, but forget is explicit
-        // about our intent here.
         std::mem::forget(g);
+        std::mem::forget(other);
     }
 }
