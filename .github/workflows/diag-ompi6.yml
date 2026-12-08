@@ -1,0 +1,155 @@
+# Diagnosis only (throwaway branch, deleted at release hand-off): loops
+# examples/test_create_threads at np=4 on the Open MPI 6.0.0rc4 standard-ABI
+# build that the "MPI ABI run time (openmpi)" leg of test.yml uses, and takes
+# gdb backtraces of every process of a run that hangs.
+name: Diag Open MPI 6 create threads
+
+on:
+  push:
+    branches: ["diag/**"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build:
+    name: Build Open MPI 6 (ABI) and the example
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+
+      - name: Cache cargo registry
+        uses: ./.github/actions/cargo-registry-cache
+        with:
+          key: abi-openmpi
+
+      - name: Cache the ABI build
+        id: abi-mpi
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/abi-mpi/openmpi
+          key: ${{ runner.os }}-abi-mpi-openmpi-${{ hashFiles('.github/scripts/build-abi-mpi.sh') }}
+
+      - name: Build openmpi with the standard ABI
+        if: steps.abi-mpi.outputs.cache-hit != 'true'
+        run: bash .github/scripts/build-abi-mpi.sh openmpi "$HOME/abi-mpi/openmpi"
+
+      - name: Select the ABI build
+        shell: bash
+        run: |
+          P="$HOME/abi-mpi/openmpi"
+          echo "$P/bin" >> "$GITHUB_PATH"
+          {
+            echo "LD_LIBRARY_PATH=$P/lib"
+            echo "MPIEXEC=$P/bin/mpiexec"
+            echo "MPI_PKG_CONFIG=ompi-forum-abi"
+            echo "PKG_CONFIG_PATH=$P/lib/pkgconfig"
+          } >> "$GITHUB_ENV"
+
+      - name: Build the example
+        run: cargo build --locked --features rma --example test_create_threads
+
+      - name: Upload the example
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test_create_threads
+          path: target/debug/examples/test_create_threads
+          if-no-files-found: error
+          retention-days: 14
+
+  loop:
+    name: Loop (${{ matrix.cell }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # (a) the leg's settings: default BTLs, TCP on loopback, oversubscribe
+          - cell: a-ci
+            btl: ""
+          # (b) the same with shared memory only
+          - cell: b-self-sm
+            btl: self,sm
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Restore the ABI build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/abi-mpi/openmpi
+          key: ${{ runner.os }}-abi-mpi-openmpi-${{ hashFiles('.github/scripts/build-abi-mpi.sh') }}
+          fail-on-cache-miss: true
+
+      - name: Download the example
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test_create_threads
+          path: ${{ runner.temp }}/bin
+
+      - name: Install gdb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gdb
+
+      - name: Select the ABI build and the cell's settings
+        shell: bash
+        env:
+          BTL: ${{ matrix.btl }}
+        run: |
+          P="$HOME/abi-mpi/openmpi"
+          echo "$P/bin" >> "$GITHUB_PATH"
+          {
+            echo "LD_LIBRARY_PATH=$P/lib"
+            echo "MPIEXEC=$P/bin/mpiexec"
+            echo "OMPI_MCA_rmaps_base_oversubscribe=1"
+            echo "OMPI_MCA_btl_tcp_if_include=lo"
+            if [[ -n "$BTL" ]]; then
+              echo "OMPI_MCA_btl=$BTL"
+            fi
+          } >> "$GITHUB_ENV"
+          chmod +x "$RUNNER_TEMP/bin/test_create_threads"
+
+      - name: Record the versions and the machine
+        shell: bash
+        run: |
+          D="$RUNNER_TEMP/diag"
+          mkdir -p "$D"
+          {
+            ompi_info --version
+            "$MPIEXEC" --version
+            ompi_info | grep -Ei 'thread|pmix|prrte|prte|MCA (pml|btl|mtl|coll|threads)|configure command|C compiler:|Built on' || true
+            echo "nproc: $(nproc)"
+            echo "ptrace_scope: $(cat /proc/sys/kernel/yama/ptrace_scope)"
+            gdb --version | head -1
+            env | grep -E '^OMPI_|^PMIX_|^PRTE_' | sort
+          } 2>&1 | tee "$D/versions.txt"
+
+      - name: Loop the example at np=4
+        timeout-minutes: 90
+        run: bash .github/scripts/diag-loop.sh "$RUNNER_TEMP/bin/test_create_threads" 50 60 "$RUNNER_TEMP/diag"
+
+      - name: Upload the logs and backtraces
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diag-${{ matrix.cell }}
+          path: ${{ runner.temp }}/diag
+          if-no-files-found: warn
+          retention-days: 14
