@@ -4041,11 +4041,10 @@ impl<T: MpiDatatype> Win<T> {
     ///   it and frees it on drop.
     /// - `Win` is `!Sync`, so two threads never use one window at once. Being
     ///   `!Send` alone would not be enough.
-    /// - In MPICH the window's communicator is a private duplicate. In Open MPI
-    ///   the window's group is the parent communicator's own group object, which
-    ///   another thread can hold; `MPI_Win_get_group` and `MPI_Group_free`
-    ///   change it only through an atomic reference count and a
-    ///   compare-and-swap. That covers only those two calls there.
+    /// - In MPICH the window's communicator is a private duplicate. Open MPI
+    ///   shares the parent communicator's group object with the window and its
+    ///   osc dup. It writes that object only through atomic refcounts and an
+    ///   idempotent CAS that resolves proc entries, so no lock is needed.
     ///
     /// Any accessor that hands a window's group to a caller must return a copy
     /// made under the group lock.

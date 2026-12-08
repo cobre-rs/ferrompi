@@ -154,12 +154,10 @@ static inline int64_t win_out(MPI_Win w) {
 // build the member list of that group when its ranks are not in order. That
 // is safe because no other thread reaches the group they write:
 //  - In MPICH the window's communicator is a private duplicate, so no other
-//    handle names its group. In Open MPI the window's group is its parent
-//    communicator's own group object, which another thread can hold;
-//    MPI_Win_get_group and MPI_Group_free change it only through a reference
-//    count that Open MPI updates atomically when threads are in use, and its
-//    one in-place write is a compare-and-swap. That covers only those two
-//    calls there.
+//    handle names its group. Open MPI shares the parent communicator's group
+//    object with the window and its osc dup. It writes that object only
+//    through atomic refcounts and an idempotent CAS that resolves proc
+//    entries, so no lock is needed.
 //  - The copy MPI_Win_get_group returns never leaves Win::group_access, which
 //    frees it.
 //  - Win is !Sync, so two threads never use one window at once. Being !Send
