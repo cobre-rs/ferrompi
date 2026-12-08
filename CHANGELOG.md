@@ -102,6 +102,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`Error::Finalized` displays "MPI has been finalized or the Mpi handle
   dropped"** instead of "MPI has been finalized": it is also returned after
   a dropped `Mpi` skipped `MPI_Finalize`, when MPI is still initialized.
+- **Dropping `Mpi` no longer frees MPI objects that are still alive.**
+  Communicators, groups, derived datatypes, user ops and inactive persistent
+  requests (point-to-point and collective) are left to `MPI_Finalize`, which
+  the MPI standard allows. A user op's closure is dropped when its last
+  `UserOp` or request is dropped, also after finalize. Active persistent
+  requests and unreceived matched messages still make `Mpi` skip
+  `MPI_Finalize`. MPICH 4.2.3's `MPI_Finalize` frees an inactive persistent
+  request it finds and prints a line for each one:
+  `MPICH: freeing inactive persistent request … on communicator ….` Dropping
+  the persistent requests before `Mpi` avoids it.
 - **A user-op `CollectiveOp`'s `Debug` prints `OpRegistration { slot: N, .. }`**
   instead of `OpRegistration { slot: N }`: the registration now also holds the
   `MPI_Op`, which `Debug` leaves out.
