@@ -2891,19 +2891,26 @@ int32_t ferrompi_error_class_index(int error_class) {
  * Request Management
  * ============================================================ */
 
-// Writes each request's post-call MPI_Request value back into the caller's
-// array, whatever the batch call's return code, and settles done[i]: set only
-// for an entry that was not FERROMPI_HANDLE_NULL on entry and that MPI
-// completed. The caller has already set done[i] for the requests the call
-// itself reported complete, which is what covers persistent requests, since
-// MPI leaves those inactive rather than null on completion; a request MPI
-// nulled is complete too. requests[i] still holds the entry value on arrival.
+// Writes one request's post-call MPI_Request value back into the caller's
+// entry, whatever the batch call's return code, and returns its done flag: set
+// only for an entry that was not FERROMPI_HANDLE_NULL on entry and that MPI
+// completed. completed says whether the call itself reported the request
+// complete, which is what covers persistent requests, since MPI leaves those
+// inactive rather than null on completion; a request MPI nulled is complete
+// too. *request still holds the entry value on arrival.
+static inline uint8_t write_back_one(int64_t* request, MPI_Request req, int completed) {
+    uint8_t done = *request != FERROMPI_HANDLE_NULL
+        && (completed || req == MPI_REQUEST_NULL);
+    *request = request_out(req);
+    return done;
+}
+
+// write_back_one over a batch whose done[i] already holds each request's
+// completed flag.
 static void write_back(int64_t count, int64_t* requests,
                         const MPI_Request* reqs, uint8_t* done) {
     for (int64_t i = 0; i < count; i++) {
-        done[i] = requests[i] != FERROMPI_HANDLE_NULL
-            && (done[i] || reqs[i] == MPI_REQUEST_NULL);
-        requests[i] = request_out(reqs[i]);
+        done[i] = write_back_one(&requests[i], reqs[i], done[i]);
     }
 }
 
@@ -2970,7 +2977,6 @@ int ferrompi_waitall(int64_t count, int64_t* requests, uint8_t* done,
     }
 
     for (int64_t i = 0; i < count; i++) {
-        done[i] = 0;
         // Insurance: MPI_ERR_PENDING if a library leaves this status unfilled.
         sts[i].MPI_ERROR = MPI_ERR_PENDING;
         reqs[i] = request_in(requests[i]);
@@ -2984,34 +2990,41 @@ int ferrompi_waitall(int64_t count, int64_t* requests, uint8_t* done,
         }
     }
 
-    // Whatever ret is, mark done[i] for every request MPI completed: all of
+    // One pass over the batch writes each request back and finds the first
+    // failed one.
+    //
+    // Whatever ret is, a request is completed when MPI completed it: all of
     // them on success, or on MPI_ERR_IN_STATUS the ones whose own status
     // error is not MPI_ERR_PENDING. After a failure the library reports the
     // rest MPI_ERR_PENDING: Open MPI's MPI_Waitall returns at the first error,
     // with those requests still incomplete; MPICH's returns only after every
     // request completed, with its MPI_ERR_PENDING entry complete but not yet
     // processed. A second MPI_Waitall over the remainder completes both.
-    for (int64_t i = 0; i < count; i++) {
-        done[i] = (ret == MPI_SUCCESS)
-            || (ret == MPI_ERR_IN_STATUS && sts[i].MPI_ERROR != MPI_ERR_PENDING);
-    }
-    write_back(count, requests, reqs, done);
-
-    // Report the first request whose own status carries the real error, so
-    // the caller sees that request's class/code instead of the opaque
+    //
+    // The first request whose own status carries the real error is reported,
+    // so the caller sees that request's class/code instead of the opaque
     // MPI_ERR_IN_STATUS wrapper. Open MPI can also return MPI_SUCCESS for
     // persistent requests that had already finished and leave a failed
     // request's error only in its status; a conforming MPI leaves the
     // MPI_ERR_PENDING pre-fill or writes MPI_SUCCESS there, so the scan
     // cannot misfire on success.
-    if (ret == MPI_ERR_IN_STATUS || ret == MPI_SUCCESS) {
-        for (int64_t i = 0; i < count; i++) {
-            if (sts[i].MPI_ERROR != MPI_SUCCESS && sts[i].MPI_ERROR != MPI_ERR_PENDING) {
-                *failed_index = i;
-                ret = sts[i].MPI_ERROR;
-                break;
-            }
+    int scan = ret == MPI_ERR_IN_STATUS || ret == MPI_SUCCESS;
+    int64_t failed = -1;
+    int failed_error = MPI_SUCCESS;
+    for (int64_t i = 0; i < count; i++) {
+        int error = sts[i].MPI_ERROR;
+        int completed = ret == MPI_SUCCESS
+            || (ret == MPI_ERR_IN_STATUS && error != MPI_ERR_PENDING);
+        done[i] = write_back_one(&requests[i], reqs[i], completed);
+        if (scan && error != MPI_SUCCESS && error != MPI_ERR_PENDING) {
+            failed = i;
+            failed_error = error;
+            scan = 0;
         }
+    }
+    if (failed >= 0) {
+        *failed_index = failed;
+        ret = failed_error;
     }
 
     if (sts != stack_sts) free(sts);
