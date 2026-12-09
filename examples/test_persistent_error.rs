@@ -14,6 +14,11 @@
 //! inactive one and completes the other instead of rejecting the whole
 //! batch.
 //!
+//! Part 3b checks that the same batch wait over a request that was never
+//! started, alongside one started request, completes the started one and
+//! leaves the idle one inactive and startable: a later `start` on it succeeds
+//! and its receive completes.
+//!
 //! Part 4 checks a `start_all` over a persistent receive from self and a
 //! one-element persistent buffered send: on MPICH, an unattached buffer
 //! makes it fail after starting only the receive; both requests must come
@@ -206,6 +211,52 @@ fn part3_wait_all_skips_inactive(world: &Communicator, rank: i32) {
     }
 }
 
+// A batch wait over [a request never started, a started request] must complete
+// the started one and leave the idle one as it was. Its handle must not be
+// written back as completed: a later `start` on it would be refused, and MPI
+// would never free it. Both requests receive from self, so the example needs no
+// other rank's message. An idle persistent request keeps a valid handle on every
+// library, so a wait_all that reports it done makes this fail on MPICH and on
+// Open MPI alike.
+fn part3b_wait_all_keeps_idle_request(world: &Communicator, rank: i32) {
+    if rank == 0 {
+        let idle = world
+            .recv_init(vec![0i32; 1], 0, 80)
+            .expect("part3b: recv_init idle");
+        let busy = world
+            .recv_init(vec![0i32; 1], 0, 81)
+            .expect("part3b: recv_init busy");
+        let mut reqs = [idle, busy];
+        reqs[1].start().expect("part3b: start busy");
+        world
+            .send(&[81i32], 0, 81)
+            .expect("part3b: send to the started receive");
+
+        let mut ok = PersistentRequest::wait_all(&mut reqs).is_ok();
+        ok &= !reqs[0].is_active() && !reqs[1].is_active();
+        ok &= reqs[1].buffer().is_ok_and(|b| b == [81]);
+
+        ok &= reqs[0].start().is_ok();
+        world
+            .send(&[80i32], 0, 80)
+            .expect("part3b: send to the restarted receive");
+        ok &= reqs[0].wait().is_ok();
+        ok &= reqs[0].buffer().is_ok_and(|b| b == [80]);
+
+        common::check(
+            world,
+            ok,
+            "part 3b: wait_all leaves a never-started request startable",
+        );
+    } else {
+        common::check(
+            world,
+            true,
+            "part 3b: wait_all leaves a never-started request startable",
+        );
+    }
+}
+
 // A `start_all` that fails partway through must still mark every request
 // it was given active, not just the ones MPI finished starting: rank 0
 // builds a receive from itself (tag 75) and a one-element buffered send
@@ -363,6 +414,7 @@ fn main() {
     part1_wait(&world, rank, left_inactive);
     part2_test(&world, rank);
     part3_wait_all_skips_inactive(&world, rank);
+    part3b_wait_all_keeps_idle_request(&world, rank);
     part4_partial_start_all(&world, &mpi, rank, mpich);
     part5_finalize_accounting(mpi, &world, rank);
 

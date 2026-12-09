@@ -3,7 +3,7 @@
 //! handle left in a slice or held past completion must not act on whatever
 //! request now carries the same value.
 //!
-//! Four parts, each ending in a `common::check`:
+//! Five parts, each ending in a `common::check`:
 //!
 //! 1. The Waitany loop idiom: calling `wait_any` repeatedly on the same
 //!    slice without removing completed entries reaches `Ok(None)`, and
@@ -15,9 +15,14 @@
 //! 4. A `test()` that fails with a truncation error still marks the request
 //!    completed, so dropping it does not disturb a newer request that
 //!    reused its handle value.
+//! 5. A completed entry left in a slice passed to a batch call does not
+//!    release the scope's slot of a newer receive that took over the entry's
+//!    slot, so the scope still completes that receive when it ends.
 //!
 //! Run with: mpiexec -n 2 ./target/debug/examples/test_request_aba
 // mpi-test: np=2
+
+use std::time::Duration;
 
 use ferrompi::{Communicator, Error, Mpi, MpiErrorClass, Request};
 
@@ -230,6 +235,46 @@ fn part4_failed_test(world: &Communicator, rank: i32) {
     );
 }
 
+// A receive left pending when its scope ends is completed by the scope. A
+// completed request still in a slice of a later `test_some` must not release
+// the slot that the receive posted after it has taken over: the scope would
+// then not wait for that receive, which rank 1 sends 300 ms late, and would
+// return while MPI can still write the buffer. The slots belong to the scope,
+// not to MPI, so a batch call that reports a completed entry done a second time
+// makes this fail on MPICH and on Open MPI alike.
+fn part5_stale_entry_keeps_reused_slot(world: &Communicator, rank: i32) {
+    let mut a_buf = [0u8; 4];
+    let mut b_buf = [0u8; 4];
+    let mut ok = true;
+
+    if rank == 0 {
+        ok &= ferrompi::scope(|s| {
+            let mut reqs = vec![world.irecv(s, &mut a_buf, 1, 31).expect("part5: irecv a")];
+            world.barrier().expect("part5: barrier after posting a");
+            Request::wait_all(&mut reqs).expect("part5: wait_all(a)");
+
+            reqs.push(world.irecv(s, &mut b_buf, 1, 32).expect("part5: irecv b"));
+            world.barrier().expect("part5: barrier after posting b");
+
+            Ok(Request::test_some(&mut reqs).is_ok_and(|done| done.is_empty()))
+        })
+        .expect("part5: scope failed");
+        ok &= a_buf == [31u8; 4] && b_buf == [32u8; 4];
+    } else {
+        world.barrier().expect("part5: barrier after posting a");
+        world.send(&[31u8; 4], 0, 31).expect("part5: send tag31");
+        world.barrier().expect("part5: barrier after posting b");
+        std::thread::sleep(Duration::from_millis(300));
+        world.send(&[32u8; 4], 0, 32).expect("part5: send tag32");
+    }
+
+    common::check(
+        world,
+        ok,
+        "part 5: a stale entry does not release a reused slot",
+    );
+}
+
 fn main() {
     let mpi = Mpi::init().expect("MPI init failed");
     let world = mpi.world();
@@ -245,6 +290,7 @@ fn main() {
     part2_wait_all_completed_slice(&world, rank);
     part3_stale_wait_any_entry(&world, rank);
     part4_failed_test(&world, rank);
+    part5_stale_entry_keeps_reused_slot(&world, rank);
 
     if rank == 0 {
         println!("\n========================================");

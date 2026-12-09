@@ -2993,13 +2993,14 @@ int ferrompi_waitall(int64_t count, int64_t* requests, uint8_t* done,
     // One pass over the batch writes each request back and finds the first
     // failed one.
     //
-    // Whatever ret is, a request is completed when MPI completed it: all of
-    // them on success, or on MPI_ERR_IN_STATUS the ones whose own status
-    // error is not MPI_ERR_PENDING. After a failure the library reports the
-    // rest MPI_ERR_PENDING: Open MPI's MPI_Waitall returns at the first error,
-    // with those requests still incomplete; MPICH's returns only after every
-    // request completed, with its MPI_ERR_PENDING entry complete but not yet
-    // processed. A second MPI_Waitall over the remainder completes both.
+    // A request counts as completed when ret is MPI_SUCCESS, or when ret is
+    // MPI_ERR_IN_STATUS and its own status error is not MPI_ERR_PENDING; under
+    // any other ret only a request MPI nulled is done. After a failure the
+    // library reports the rest MPI_ERR_PENDING: Open MPI's MPI_Waitall returns
+    // at the first error, with those requests still incomplete; MPICH's
+    // returns only after every request completed, with its MPI_ERR_PENDING
+    // entry complete but not yet processed. A second MPI_Waitall over the
+    // remainder completes both.
     //
     // The first request whose own status carries the real error is reported,
     // so the caller sees that request's class/code instead of the opaque

@@ -1305,6 +1305,155 @@ pub(crate) mod tests {
         }
     }
 
+    /// Called by the one test that initializes MPI, in a world of one process.
+    /// Over [the null handle, a started persistent receive], each batch
+    /// completion call reports the receive done and the null entry not done, and
+    /// leaves the receive's handle as it was: MPI leaves a completed persistent
+    /// request inactive, not null, on MPICH and on Open MPI alike, so only the
+    /// call's own report can mark it done. A batch of null entries completes
+    /// with none done. The check fails on both libraries when a call reports a
+    /// null entry done or a completed persistent request not done.
+    pub(crate) fn batch_calls_report_done_per_entry(world: &Communicator) {
+        use crate::datatype::{buf, buf_mut};
+
+        let me = world.rank();
+        let null = ffi::NULL_HANDLE;
+
+        let mut handles = [null];
+        let mut done = [u8::MAX];
+        let mut failed = -1;
+        // SAFETY: handles and done hold the one entry the count names; failed
+        // is a valid out-parameter.
+        let ret = unsafe {
+            ffi::ferrompi_waitall(1, handles.as_mut_ptr(), done.as_mut_ptr(), &mut failed)
+        };
+        assert_eq!(
+            (ret, handles, done),
+            (0, [null], [0]),
+            "waitall over a null entry"
+        );
+
+        for (tag, call) in ["waitall", "waitany", "testany", "waitsome", "testsome"]
+            .into_iter()
+            .enumerate()
+        {
+            let tag = tag as i32;
+            let sent = [tag + 1];
+            let mut got = [0i32];
+            let (mut send, mut recv, mut recv_type) = (null, null, null);
+
+            let (p, n, dt) = buf(&sent);
+            // SAFETY: p is valid for reading n elements of sent, which outlives
+            // the send: it is completed and freed below. The request is a valid
+            // out-parameter.
+            let ret =
+                unsafe { ffi::ferrompi_send_init(p, n, dt, me, tag, world.handle, &mut send) };
+            Error::check_with_op(ret, "send_init").expect("send_init failed");
+            let (p, n, dt) = buf_mut(&mut got);
+            // SAFETY: p is valid for writing n elements of got, which outlives
+            // the receive: it is freed below, and nothing else touches got until
+            // then. The request and the receive type are valid out-parameters.
+            let ret = unsafe {
+                ffi::ferrompi_recv_init(p, n, dt, me, tag, world.handle, &mut recv, &mut recv_type)
+            };
+            Error::check_with_op(ret, "recv_init").expect("recv_init failed");
+            for request in [recv, send] {
+                // SAFETY: request is a persistent request created above and
+                // not yet started.
+                let ret = unsafe { ffi::ferrompi_start(request) };
+                Error::check_with_op(ret, "start").expect("start failed");
+            }
+
+            let mut handles = [null, recv];
+            let types = [null, recv_type];
+            let mut done = [u8::MAX; 2];
+            spin(call, || {
+                let mut index = -2;
+                let mut flag = 0;
+                let mut outcount = -2;
+                let mut indices = [0i32; 2];
+                let mut statuses = [FerrompiStatus::default(); 2];
+                // SAFETY: handles, types, done, indices and statuses each hold
+                // the two entries the count names; failed, index, flag and
+                // outcount are valid out-parameters; the null status is
+                // allowed.
+                let ret = unsafe {
+                    match call {
+                        "waitall" => ffi::ferrompi_waitall(
+                            2,
+                            handles.as_mut_ptr(),
+                            done.as_mut_ptr(),
+                            &mut failed,
+                        ),
+                        "waitany" => ffi::ferrompi_waitany(
+                            2,
+                            handles.as_mut_ptr(),
+                            types.as_ptr(),
+                            &mut index,
+                            done.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                        ),
+                        "testany" => ffi::ferrompi_testany(
+                            2,
+                            handles.as_mut_ptr(),
+                            types.as_ptr(),
+                            &mut index,
+                            &mut flag,
+                            done.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                        ),
+                        "waitsome" => ffi::ferrompi_waitsome(
+                            2,
+                            handles.as_mut_ptr(),
+                            types.as_ptr(),
+                            &mut outcount,
+                            indices.as_mut_ptr(),
+                            done.as_mut_ptr(),
+                            statuses.as_mut_ptr(),
+                        ),
+                        _ => ffi::ferrompi_testsome(
+                            2,
+                            handles.as_mut_ptr(),
+                            types.as_ptr(),
+                            &mut outcount,
+                            indices.as_mut_ptr(),
+                            done.as_mut_ptr(),
+                            statuses.as_mut_ptr(),
+                        ),
+                    }
+                };
+                assert_eq!(ret, 0, "{call} returned {ret}");
+                match call {
+                    "testany" => flag != 0,
+                    "testsome" => outcount > 0,
+                    _ => true,
+                }
+            });
+            assert_eq!(
+                done,
+                [0, 1],
+                "{call}: done over [null, a completed persistent receive]"
+            );
+            assert_eq!(
+                handles,
+                [null, recv],
+                "{call}: handles over [null, a completed persistent receive]"
+            );
+            assert_eq!(got, sent, "{call}: the receive's data");
+
+            // SAFETY: send is the persistent send started above; the null
+            // status is allowed.
+            let ret = unsafe { ffi::ferrompi_wait(&mut send, null, std::ptr::null_mut()) };
+            Error::check_with_op(ret, "wait").expect("wait of the send failed");
+            for request in [send, recv] {
+                // SAFETY: request is an inactive persistent request created
+                // above.
+                let ret = unsafe { ffi::ferrompi_request_free(request) };
+                Error::check_with_op(ret, "request_free").expect("request_free failed");
+            }
+        }
+    }
+
     /// Called by the one test that initializes MPI. An `rput` request the
     /// closure never waits is completed by its epoch, whatever the closure does.
     #[cfg(feature = "rma")]
