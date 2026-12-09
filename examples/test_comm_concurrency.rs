@@ -29,7 +29,7 @@
 // mpi-test: np=1
 
 use ferrompi::{Communicator, Mpi, ThreadLevel};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 mod common;
 
@@ -56,13 +56,12 @@ fn main() {
 
     // Shared collection: each thread appends its Communicators (still live) so
     // all 200 are simultaneously live when we count them.
-    let comms: Arc<Mutex<Vec<Communicator>>> =
-        Arc::new(Mutex::new(Vec::with_capacity(TOTAL_HANDLES)));
+    let comms = Mutex::new(Vec::<Communicator>::with_capacity(TOTAL_HANDLES));
 
     // std::thread::scope borrows `world` and `comms` for all workers.
     std::thread::scope(|s| {
         for _thread_id in 0..NUM_THREADS {
-            let comms_ref = Arc::clone(&comms);
+            let comms_ref = &comms;
             let world_ref = &world;
 
             s.spawn(move || {

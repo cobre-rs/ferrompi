@@ -88,6 +88,25 @@ fn with_index_buf<R>(len: usize, f: impl FnOnce(&mut [i32], &mut [ffi::FerrompiS
     }
 }
 
+/// The receive datatype of every request in `requests` for a completion shim,
+/// in `tbuf` when the batch is small and in `tvec` otherwise.
+fn fill_recv_types<'b>(
+    requests: &[Request<'_>],
+    tbuf: &'b mut [i64; HANDLE_STACK_CAP],
+    tvec: &'b mut Vec<i64>,
+) -> &'b [i64] {
+    let recv_types: &mut [i64] = if requests.len() <= HANDLE_STACK_CAP {
+        &mut tbuf[..requests.len()]
+    } else {
+        tvec.resize(requests.len(), ffi::NULL_HANDLE);
+        tvec
+    };
+    for (t, r) in recv_types.iter_mut().zip(requests) {
+        *t = r.recv_type();
+    }
+    recv_types
+}
+
 /// The `(index, Status)` pairs a `*some` shim reported. Empty unless `ret` is
 /// success and `outcount` is positive.
 fn some_results(
@@ -448,15 +467,7 @@ impl Request<'_> {
         }
         let mut tbuf = [ffi::NULL_HANDLE; HANDLE_STACK_CAP];
         let mut tvec = Vec::new();
-        let recv_types: &mut [i64] = if requests.len() <= HANDLE_STACK_CAP {
-            &mut tbuf[..requests.len()]
-        } else {
-            tvec.resize(requests.len(), ffi::NULL_HANDLE);
-            &mut tvec
-        };
-        for (t, r) in recv_types.iter_mut().zip(requests.iter()) {
-            *t = r.recv_type();
-        }
+        let recv_types = fill_recv_types(requests, &mut tbuf, &mut tvec);
         let mut index: i32 = 0;
         let mut status = ffi::FerrompiStatus::default();
         // SAFETY: with_handles provides a valid, contiguous [i64] of the request
@@ -510,15 +521,7 @@ impl Request<'_> {
         }
         let mut tbuf = [ffi::NULL_HANDLE; HANDLE_STACK_CAP];
         let mut tvec = Vec::new();
-        let recv_types: &mut [i64] = if requests.len() <= HANDLE_STACK_CAP {
-            &mut tbuf[..requests.len()]
-        } else {
-            tvec.resize(requests.len(), ffi::NULL_HANDLE);
-            &mut tvec
-        };
-        for (t, r) in recv_types.iter_mut().zip(requests.iter()) {
-            *t = r.recv_type();
-        }
+        let recv_types = fill_recv_types(requests, &mut tbuf, &mut tvec);
         let len = requests.len();
         let mut outcount: i64 = 0;
         let (ret, completed) = with_handles(
@@ -587,15 +590,7 @@ impl Request<'_> {
         }
         let mut tbuf = [ffi::NULL_HANDLE; HANDLE_STACK_CAP];
         let mut tvec = Vec::new();
-        let recv_types: &mut [i64] = if requests.len() <= HANDLE_STACK_CAP {
-            &mut tbuf[..requests.len()]
-        } else {
-            tvec.resize(requests.len(), ffi::NULL_HANDLE);
-            &mut tvec
-        };
-        for (t, r) in recv_types.iter_mut().zip(requests.iter()) {
-            *t = r.recv_type();
-        }
+        let recv_types = fill_recv_types(requests, &mut tbuf, &mut tvec);
         let mut index: i32 = 0;
         let mut flag: i32 = 0;
         let mut status = ffi::FerrompiStatus::default();
@@ -652,15 +647,7 @@ impl Request<'_> {
         }
         let mut tbuf = [ffi::NULL_HANDLE; HANDLE_STACK_CAP];
         let mut tvec = Vec::new();
-        let recv_types: &mut [i64] = if requests.len() <= HANDLE_STACK_CAP {
-            &mut tbuf[..requests.len()]
-        } else {
-            tvec.resize(requests.len(), ffi::NULL_HANDLE);
-            &mut tvec
-        };
-        for (t, r) in recv_types.iter_mut().zip(requests.iter()) {
-            *t = r.recv_type();
-        }
+        let recv_types = fill_recv_types(requests, &mut tbuf, &mut tvec);
         let len = requests.len();
         let mut outcount: i64 = 0;
         let (ret, completed) = with_handles(
