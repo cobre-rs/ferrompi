@@ -941,7 +941,8 @@ error:</p>
 }</code></pre>
 
 <p>Once finalizing has begun it returns <code>None</code> and the drop makes
-no MPI call. Finalize frees nothing that is left
+no MPI call. ferrompi’s finalize frees nothing that is left, and
+<code>MPI_Finalize</code> may
 (<a href="10-the-c-shim.html#finalize">chapter 10</a>): a user operation’s drop,
 later, only gives back its slot and drops its closure. Below
 <code>Serialized</code> a drop on the wrong thread can neither call MPI nor

@@ -1075,7 +1075,8 @@ only gives the slot back.
 <h2 id="finalize">Finalize</h2>
 
 <p><code>ferrompi_finalize</code> calls <code>MPI_Finalize</code> and nothing
-else, because the C layer has no table to empty first:</p>
+else, because the C layer has no table to empty first. ferrompi frees nothing
+at finalize and leaves whatever is still alive to <code>MPI_Finalize</code>:</p>
 
 <pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_finalize(void) {
     // The shim frees nothing: an object still alive is left to MPI_Finalize,
@@ -1085,13 +1086,23 @@ else, because the C layer has no table to empty first:</p>
 }</code></pre>
 
 <p>A user operation still alive at finalize belongs to a Rust value that is still
-alive, such as one kept after the <code>Mpi</code> handle was dropped. Nothing
-frees its <code>MPI_Op</code>, and its own drop, later, makes no MPI call: the
+alive, such as one kept after the <code>Mpi</code> handle was dropped. ferrompi
+does not free its <code>MPI_Op</code>, and its own drop, later, makes no MPI call: the
 guard skips every MPI call in a drop once finalizing has begun. That drop gives
 the slot back and drops the closure, which the table kept until then. A
-communicator or a group still alive at finalize is not freed, and its own drop
-makes no MPI call. A window is not freed either, and a live one makes
-<code>Mpi</code> skip <code>MPI_Finalize</code>.</p>
+communicator or a group still alive at finalize is one ferrompi does not free,
+and its own drop makes no MPI call. ferrompi does not free a window either, and
+a live one makes <code>Mpi</code> skip <code>MPI_Finalize</code>.</p>
+
+<p>Whether <code>MPI_Finalize</code> frees what is left is the library’s choice,
+because the standard does not require it. MPICH does for one kind of object: it
+frees each inactive persistent request still on <code>MPI_COMM_WORLD</code> or
+<code>MPI_COMM_SELF</code> and prints
+<code>MPICH: freeing inactive persistent request … on communicator ….</code> for
+each. Drop persistent requests before <code>Mpi</code> and the line does not
+appear. The compatibility guide lists the
+<a href="../ferrompi/doc/mpi_compatibility/index.html#known-implementation-issues">known
+implementation issues</a> library by library.</p>
 
 <h2 id="rules">Rules for the C layer</h2>
 

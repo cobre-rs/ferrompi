@@ -831,7 +831,8 @@ does not panic.</p>
 <p>The first thing the drop does is ask the guard. Once finalizing has begun the
 guard refuses every MPI call in a drop, so the registration only releases the
 slot and drops the closure: no MPI call is left to make, no pending operation
-can use the op, and none can start. Finalize frees nothing of the sort, so an
+can use the op, and none can start. ferrompi’s finalize frees nothing of the sort
+(<a href="10-the-c-shim.html#finalize">chapter 10</a>), so an
 operation still alive when <code>Mpi</code> drops keeps its closure until its
 last holder goes, and that drop makes no MPI call:</p>
 
@@ -1325,8 +1326,8 @@ cannot lead MPI to Rust state that is gone. An operation’s slot can.</p>
   <li>An operation is freed when its last holder drops, the
   <code>UserOp</code> or a persistent request made with it:
   <code>MPI_Op_free</code> first, then the closure, then the slot. A failed
-  <code>MPI_Op_free</code> keeps both the closure and the slot. Finalize frees
-  none of them, and the drop of an operation that outlives <code>Mpi</code>
+  <code>MPI_Op_free</code> keeps both the closure and the slot. ferrompi’s finalize
+  frees none of them, and the drop of an operation that outlives <code>Mpi</code>
   makes no MPI call.</li>
   <li>A <code>_custom</code> call checks that the datatype’s extent equals
   <code>size_of::&lt;T&gt;()</code> and that its data lies within one
