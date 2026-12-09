@@ -51,3 +51,6 @@ pub mod adr_0007_buffer_safety_and_handle_lifetimes {}
 
 #[doc = include_str!("../docs/adr/0008-window-memory-access-model.md")]
 pub mod adr_0008_window_memory_access_model {}
+
+#[doc = include_str!("../docs/adr/0009-by-value-handles.md")]
+pub mod adr_0009_by_value_handles {}
