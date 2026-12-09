@@ -52,9 +52,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--enable-mpi-abi` (select it with `MPICC=<prefix>/bin/mpicc_abi`) and Open
   MPI 6.0.0rc4 configured with `--enable-standard-abi` (select it with
   `MPI_PKG_CONFIG=ompi-forum-abi`). CI runs the whole suite on both. The shim
-  answers three cases locally, as the standard specifies, because those
-  libraries do not: communicator creation by a process outside the group, and
-  a matched probe of `MPI_PROC_NULL`, with an out-of-range tag still refused.
+  answers four calls locally, as the standard allows, because those
+  libraries do not: `MPI_Comm_create_group` and `MPI_Comm_create_from_group`
+  by a process outside the group, and `MPI_Mprobe` and `MPI_Improbe` of
+  `MPI_PROC_NULL`. An out-of-range tag is still refused.
   See "Building" in `docs/mpi-compatibility.md`.
 - **By-value handles design record.** `ferrompi::doc::adr_0009_by_value_handles`
   in the API reference records why handles cross the C layer by value.
@@ -89,13 +90,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still matches the file it quotes. The tenth reads the C layer: the interface
   Rust calls, the table that holds the closures of user operations, how
   threads share it, what happens when it is full, the values it translates
-  and the codes it returns itself, the user-operation trampolines, finalize, and a C program that calls
-  the layer without Rust. CI runs its Rust programs and checks its excerpts
-  the same way. The eleventh covers the safety model: why a request whose drop
-  waits is not enough, the scope and its invariant lifetimes, what a panic
-  does to a pending operation, the requests and windows that own their
-  buffers, the lifecycle states behind handles without a lifetime, every case
-  in which `MPI_Finalize` is skipped, and the `unsafe` left to the caller.
+  and the codes it returns itself, the user-operation trampolines, finalize,
+  and a C program that calls the layer without Rust. CI runs its Rust
+  programs and checks its excerpts the same way. The eleventh covers the
+  safety model: why a request whose drop waits is not enough, the scope and
+  its invariant lifetimes, what a panic does to a pending operation, the
+  requests and windows that own their buffers, the lifecycle states behind
+  handles without a lifetime, every case in which `MPI_Finalize` is skipped,
+  and the `unsafe` left to the caller.
   The twelfth opens the datatypes and reductions: the sealed traits behind the
   datatype tag, the address of an empty buffer, the types that match an
   operation to its buffers and the one check left to run time, how a closure
