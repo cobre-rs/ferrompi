@@ -492,6 +492,8 @@ What the handle tables give is source portability: one Rust API, and one integer
 
 0.7.0 removed `Info`, its table and `MAX_INFOS`, so the C layer keeps six tables: comm, request, win, group, datatype and op. Every table claims its slots with C11 atomics (ADR-0002, amended 2026-06-18), so no plain-`int` table is left to harden. The user-op drop ordering now runs in the drop of the op's shared registration (ADR-0005, amended 2026-10-29).
 
+> **Amended 2026-12-09 — Handles by value in 0.8.0.** See [Amendments](#amendments).
+
 ### 2026-12-09 — Handles by value in 0.8.0
 
 0.8.0 holds every MPI handle by value and the C layer keeps no handle table. ADR-0009 (`docs/adr/0009-by-value-handles.md`) records the design.
