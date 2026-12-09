@@ -291,14 +291,9 @@ impl CustomDatatype {
     /// ]).unwrap();
     /// ```
     pub fn create_struct(fields: &[StructField]) -> Result<Self> {
-        let mut blocklengths: Vec<i32> = Vec::with_capacity(fields.len());
-        let mut displacements: Vec<i64> = Vec::with_capacity(fields.len());
-        let mut basetype_tags: Vec<i32> = Vec::with_capacity(fields.len());
-        for f in fields {
-            blocklengths.push(f.blocklength);
-            displacements.push(f.displacement);
-            basetype_tags.push(f.basetype as i32);
-        }
+        let blocklengths: Vec<i32> = fields.iter().map(|f| f.blocklength).collect();
+        let displacements: Vec<i64> = fields.iter().map(|f| f.displacement).collect();
+        let basetype_tags: Vec<i32> = fields.iter().map(|f| f.basetype as i32).collect();
         let mut h: i64 = 0;
         // SAFETY: the three Vec pointers are valid for fields.len() elements each and live
         // for the duration of this call; there is no aliasing between the output pointer and

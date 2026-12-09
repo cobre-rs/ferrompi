@@ -152,6 +152,9 @@
 
 use std::ffi::{c_char, CString};
 use std::io::Write;
+use std::marker::PhantomData;
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 
 mod comm;
 mod datatype;
@@ -208,10 +211,6 @@ pub use window::{
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
-
-use std::marker::PhantomData;
-use std::sync::atomic::Ordering;
-use std::sync::Mutex;
 
 /// Process-wide buffer attached for buffered sends (`MPI_Buffer_attach`).
 ///

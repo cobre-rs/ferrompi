@@ -1690,7 +1690,7 @@ impl<T: MpiDatatype> WinView<'_, T> {
         }
         // SAFETY: `index < self.len` was checked, so the element lies inside the
         // region `ptr` and `len` describe as valid for reads and writes for
-        // `'a`; the other conditions are `atomic_load`'s, see its contract.
+        // `'a`; the other conditions are `atomic_store`'s, see its contract.
         unsafe { atomic_store(self.ptr.as_ptr().add(index), value) }
     }
 
@@ -2996,10 +2996,9 @@ impl<T: MpiDatatype> Win<T> {
     /// let world = mpi.world();
     /// let win = Win::create(&world, vec![0f64; 64]).unwrap();
     /// ```
-    pub fn create(comm: &Communicator, buf: Vec<T>) -> Result<Self> {
+    pub fn create(comm: &Communicator, mut buf: Vec<T>) -> Result<Self> {
         let words = exchange_window_words(comm, window_word::<T>(buf.len()))?;
         let (size, disp_unit) = win_size_and_disp_unit::<T>(buf.len())?;
-        let mut buf = buf;
         let (base, _, _) = vec_buf_mut(&mut buf);
         let mut win_handle = ffi::NULL_HANDLE;
 

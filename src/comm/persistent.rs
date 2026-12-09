@@ -1079,8 +1079,9 @@ impl Communicator {
         // are discarded, and only its counts and tag are used. At root, recvbuf is NULL,
         // the in-place marker (vec_buf_mut's pointer is non-null for every buffer, an
         // empty one included, so this NULL is unambiguous); ferrompi_scatter_init maps it
-        // to MPI_IN_PLACE so root's own slot is retained, and sendbuf is `data`. The one `vec_buf_mut` pointer serves both
-        // branches: it is recvbuf at non-root and, cast to const, sendbuf at root.
+        // to MPI_IN_PLACE so root's own slot is retained, and sendbuf is `data`. The one
+        // `vec_buf_mut` pointer serves both branches: it is recvbuf at non-root and, cast to
+        // const, sendbuf at root.
         // scatter_inplace_args checks that the block size evenly divides data.len(). At
         // non-root, sendbuf is null, which the MPI standard ignores on non-root scatter.
         // The request built below owns `data` under the ownership invariant documented on

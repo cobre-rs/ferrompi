@@ -465,15 +465,15 @@ pub unsafe extern "C" fn rust_user_op_invoke(
     }
 }
 
-/// Takes the closure out of `slot`, which frees the slot, and drops it.
+/// Swaps `slot` to null, which frees the slot, and drops the boxed closure it
+/// held, if any.
 ///
 /// Called when `MPI_Op_free` returned success, when `create_in_free_slot`'s
 /// `MPI_Op_create` failed, and when the last holder of an op drops once MPI is
 /// finalizing or finalized, where no MPI call is made.
 ///
-/// Swaps the slot to null and, if it held a pointer, drops the boxed
-/// closure.  Call it once per claim: a second call after another claim of the
-/// slot would drop that claim's closure.
+/// Call it once per claim: a second call after another claim of the slot would
+/// drop that claim's closure.
 ///
 /// # Safety
 ///
