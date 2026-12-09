@@ -238,10 +238,13 @@ fn part4_failed_test(world: &Communicator, rank: i32) {
 // A receive left pending when its scope ends is completed by the scope. A
 // completed request still in a slice of a later `test_some` must not release
 // the slot that the receive posted after it has taken over: the scope would
-// then not wait for that receive, which rank 1 sends 300 ms late, and would
-// return while MPI can still write the buffer. The slots belong to the scope,
-// not to MPI, so a batch call that reports a completed entry done a second time
-// makes this fail on MPICH and on Open MPI alike.
+// then not wait for that receive and would return while MPI can still write the
+// buffer. Rank 1 sends that receive's message 300 ms after a go message that
+// rank 0 sends right after `test_some`, so the message cannot arrive before the
+// call however late rank 0 reaches it. A stall of rank 0 for the 300 ms after
+// the go message can only hide a defect, never fail a correct build. The slots
+// belong to the scope, not to MPI, so a batch call that reports a completed
+// entry done a second time makes this fail on MPICH and on Open MPI alike.
 fn part5_stale_entry_keeps_reused_slot(world: &Communicator, rank: i32) {
     let mut a_buf = [0u8; 4];
     let mut b_buf = [0u8; 4];
@@ -256,7 +259,9 @@ fn part5_stale_entry_keeps_reused_slot(world: &Communicator, rank: i32) {
             reqs.push(world.irecv(s, &mut b_buf, 1, 32).expect("part5: irecv b"));
             world.barrier().expect("part5: barrier after posting b");
 
-            Ok(Request::test_some(&mut reqs).is_ok_and(|done| done.is_empty()))
+            let none_done = Request::test_some(&mut reqs).is_ok_and(|done| done.is_empty());
+            world.send(&[0u8], 1, 33).expect("part5: send go");
+            Ok(none_done)
         })
         .expect("part5: scope failed");
         ok &= a_buf == [31u8; 4] && b_buf == [32u8; 4];
@@ -264,6 +269,8 @@ fn part5_stale_entry_keeps_reused_slot(world: &Communicator, rank: i32) {
         world.barrier().expect("part5: barrier after posting a");
         world.send(&[31u8; 4], 0, 31).expect("part5: send tag31");
         world.barrier().expect("part5: barrier after posting b");
+        let mut go = [0u8; 1];
+        world.recv(&mut go, 0, 33).expect("part5: recv go");
         std::thread::sleep(Duration::from_millis(300));
         world.send(&[32u8; 4], 0, 32).expect("part5: send tag32");
     }
