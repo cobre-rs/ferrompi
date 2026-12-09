@@ -24,7 +24,7 @@
     <ol>
       <li><a href="#why-c">Why a C layer</a></li>
       <li><a href="#the-contract">The contract</a></li>
-      <li><a href="#six-tables">The operation table</a></li>
+      <li><a href="#operation-table">The operation table</a></li>
       <li><a href="#threads">Threads and the table</a></li>
       <li><a href="#table-full">When a table is full</a></li>
       <li><a href="#translating">Translating values</a></li>
@@ -466,7 +466,7 @@ function the C layer calls back, which a program without user operations
 never reaches. A program like this is the quickest way to try a change to the
 C layer on its own.</p>
 
-<h2 id="six-tables">The operation table</h2>
+<h2 id="operation-table">The operation table</h2>
 
 <p>A user operation is two things: an <code>MPI_Op</code>, which crosses by value
 like the other handles, and a Rust closure that MPI has to be able to call.
@@ -707,12 +707,9 @@ claim, so a thread that receives a <code>UserOp</code> from another needs the
 two threads ordered by something else. In safe Rust it
 always is: a value reaches another thread only through something that orders
 the two, such as a channel, a mutex, or the start or join of a thread.
-<a href="https://github.com/cobre-rs/ferrompi/blob/main/docs/adr/0002-handle-tables.md">ADR
-0002</a> records the first design, a handle table for every kind of object, and
-why it took atomics instead of a mutex, which would put every wait and test
-behind one lock, or a lock-free free list, whose correctness is harder to check
-by reading. Only the operation table is left of those tables, and it keeps the
-compare and swap.</p>
+<a href="../ferrompi/doc/adr_0009_by_value_handles/index.html">ADR
+0009</a> records why every handle is held by value, and why the operation
+table keeps a compare and swap.</p>
 
 <p>A request is the MPI object itself, so threads that post and complete
 requests share no table of ferrompi’s. This program runs four threads in each of two processes. Thread

@@ -646,7 +646,7 @@ call:</p>
 <table>
   <thead><tr><th>Type</th><th><code>Send</code> and <code>Sync</code></th><th>Why</th></tr></thead>
   <tbody>
-    <tr><td><code>Communicator</code>, <code>Group</code></td><td>yes</td><td>an index into a table of MPI handles, with no tie to a thread</td></tr>
+    <tr><td><code>Communicator</code>, <code>Group</code></td><td>yes</td><td>the MPI handle itself, held by value, with no tie to a thread</td></tr>
     <tr><td><code>CustomDatatype</code>, <code>UserOp</code></td><td>yes</td><td>a user op’s closure can run on any thread, even one of MPI’s own (<a href="04-datatypes-and-reductions.html#what-the-closure-may-do">chapter 4</a>)</td></tr>
     <tr><td><code>PersistentRequest</code>, <code>Message</code>, <code>Status</code></td><td>yes</td><td>each owns what it refers to</td></tr>
     <tr><td><code>Request</code></td><td>no</td><td>refers to the scope that started it</td></tr>

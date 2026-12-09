@@ -196,7 +196,7 @@ over one process is still a call to the library:</p>
 
 <pre class="output"><code>Thread 1 "one_call" hit Breakpoint 1, 0x… in PMPI_Allreduce () from $PREFIX/lib/libmpi.so.12
 #0  0x… in PMPI_Allreduce () from $PREFIX/lib/libmpi.so.12
-#1  0x… in ferrompi_allreduce (sendbuf=0x…, recvbuf=0x…, count=4, datatype_tag=1, op=0, user_op=-1, comm_handle=1140850688) at csrc/ferrompi.c:1127
+#1  0x… in ferrompi_allreduce (sendbuf=0x…, recvbuf=0x…, count=4, datatype_tag=1, op=0, user_op=-1, comm_handle=1140850688) at csrc/ferrompi.c:1134
 #2  0x… in ferrompi::ffi::ferrompi_allreduce (sendbuf=0x…, recvbuf=0x…, count=4, datatype_tag=1, op=0, user_op=-1, comm=1140850688) at …/ferrompi/src/ffi.rs:262
 #3  ferrompi::comm::Communicator::allreduce&lt;f64, ferrompi::op::ReduceOp&gt; (self=0x…, send=..., recv=..., op=ferrompi::op::ReduceOp::Sum) at …/ferrompi/src/comm/blocking.rs:281
 #4  0x… in one_call::main () at examples/one_call.rs:11</code></pre>
@@ -833,42 +833,43 @@ in the public API, the switches in C.
 <code>benches/ffi_overhead.rs</code> measures it, by timing each call through
 ferrompi against the same MPI call made directly, on one process so that no
 network hides the difference. Its first case times a direct call against
-itself, to show the noise. On the laptop this chapter was written
-on, at <code>Funneled</code>, pinned to its four fast cores:</p>
-
-<pre data-lang="bash"><code>cargo bench --bench ffi_overhead --no-run
-taskset -c 0-3 mpiexec -n 1 target/release/deps/ffi_overhead-&lt;hash&gt;</code></pre>
-
-<p><code>cargo</code> prints the path of the benchmark, with its hash, and
-<code>lscpu -e</code> shows which of your cores are fast. Three runs gave these
-medians, in nanoseconds per call:</p>
+itself, to show the noise. The figures below come from the check made before the 0.8.0 release,
+which the
+<a href="https://github.com/cobre-rs/ferrompi/blob/main/benches/README.md">benches
+README</a> describes in full: an i7-12700KF with MPICH 4.2.3, one process, at
+<code>Funneled</code>, pinned with <code>taskset -c 0-7</code>, three sessions
+each. They are the medians of those sessions, in nanoseconds that a layer adds
+to one request:</p>
 
 <div class="table-scroll">
 <table>
-  <thead><tr><th>Call</th><th>Direct</th><th>Through ferrompi</th><th>Difference</th></tr></thead>
+  <thead><tr><th>Layer</th><th>Case</th><th>Added per request</th></tr></thead>
   <tbody>
-    <tr><td>allreduce of one <code>f64</code>, sum</td><td>50</td><td>55</td><td>+5</td></tr>
-    <tr><td>barrier</td><td>6</td><td>9</td><td>+3</td></tr>
-    <tr><td>an <code>isend</code> and an <code>irecv</code> to itself, and both waits</td><td>157</td><td>285</td><td>+128</td></tr>
-    <tr><td>a direct <code>iallreduce</code> and wait, against itself</td><td>82</td><td>82</td><td>from −2 to 0</td></tr>
+    <tr><td>the C layer</td><td>an <code>isend</code> and an <code>irecv</code>, and the wait</td><td>+4.28</td></tr>
+    <tr><td>the C layer</td><td>eight <code>isend</code> and <code>irecv</code> pairs, and one wait for all</td><td>+4.26</td></tr>
+    <tr><td>the Rust layer, above the C layer</td><td>an <code>isend</code> and an <code>irecv</code>, and the wait</td><td>+10.78</td></tr>
+    <tr><td>the Rust layer, above the C layer</td><td>eight <code>isend</code> and <code>irecv</code> pairs, and one wait for all</td><td>+9.68</td></tr>
+    <tr><td>both layers</td><td>an <code>iallreduce</code> and its wait, per call</td><td>+11.45</td></tr>
   </tbody>
 </table>
 </div>
 
-<p>A blocking call costs a few nanoseconds more, the time of a few dozen
-instructions. A message between two processes takes far longer, as
+<p>The C layer’s share was budgeted at 2 ns per request plus the noise of the
+measurement, which came to 2.85 and 2.11 ns for these two cases. It missed both,
+and the measured values were accepted for 0.8.0. Blocking collectives move
+by 1.00 ns or less against the commit before handles became plain values:
+−0.20 ns for an allreduce of one <code>f64</code> and −0.20 ns for a barrier.</p>
+
+<p>A message between two processes takes far longer, as
 <a href="07-implementations-networks-and-abi.html#measuring">chapter 7</a>’s
 ping-pong measured, so in a real job the layers vanish in the call’s own
-time. The nonblocking pair costs more because
-ferrompi does more for it: the C layer passes each <code>MPI_Request</code> to
+time. The nonblocking calls add more than the blocking ones because
+ferrompi does more for them: the C layer passes each <code>MPI_Request</code> to
 Rust by value, each wait writes back what MPI left in it and fills a
 <code>Status</code>, and the
 <a href="02-point-to-point.html#requests-and-scopes">scope</a> keeps track of
-the requests so that none outlives its buffer. The
-<a href="https://github.com/cobre-rs/ferrompi/blob/main/benches/README.md">benches
-README</a> records the same benchmark measured with more care, on a desktop
-processor where every difference is smaller, and the budgets each release is
-checked against.</p>
+the requests so that none outlives its buffer. The benches README records every
+case of the benchmark and the budgets each release is checked against.</p>
 
 <h2 id="where-state-lives">Where the state lives</h2>
 
@@ -902,7 +903,7 @@ source:</p>
 <code>Error::ResourceExhausted</code>. A communicator, a group and a window are
 not held in a table, so no number of them does, and the <code>MPI_Op</code> of
 a user operation is not held in one either: the table holds its closure.
-<a href="10-the-c-shim.html#six-tables">Chapter 10</a> shows how slots are
+<a href="10-the-c-shim.html#operation-table">Chapter 10</a> shows how slots are
 claimed and freed, and <a href="10-the-c-shim.html#threads">how threads share
 the table</a>.</p>
 

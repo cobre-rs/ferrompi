@@ -768,13 +768,13 @@ layer of ferrompi down to MPICH:</p>
 
 <pre class="output"><code>Thread 1 "panic_demo" received signal SIGINT, Interrupt.
 …
-#12 0x… in MPIR_Barrier_intra_dissemination () from $PREFIX/lib/libmpi.so.12
+#10 0x… in MPIR_Barrier_intra_dissemination () from $PREFIX/lib/libmpi.so.12
 …
-#18 0x… in PMPI_Barrier () from $PREFIX/lib/libmpi.so.12
-#19 0x… in ferrompi_barrier (comm_handle=0) at csrc/ferrompi.c:1108
-#20 0x… in ferrompi::ffi::ferrompi_barrier (comm=0) at …/ferrompi/src/ffi.rs:234
-#21 ferrompi::comm::Communicator::barrier (self=0x…) at …/ferrompi/src/comm/blocking.rs:29
-#22 0x… in panic_demo::main () at examples/panic_demo.rs:10</code></pre>
+#15 0x… in PMPI_Barrier () from $PREFIX/lib/libmpi.so.12
+#16 0x… in ferrompi_barrier (comm_handle=1140850688) at csrc/ferrompi.c:614
+#17 0x… in ferrompi::ffi::ferrompi_barrier (comm=1140850688) at …/ferrompi/src/ffi.rs:262
+#18 ferrompi::comm::Communicator::barrier (self=0x…) at …/ferrompi/src/comm/blocking.rs:29
+#19 0x… in panic_demo::main () at examples/panic_demo.rs:10</code></pre>
 
 <p>Read it from the bottom: your <code>main</code>; ferrompi’s
 <code>Communicator::barrier</code>; the declaration of the C function, in
