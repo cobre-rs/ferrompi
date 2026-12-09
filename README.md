@@ -22,8 +22,8 @@
 
 - **Rust 1.85** or newer (MSRV).
 - **Linux**, the only CI-tested platform. macOS builds but is not CI-tested and lacks `LongDoubleInt`/`LongInt`. Windows is not supported.
-- An MPI 3.1 library. CI tests MPICH 4.2, Open MPI 4.1 and Open MPI 5.0.
-- Persistent collectives and `create_from_group` need a library that reports MPI 4.0 (MPICH 4.x) or Open MPI 5. Counts above `i32::MAX` need one that reports MPI 4.0; both Open MPI versions report 3.1.
+- An MPI 3.1 library. CI tests MPICH 4.2, Open MPI 4.1 and Open MPI 5.0, and the MPI 5 standard-ABI builds MPICH 5.0.2 and Open MPI 6.0.0rc4.
+- Persistent collectives and `create_from_group` need a library that reports MPI 4.0 or later (MPICH 4.x) or Open MPI 5. Counts above `i32::MAX` need one that reports MPI 4.0 or later; Open MPI 4.1 and 5.0 report 3.1. The [compatibility guide](docs/mpi-compatibility.md) gives each build's results.
 
 **Ubuntu/Debian:**
 

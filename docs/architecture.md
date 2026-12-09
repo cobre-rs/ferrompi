@@ -5,11 +5,11 @@
 This document is the canonical reference for ferrompi's internal architecture.
 Its audience is contributors investigating implementation details, not end users
 seeking usage guidance (which lives in `README.md`). It explains why a
-hand-written C wrapper exists, how handle tables are organised and made
-thread-safe, which invariants must be preserved when adding new MPI entry
-points, and how the sealed-trait type system enforces datatype safety across
-the Rust/C boundary. The decisions behind this layout are recorded as ADRs,
-indexed in `docs/README.md`.
+hand-written C wrapper exists, how MPI handles cross the FFI by value, the
+thread-safety model, which invariants must be preserved when adding new MPI
+entry points, and how the sealed-trait type system enforces datatype safety
+across the Rust/C boundary. The decisions behind this layout are recorded as
+ADRs, indexed in `docs/README.md`.
 
 ## Layer Diagram
 
@@ -39,78 +39,77 @@ graph TD
 | Rust application         | Calls ferrompi's public API; owns all live data.                                                               |
 | Public ferrompi API      | Type safety, RAII drop semantics, `Result` error mapping, sealed-trait enforcement.                            |
 | `src/ffi.rs`             | Extern declarations; `guarded_extern!` wraps most of them with the lifecycle guard in `src/rt.rs` — see "Lifecycle guard" for what it leaves out and why. |
-| `csrc/ferrompi.c` / `.h` | Handle tables, large-count branching, `MPI_UNDEFINED` normalisation, op trampolines, runtime constant queries. |
+| `csrc/ferrompi.c` / `.h` | By-value handle conversion, large-count branching, `MPI_UNDEFINED` normalisation, op trampolines, runtime constant queries. |
 | MPI implementation       | Collective algorithms, point-to-point transport, window coherence.                                             |
 | MPI runtime              | Process launch, rank assignment, network fabric, memory registration.                                          |
 
 The split between the C layer and the public Rust API is deliberate and
 explained in full in `adr/0001-why-c-wrapper.md`. The short answer: several MPI
-idioms (opaque handle tables, `_c` large-count branching, implementation-defined
+idioms (opaque handle types, `_c` large-count branching, implementation-defined
 constant values) require C11 constructs that cannot be expressed portably in
 Rust FFI without replicating the C layer anyway.
 
-## Handle Tables
+## By-value handles
 
-The C layer in `csrc/ferrompi.c` owns six fixed-size static tables that map
-compact integer handles — passed over the FFI boundary as `int32_t` or
-`int64_t` — to the opaque MPI handle types that the MPI library returns from
-its constructor functions. MPI handles (`MPI_Comm`, `MPI_Request`, etc.) are
-not stable integers; their values are implementation-defined and may change
-across library versions. Storing them in a table and exposing only the table
-index to Rust insulates the Rust layer from this instability.
+The C layer keeps no table of MPI handles. A communicator, request, window,
+group, derived datatype, user op or matched message crosses the FFI by value,
+as an `int64_t` in C and an `i64` in Rust: the shim copies the library's
+`MPI_Comm`, `MPI_Request` or other handle into a zero-filled `int64_t`, and
+back, and one `_Static_assert` per kind stops the build against a library
+whose handle is wider. Rust treats the value as opaque. `-1` is the one null
+value, `FERROMPI_HANDLE_NULL` in `csrc/ferrompi.h` and `ffi::NULL_HANDLE` in
+`src/ffi.rs`; the shim maps it to and from `MPI_COMM_NULL`,
+`MPI_REQUEST_NULL`, `MPI_GROUP_NULL`, `MPI_WIN_NULL` and `MPI_OP_NULL`, and
+Rust compares it only with `==`. Predefined datatypes and ops are not handles
+on the Rust side: they cross as `int32_t` tags, which the C switches
+`get_datatype` and `get_op` resolve.
 
-The `comm_table`, `win_table`, `group_table`, `datatype_table` and `op_table`
-each use an `atomic_int` used-flag per slot, claimed by a compare-and-swap in
-the matching `alloc_*` function. The `request_table` instead tracks occupancy
-with a bitmap of 64-bit words (see "Request table" below). Slot 0 of
-`comm_table` is reserved for `MPI_COMM_WORLD` and excluded from allocation.
-Handle 0 of `group_table` stands for `MPI_GROUP_EMPTY`: no slot holds it, and
-allocation never returns 0.
+A communicator that a constructor creates (`ferrompi_comm_dup`,
+`ferrompi_comm_split`, `ferrompi_comm_split_type`, `ferrompi_comm_create`,
+`ferrompi_comm_create_group` and `ferrompi_comm_create_from_group`) comes back
+in one `ferrompi_comm_info`: the handle with this process's rank and size,
+which `Communicator` caches, or `NULL_HANDLE` with rank and size 0 when MPI
+puts the process in no new communicator. `MPI_COMM_WORLD` is read once, by
+`ferrompi_comm_world` inside `Mpi::init_thread`, and cached in the static
+`WORLD` in `src/comm/mod.rs`. `MPI_GROUP_EMPTY` crosses like any other group,
+and `ferrompi_group_free` returns success for it and for `MPI_GROUP_NULL`
+without an MPI call.
 
-Five of the six tables have both allocation and free helpers
-(`alloc_*`/`free_*`, `free_datatype_slot` and `free_op_slot` for the last
-two) that scan from a cached hint and reset a freed slot to its null sentinel
-(`group_table` to `MPI_GROUP_NULL`); `comm_table` has only `alloc_comm`, and
-its free is inlined in `ferrompi_comm_free`.
+A nonblocking request is owned through the registry of its scope. `Registry`
+in `src/scope.rs` holds the handle of each pending request in a slot whose bit
+in `used` is set; `Request` holds a second copy of the handle and a
+`completed` flag; and the scope completes the slots still used when its
+closure returns or unwinds. A `PersistentRequest` is not registered: it holds
+its handle in its own field. The completion shims (`ferrompi_wait`,
+`ferrompi_test` and the batch calls) take the handle or handles by pointer and
+write `-1` back once MPI has nulled one.
 
-### Request table
+User ops are owned in Rust. `REGISTRY` in `src/op.rs` has 16 slots
+(`MAX_OPS`), each an `AtomicPtr` to a boxed closure, and is the one cap that
+remains. `ferrompi_op_create_user` creates the `MPI_Op` with the trampoline of
+the slot it is given and writes it by value like any other handle; the 16
+trampolines stay in C (see "`UserOp` closure thread-safety contract").
 
-The `request_table` is by far the most active table: every non-blocking send,
-receive, and collective operation allocates a slot. Its occupancy is a bitmap
-of 64-bit words (`request_bits`) rather than one atomic flag per slot:
-allocation finds a free bit within a word with a hardware find-first-zero
-instead of probing each slot individually.
-
-`alloc_request` claims a free bit with an `acq_rel` `fetch_or`. `free_request`
-clears it with a `release` `fetch_and`. `request_slot` resolves a handle back
-to a slot with an `acquire` load of the same bitmap word — the acquire/release
-pairing ensures a thread that observes a bit set also observes the
-`request_table` entry the allocating thread wrote.
-
-A request handle is `(generation << 32) | slot`: each slot also carries a
-31-bit generation counter that `free_request` bumps every time the slot is
-freed. A handle kept past its request's free therefore fails the generation
-check in `request_slot` instead of resolving to whichever request now occupies
-the reused slot.
-
-Each slot also carries a persistent/active state byte (`request_state`)
-marking whether the slot holds a registered persistent request and, if so,
-whether it is currently active. The finalize sweep in `ferrompi_finalize`
-reads this state to free any inactive persistent request still registered
-when the `Mpi` handle is dropped.
-
-The full analysis, including rejection of a pthread-mutex approach and a
-lock-free Treiber stack, is in `adr/0002-handle-tables.md`.
+The shim's only state is `group_mutex` and `group_calls_overlap` (see
+"Synchronisation in the C layer"), and `ferrompi_finalize` is `MPI_Finalize`
+alone: an object still alive when `Mpi` drops is left to the MPI library (see
+"Lifecycle guard"). The reasoning, the alternatives and the cost of this
+design are in `adr/0009-by-value-handles.md`.
 
 ### Drop guards
 
-`Group`'s `Drop` calls `ferrompi_group_free` only when `handle > 0`, so
-handle 0 (`MPI_GROUP_EMPTY`) is never freed. `CustomDatatype`'s `Drop` calls
-`ferrompi_type_free` only when `handle >= 0`. `OpRegistration`'s `Drop`
-(the last holder of a `UserOp`'s op) carries no handle guard — a registration
-always holds a valid slot — and runs `ferrompi_op_free` unconditionally once
-the lifecycle guard (`rt::drop_guard`, see "Lifecycle guard" below) permits
-it; see "Drop ordering for `UserOp`".
+`Communicator`'s `Drop` compares its handle with `WORLD` and makes no call for
+`MPI_COMM_WORLD`; any other communicator is freed behind `rt::drop_guard` (see
+"Lifecycle guard" below). `Group`'s and `CustomDatatype`'s `Drop` pass the same
+guard and then call `ferrompi_group_free` and `ferrompi_type_free` with no
+check on the handle of their own: the shim returns success for
+`MPI_GROUP_EMPTY` and `MPI_GROUP_NULL` without an MPI call, and a
+`CustomDatatype` exists only once a constructor has committed its datatype.
+`OpRegistration`'s `Drop` (the last holder of a `UserOp`'s op) carries no handle
+guard either — a registration always holds a created op in a valid slot — and
+runs `ferrompi_op_free` unconditionally once the lifecycle guard
+(`rt::drop_guard`, see "Lifecycle guard" below) permits it; see "Drop ordering
+for `UserOp`".
 
 ## Thread-Safety Model
 
@@ -133,22 +132,21 @@ its own MPI calls; debug builds flag two such calls overlapping. At
 
 ### `Communicator` and `Group` are `Send + Sync`
 
-`Communicator` and `Group` both implement `Send` and `Sync`. Each wraps an
-integer index into a handle table, which carries no thread affinity, so
-handing either type to another thread is always safe — it is the lifecycle
-guard above, not this impl, that decides which thread may actually call MPI
-through it.
+`Communicator` and `Group` both implement `Send` and `Sync`. Each wraps an MPI
+handle held by value, which carries no thread affinity, so handing either type
+to another thread is always safe — it is the lifecycle guard above, not this
+impl, that decides which thread may actually call MPI through it.
 
 ### Synchronisation in the C layer
 
-The per-table atomics described in "Handle Tables" are the main
-synchronisation primitive in the C wrapper layer. The one mutex is
-`group_mutex`, which serialises the local MPI group calls that can write an
-object two threads share. The `GROUP_CALL` macro takes it only when MPI
+The C wrapper layer keeps no handle state, so it needs no atomics. Its one
+mutex is `group_mutex`, which serialises the local MPI group calls that can
+write an object two threads share. The `GROUP_CALL` macro takes it only when
+`group_calls_overlap` is set, which `ferrompi_init_thread` does when MPI
 granted `Serialized` or `Multiple` (below that the Rust guard admits one
-thread), holds it across one local group call at a time, never across a
-collective or blocking call, and no other lock is taken in the file. The
-calls that create a communicator from a group are collective, so they run
+thread). The macro holds it across one local group call at a time, never
+across a collective or blocking call, and no other lock is taken in the file.
+The calls that create a communicator from a group are collective, so they run
 outside it. The C layer adds no condition variables or barriers. At
 `ThreadLevel::Multiple`, every other correctness guarantee comes from the MPI
 implementation's own thread-safety contract: MPI guarantees that concurrent
@@ -167,8 +165,10 @@ describes the mechanism. What a caller sees, and must do, is stated in the
 
 The `guarded_extern!` macro in `src/ffi.rs` wraps every extern that returns
 `c_int`, except calls with no init/finalize precondition (the init call
-itself, lifecycle and version queries, error-message lookup), op-table
-bookkeeping that makes no MPI call, and calls made only from a `Drop` impl.
+itself, lifecycle and version queries, error-message lookup), calls made
+only from a `Drop` impl, and `ferrompi_op_create_user`, which `UserOp`'s
+constructors call under an in-flight token they hold from before they claim a
+slot.
 Anything whose return type isn't `c_int` — `ferrompi_wtime`'s `c_double`,
 the RMA mode-value getters' `void` — sits outside the macro regardless of
 whether it calls MPI. A wrapped call goes through `rt::enter` before
@@ -202,11 +202,10 @@ window (`LIVE_WINDOWS` in `src/window.rs`). On a skip the state stays
 `Finalizing` for the rest of the process and MPI stays initialized, with a
 stderr warning. Otherwise `rt::end_finalize` stores `Finalized`, waits again
 (the second drain) for the completion calls admitted in between, and
-`ferrompi_finalize` runs. Because the state is already `Finalized`, a handle
-whose drop is nested inside the finalize sweep — a request or op the sweep
-itself frees — makes no MPI call. `ferrompi_finalize` frees every inactive
-persistent request, live user op, group, datatype and communicator still
-registered (slot 0, `MPI_COMM_WORLD`, is skipped).
+`ferrompi_finalize` runs, which is `MPI_Finalize` alone. A communicator, group,
+derived datatype, user op or inactive persistent request still alive then is
+left to `MPI_Finalize`, and because the state is already `Finalized`, dropping
+one afterwards makes no MPI call.
 
 ### `UserOp` closure thread-safety contract
 
@@ -242,14 +241,15 @@ initialised with the op. Its `Drop` runs `ferrompi_op_free`, guarded only by
 `rt::drop_guard`. This ordering is mandatory: `ferrompi_op_free` runs
 `MPI_Op_free` first — MPI-4.1 §2.5.1 says it marks the op for deallocation
 and lets pending operations that use it complete normally, which is why the
-registration waits for its last holder — then drops the Rust-boxed closure,
-then reclaims the slot. Dropping the closure before freeing the op would be
-a use-after-free if an operation were still dispatching the trampoline. The
-finalize sweep in `ferrompi_finalize` frees any op still live when `Mpi` is
-dropped through this same `ferrompi_op_free` path, preserving the ordering
-there too. The full rationale is in `adr/0005-mpi-op-create.md` Decision 3,
-the handle-lifetime model in `adr/0007-buffer-safety-and-handle-lifetimes.md`,
-and the caller's rules in `UserOp`'s `# Dropping` rustdoc.
+registration waits for its last holder — and only when that returns success
+does `release_slot` drop the Rust-boxed closure and free its `REGISTRY` slot.
+Dropping the closure before freeing the op would be a use-after-free if an
+operation were still dispatching the trampoline. An op still live when `Mpi`
+is dropped is left to `MPI_Finalize`; its registration, dropped after
+finalize, makes no MPI call and only releases its slot. The full rationale is
+in `adr/0005-mpi-op-create.md` Decision 3, the handle-lifetime model in
+`adr/0007-buffer-safety-and-handle-lifetimes.md`, and the caller's rules in
+`UserOp`'s `# Dropping` rustdoc.
 
 ## C Layer Scope
 
@@ -257,10 +257,10 @@ The list below distinguishes what belongs in C from what belongs in Rust.
 
 ### What goes in C (`csrc/ferrompi.c`)
 
-- **Handle tables** — `comm_table`, `request_table`, `win_table`,
-  `group_table`, `datatype_table`, `op_table` (see "Handle Tables"); MPI
-  opaque handles cannot be stored in Rust without copying the allocation
-  strategy.
+- **Handle conversion** — the copy of each MPI handle into the `int64_t` it
+  crosses as, and back, with `-1` as the null handle (see "By-value
+  handles"); the handle types are defined by `mpi.h` and their representation
+  differs between libraries, so only C can make the copy.
 - **Large-count branching** — every scalar-count shim (e.g. `ferrompi_send`)
   uses the classic MPI call when the count fits `int`. Above `INT_MAX`, it
   uses the `_c` variant, which accepts `MPI_Count`, when `MPI_VERSION >= 4`,
@@ -324,8 +324,8 @@ The list below distinguishes what belongs in C from what belongs in Rust.
   map an FFI return code to the matching `Error` variant: `Error::Mpi {
   class, code, message, operation }` for a genuine MPI failure, and the
   appropriate non-`Mpi` variant (`Error::Finalized`,
-  `Error::ThreadLevelViolation`, `Error::NotSupported`,
-  `Error::ResourceExhausted`) for a Rust- or C-layer sentinel code (see
+  `Error::ThreadLevelViolation`, `Error::InvalidState`, `Error::NotSupported`,
+  `Error::InvalidArgument`) for a Rust- or C-layer sentinel code (see
   "`Error::check_with_op` and operation tags" for the `<tag>` rule, its
   named exception, and why both are crate-private).
 - **`catch_unwind + abort` panic fence** — the `rust_user_op_invoke`
@@ -362,8 +362,9 @@ with explicit `= N` discriminants and cross the FFI boundary raw (cast with
 through `tag_of::<T>()`. The discriminant values are an
 internal contract between the Rust enums and the C shim; any release may
 change them. A few other cross-FFI integer contracts rely on a sync
-comment: the sentinel codes carry one on both sides; the leaked-window
-marker, op-slot count and error-class order on one side only.
+comment: the sentinel codes, the user-op code (`FERROMPI_OP_USER`) and the
+user-op slot count carry one on both sides; the error-class order on one side
+only.
 
 ### Unconditional C switch
 
@@ -427,8 +428,8 @@ method shares its shim with a sibling method on the same type — the
 in-place collective variants, `allreduce_indexed`, and `allreduce_bytes` all
 call the same shim as their plain collective — where the tag is the Rust
 method name instead. `UserOp`'s constructors are a known exception: every
-failure path uses `"op_create"`, and a full op table is reported as
-`Error::ResourceExhausted` with resource `Operation`.
+failure path uses `"op_create"`, and a call that finds all 16 `REGISTRY` slots
+taken is reported as `Error::ResourceExhausted` with resource `Operation`.
 
 ### `install_errors_return` on comm-creating shims
 
