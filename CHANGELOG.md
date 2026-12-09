@@ -37,9 +37,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   returns `Error::ResourceExhausted` for a full table, and
   `ResourceKind::Window` is removed. Migration: delete any match arm that names
   `ResourceKind::Window`.
+- **Dropping an empty `Group` follows the thread rule of every other `Group`.**
+  The empty group (`MPI_GROUP_EMPTY`) is still never freed, but its drop now
+  passes the lifecycle guard: below `ThreadLevel::Serialized`, dropping it on a
+  thread other than the one that called `Mpi::init` or `Mpi::init_thread`
+  aborts the process, as dropping any other `Group` does. Migration: drop it on
+  the thread that initialised MPI, or initialise at `ThreadLevel::Serialized`
+  or above.
 
 ### Added
 
+- **MPI 5 standard ABI at run time.** ferrompi builds and runs against two
+  libraries that implement the MPI 5 standard ABI: MPICH 5.0.2 configured with
+  `--enable-mpi-abi` (select it with `MPICC=<prefix>/bin/mpicc_abi`) and Open
+  MPI 6.0.0rc4 configured with `--enable-standard-abi` (select it with
+  `MPI_PKG_CONFIG=ompi-forum-abi`). CI runs the whole suite on both. The shim
+  answers three cases locally, as the standard specifies, because those
+  libraries do not: communicator creation by a process outside the group, and
+  a matched probe of `MPI_PROC_NULL`, with an out-of-range tag still refused.
+  See "Building" in `docs/mpi-compatibility.md`.
+- **By-value handles design record.** `ferrompi::doc::adr_0009_by_value_handles`
+  in the API reference records why handles cross the C layer by value.
 - **Tutorial.** An HTML tutorial with diagrams, published beside the API
   reference at <https://cobre-rs.github.io/ferrompi/tutorial/>, teaches MPI
   through ferrompi programs. Its first chapter covers the MPI model: the
@@ -69,9 +87,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each lives. CI builds and runs every program in it, with the `rma` and
   `slurm` features, and checks that every excerpt of ferrompi's source in it
   still matches the file it quotes. The tenth reads the C layer: the interface
-  Rust calls, the handle tables and how threads share them, what a full
-  table leaves behind, the values it translates and the codes it returns
-  itself, the user-operation trampolines, finalize, and a C program that calls
+  Rust calls, the table that holds the closures of user operations, how
+  threads share it, what happens when it is full, the values it translates
+  and the codes it returns itself, the user-operation trampolines, finalize, and a C program that calls
   the layer without Rust. CI runs its Rust programs and checks its excerpts
   the same way. The eleventh covers the safety model: why a request whose drop
   waits is not enough, the scope and its invariant lifetimes, what a panic
@@ -101,7 +119,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`Error::Finalized` displays "MPI has been finalized or the Mpi handle
   dropped"** instead of "MPI has been finalized": it is also returned after
-  a dropped `Mpi` skipped `MPI_Finalize`, when MPI is still initialized.
+  a dropped `Mpi` skipped `MPI_Finalize`, when MPI is still initialized. The
+  new text keeps the old one as its prefix. Migration: a prefix match on the old
+  text and `matches!(err, Error::Finalized)` need no change; a comparison with
+  the whole old string must use the new text.
 - **Dropping `Mpi` no longer frees MPI objects that are still alive.**
   Communicators, groups, derived datatypes, user ops and inactive persistent
   requests (point-to-point and collective) are left to `MPI_Finalize`, which
@@ -114,23 +135,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   line for each one:
   `MPICH: freeing inactive persistent request … on communicator ….` It
   reports no request on another communicator. Dropping the persistent requests
-  before `Mpi` avoids the line.
+  before `Mpi` avoids the line. Migration: no change is needed; where an
+  object must be freed before `MPI_Finalize`, drop it before `Mpi`.
 - **A user-op `CollectiveOp`'s `Debug` prints `OpRegistration { slot: N, .. }`**
   instead of `OpRegistration { slot: N }`: the registration now also holds the
-  `MPI_Op`, which `Debug` leaves out.
+  `MPI_Op`, which `Debug` leaves out. Migration: no change is needed unless a
+  test compares the `Debug` text; update the expected string.
 - **`CustomDatatype`'s `Debug` prints `extent`, `true_lb` and `true_extent`**
-  and no longer prints the handle.
-- **Dropping an empty `Group` follows the thread rule of every other `Group`.**
-  The empty group (`MPI_GROUP_EMPTY`) is still never freed, but its drop now
-  passes the lifecycle guard: below `ThreadLevel::Serialized`, dropping it on a
-  thread other than the one that called `Mpi::init` or `Mpi::init_thread`
-  aborts the process, as dropping any other `Group` does.
+  and no longer prints the handle. Migration: no change is needed unless a test
+  compares the `Debug` text; update the expected string.
 
 ### Fixed
 
 - **After a failed `MPI_Init_thread`, `Mpi::init` and `Mpi::init_thread` return
   `Error::InvalidState`** without calling MPI again. They used to call
-  `MPI_Init_thread` a second time, which MPI does not permit.
+  `MPI_Init_thread` a second time, which MPI does not permit. Migration: no
+  change is needed; treat the first failed initialization as final.
 
 ## [0.7.0] - 2026-10-31
 
