@@ -949,7 +949,7 @@ search finds them all:</p>
 
 <pre data-lang="bash"><code>git grep -n 'ferrompi_barrier\b' -- src csrc</code></pre>
 
-<pre class="output"><code>csrc/ferrompi.c:605:int ferrompi_barrier(int64_t comm_handle) {
+<pre class="output"><code>csrc/ferrompi.c:612:int ferrompi_barrier(int64_t comm_handle) {
 csrc/ferrompi.h:228:int ferrompi_barrier(int64_t comm);
 src/comm/blocking.rs:27:        // ferrompi_barrier delegates to MPI_Barrier which requires no buffers; only a
 src/comm/blocking.rs:29:        let ret = unsafe { ffi::ferrompi_barrier(self.handle) };
