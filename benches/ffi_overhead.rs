@@ -942,9 +942,9 @@ fn main() {
         let shim1 = move || {
             let (mut rreq, mut sreq, mut rtype) = (0i64, 0i64, 0i64);
             let (rbuf, sbuf) = (black_box(rp_s).cast(), black_box(sp_s).cast());
-            // SAFETY: sp_s/rp_s point into send_s/recv_s, which outlive this closure;
-            // the two ferrompi_wait calls below complete both requests before it
-            // returns, and write back the null handle, so nothing frees them again.
+            // SAFETY: sp_s/rp_s point into send_s/recv_s, which outlive this closure; each wait
+            // completes its request and nulls its handle. The null status skips the status fill
+            // Request::wait pays; it stays so the arm compares with the frozen reference builds.
             unsafe {
                 ferrompi_irecv(rbuf, 1, SHIM_F64, 0, 0, shim_world, &mut rreq, &mut rtype);
                 ferrompi_isend(sbuf, 1, SHIM_F64, 0, 0, shim_world, &mut sreq);

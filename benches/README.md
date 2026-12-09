@@ -386,6 +386,100 @@ The largest |A/A| of a kept slot over the three sessions, for `0.6.0`, `pre-coun
 0.6 and 1.5 ns in set M and 1.5, 1.9 and 1.5 ns in set Z. Two slots of the second session exceeded 2 ns (−2.3 ns in set F,
 −2.1 ns in set M) and were re-run once each; the re-runs read −0.1 and −0.3 ns.
 
+### 0.8.0 release check
+
+The budgets were measured again on the release candidate on 2026-12-09, on local MPICH 4.2.3
+(`ch4:ofi`), a singleton, on an i7-12700KF. Two bench binaries ran: `H0` (`ec40113`), the commit
+before handles started to become plain values, which still carries the 0.7.0 request path, and
+`head` (`4b3229e`), the release candidate. Both were built with one pinned toolchain, rustc
+1.100.1 (20ddd0171 2026-11-25) with its bundled LLD 23.1.5 and GCC 15.2.0 (Ubuntu
+15.2.0-16ubuntu1), and `readelf -p .comment` shows the same three lines on both binaries: the
+toolchain alone moves some cases by several ns. `H0` is never rebuilt.
+
+A session runs set F (`funneled`, `taskset -c 0-7`), set M (`multiple`, `taskset -c 0-7`) and
+set Z (`multiple`, `taskset -c 0,2,4,6,8,10,12,14`), in that order, each as `H0` `head` `head`
+`H0` four times: 8 slots of each binary per set. A session starts only when the one-minute load
+is below 0.9 and at least 8 GiB of memory is available. A slot whose
+`A/A direct iallreduce+wait` delta exceeded 2 ns in absolute value would have been re-run, at
+most four attempts; none was. Three such sessions ran at least 15 minutes apart. In each session
+a binary's value for a case is the median of its 8 slots' deltas, ferrompi minus direct. The
+shim share is the head's own raw-against-shim delta, with no reference build, and the report
+rows are the head's own deltas; every other row is the increase over `H0`, the head's median
+delta minus that of `H0`. Rows marked per request are divided by their request count. The table
+gives the three session values, to three decimals, and their median, rounded to two, which
+decides the verdict.
+
+The shim share is at most 2 ns per request plus the case's A/A allowance divided by its request
+count, the allowance being the head's largest set F |A/A|. X must improve: the increase over
+`H0` is at most −max(5, the larger set F allowance) ns per request. B, Y, Z and P keep their
+0.7.0 limits, with `H0` in the reference's place and the allowances of these sessions. The
+8-thread request row compares `8x(isend+irecv)+waitall T=8` with `H0`, which stands in for the
+0.7.0 library on that case; its allowance is noise-aware, the larger of the two binaries' set Z
+allowances summed and 53.10 ns, the spread of `H0`'s own session medians on the case. The two
+rust/shim growth rows hold the increase over `H0` of the Rust layer's own cost above the shim to
+the shim-share cap, with the larger set F allowance of the two binaries. They are not release
+budgets: a row past its cap is attributed to a part of the Rust request path and reviewed.
+
+| Budget | Case | Level, pinning | Reference | Session values | Median | Limit | Verdict |
+|---|---|---|---|---|---|---|---|
+| shim share | shim isend+irecv+wait (per request, over 2) | funneled, `taskset -c 0-7` | none (raw arm) | +4.275, +4.400, +4.275 | +4.28 | ≤ 2 + 1.70 / 2 = 2.85 | MISSED |
+| shim share | shim 8x(isend+irecv)+waitall (per request, over 16) | funneled, `taskset -c 0-7` | none (raw arm) | +4.169, +4.263, +4.256 | +4.26 | ≤ 2 + 1.70 / 16 = 2.11 | MISSED |
+| X | 8x(isend+irecv)+waitall (per request, over 16) | funneled, `taskset -c 0-7` | `H0` | −12.669, −12.309, −12.653 | −12.65 | ≤ −max(5, 1.70) = −5.00 | met |
+| B | allreduce f64 sum | funneled, `taskset -c 0-7` | `H0` | −0.200, −0.200, −0.050 | −0.20 | ≤ 1 + max(0.90, 1.70) = 2.70 | met |
+| B | allreduce u64 bor | funneled, `taskset -c 0-7` | `H0` | −0.300, −0.150, 0.000 | −0.15 | ≤ 1 + max(0.90, 1.70) = 2.70 | met |
+| B | allgatherv u8 x64 | funneled, `taskset -c 0-7` | `H0` | −1.000, −1.150, −0.400 | −1.00 | ≤ 1 + max(0.90, 1.70) = 2.70 | met |
+| B | broadcast f64 | funneled, `taskset -c 0-7` | `H0` | −0.100, −0.200, −0.050 | −0.10 | ≤ 1 + max(0.90, 1.70) = 2.70 | met |
+| B | barrier | funneled, `taskset -c 0-7` | `H0` | −0.200, −0.200, −0.200 | −0.20 | ≤ 1 + max(0.90, 1.70) = 2.70 | met |
+| Y | group size T=1 | multiple, `taskset -c 0-7` | `H0` | +0.100, +0.100, +0.100 | +0.10 | ≤ 15 + 0.90 + 0.80 = 16.70 | met |
+| Y | group rank T=1 | multiple, `taskset -c 0-7` | `H0` | −0.200, −0.200, −0.200 | −0.20 | ≤ 15 + 0.90 + 0.80 = 16.70 | met |
+| Z | group size T=8 | multiple, `taskset -c 0,2,4,6,8,10,12,14` | `H0` | −0.200, −0.200, −0.150 | −0.20 | ≤ 30 + 0.90 + 1.30 = 32.20 | met |
+| Z | group rank T=8 | multiple, `taskset -c 0,2,4,6,8,10,12,14` | `H0` | −0.200, −0.200, −0.200 | −0.20 | ≤ 30 + 0.90 + 1.30 = 32.20 | met |
+| P | persistent start+wait (per request, over 2) | funneled, `taskset -c 0-7` | `H0` | −1.475, −1.225, −1.325 | −1.33 | ≤ 15 + max(0.90, 1.70) = 16.70 | met |
+| P | 8x persistent start_all+wait_all (per request, over 16) | funneled, `taskset -c 0-7` | `H0` | −8.512, −8.378, −8.441 | −8.44 | ≤ 15 + max(0.90, 1.70) = 16.70 | met |
+| report | iallreduce+wait | funneled, `taskset -c 0-7` | none (own delta) | +11.450, +10.950, +11.650 | +11.45 | report only | report |
+| report | rust/shim isend+irecv+wait (per request, over 2) | funneled, `taskset -c 0-7` | none (own delta) | +10.825, +10.775, +10.750 | +10.78 | report only | report |
+| report | rust/shim 8x(isend+irecv)+waitall (per request, over 16) | funneled, `taskset -c 0-7` | none (own delta) | +9.703, +9.675, +9.331 | +9.68 | report only | report |
+| report | 8x(isend+irecv)+waitall T=8 | multiple, `taskset -c 0,2,4,6,8,10,12,14` | none (own delta) | +1040.550, +932.700, +976.750 | +976.75 | report only | report |
+| 8-thread requests | 8x(isend+irecv)+waitall T=8 | multiple, `taskset -c 0,2,4,6,8,10,12,14` | `H0` | −474.700, −557.450, −471.450 | −474.70 | ≤ max(0.90 + 1.30, 53.10) = 53.10 | met |
+| rust/shim growth | rust/shim isend+irecv+wait (per request, over 2) | funneled, `taskset -c 0-7` | `H0` | +3.950, +3.950, +3.825 | +3.95 | ≤ 2 + 1.70 / 2 = 2.85 | PAST |
+| rust/shim growth | rust/shim 8x(isend+irecv)+waitall (per request, over 16) | funneled, `taskset -c 0-7` | `H0` | +0.434, +0.519, −0.338 | +0.43 | ≤ 2 + 1.70 / 16 = 2.11 | within |
+
+The largest |A/A| of a kept slot over the three sessions, for `H0` and `head`, was 0.9 and
+1.7 ns in set F, 0.9 and 0.8 ns in set M and 0.9 and 1.3 ns in set Z.
+
+**Interim reading.** After requests became plain values (commit `0af4aeb`), the same protocol
+read the shim share at +4.33 and +4.03 ns per request, above that run's limits of 2.35 and 2.04.
+Every other budget was met, and the verdict on the shim share was deferred to this check.
+
+**First reading and the shim change that followed.** With every handle kind a plain value
+(commit `7fd8f17`), the shim share read +3.65 and +4.67 ns per request, above 2.50 and 2.06. The
+C shim's request path was then trimmed (commit `8e2de0e`): the wait-all now writes each request
+back, settles its done flag and finds the first failed request in one pass instead of three, and
+no longer zero-fills its done flags first. The single-request send, receive and wait hold only
+the MPI call, the handle conversions and the compiler's default hardening, and were left alone.
+
+**rust/shim growth.** At `0af4aeb` the single-request growth row read +3.45 ns per request
+against 2.35. Two builds of that commit, one without the receive datatype that the scope stores
+for each receive request and one without the scope's copy of the request handle as well, split
+the row: the stored datatype accounted for 3.70 per request and the handle copy for −0.75, below
+the A/A term, so the row was assigned to the stored datatype. Removing it also skipped the
+receive's status conversion, which `H0` pays as well; with the conversion kept, the stored
+datatype alone accounted for −0.65 per request, below the A/A term. The row was recorded, with
+no change to the code. At `7fd8f17` it read +4.88 against 2.60, and at this check it reads +3.95
+against 2.85; the shim change in between did not touch the receive datatype's path, and both
+readings are recorded the same way.
+
+**Verdict at the release candidate.** At `4b3229e`, X, B, Y, Z and P are met, and so is the
+8-thread request row (−474.70 against 53.10); a reading of the request path at that commit
+(every send and receive posting, the six completion calls and the wait-all, in the Rust layer
+and the C shim) finds no process-wide object that every thread writes. The shim share misses on
+both cases, +4.28 and +4.26 ns per request against 2.85 and 2.11, down from about 14.7 and 16.2
+for `H0` in the same sessions. What is left in the shim around the MPI call is structural (the
+handle conversions, the datatype lookup, the count checks and the handle write-back), and a
+32-byte code shift with no instruction changed moved these rows by up to 0.70 ns per request.
+The maintainer accepted the measured shim share for 0.8.0, and the 2 ns budget stays for later
+releases.
+
 ## Design notes
 
 - `criterion_main!` is intentionally **not** used. That macro defines its own `fn main`
