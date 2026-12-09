@@ -171,14 +171,13 @@ impl CustomDatatype {
     ///
     /// * `T` — the element type to replicate; see
     ///   [Base types](CustomDatatype#base-types).
-    /// * `count` — number of elements; must be positive. MPI returns
-    ///   `MPI_ERR_COUNT` (or `MPI_ERR_ARG` on some implementations) for
-    ///   non-positive values.
+    /// * `count` — number of elements. Zero gives an empty datatype; a negative
+    ///   `count` is erroneous and returns an error.
     ///
     /// # Errors
     ///
     /// - [`Error::Mpi`] with class [`MpiErrorClass::Count`](crate::MpiErrorClass::Count)
-    ///   or [`MpiErrorClass::Arg`](crate::MpiErrorClass::Arg) — `count` is non-positive.
+    ///   or [`MpiErrorClass::Arg`](crate::MpiErrorClass::Arg) — `count` is negative.
     /// - [`Error::InvalidState`] — MPI is not initialized: no
     ///   [`Mpi::init`](crate::Mpi::init) or
     ///   [`Mpi::init_thread`](crate::Mpi::init_thread) call has returned yet.
@@ -212,8 +211,8 @@ impl CustomDatatype {
     ///
     /// * `T` — the element type of each block; see
     ///   [Base types](CustomDatatype#base-types).
-    /// * `count` — number of blocks. MPI returns `MPI_ERR_COUNT` (or
-    ///   `MPI_ERR_ARG` on some implementations) for zero or negative values.
+    /// * `count` — number of blocks. Zero gives an empty datatype; a negative
+    ///   `count` is erroneous and returns an error.
     /// * `blocklength` — number of base elements per block. Zero is accepted by
     ///   MPI and produces an empty-block type.
     /// * `stride` — number of base elements between the start of consecutive
@@ -223,7 +222,7 @@ impl CustomDatatype {
     ///
     /// - [`Error::Mpi`] with class [`MpiErrorClass::Count`](crate::MpiErrorClass::Count)
     ///   or [`MpiErrorClass::Arg`](crate::MpiErrorClass::Arg) — `count` is
-    ///   zero or negative.
+    ///   negative.
     /// - [`Error::InvalidState`] — MPI is not initialized: no
     ///   [`Mpi::init`](crate::Mpi::init) or
     ///   [`Mpi::init_thread`](crate::Mpi::init_thread) call has returned yet.
@@ -328,8 +327,10 @@ impl CustomDatatype {
     /// # Arguments
     ///
     /// * `lb` — new lower bound in bytes. Typically `0`.
-    /// * `extent` — total byte extent between consecutive elements of an array.
-    ///   MPI returns `MPI_ERR_ARG` for negative values.
+    /// * `extent` — byte distance between consecutive elements of an array. A
+    ///   negative `extent` is accepted by the MPI libraries ferrompi is tested on
+    ///   (MPICH 4.2 and 5.0, Open MPI 4.1, 5.0 and 6.0.0rc4); no promise is made
+    ///   for other libraries.
     ///
     /// # Common Use Case
     ///
@@ -340,9 +341,7 @@ impl CustomDatatype {
     ///
     /// # Errors
     ///
-    /// - [`Error::Mpi`] with class [`MpiErrorClass::Arg`](crate::MpiErrorClass::Arg)
-    ///   — `extent` is negative (implementation-defined; some MPI stacks may
-    ///   return a different class).
+    /// - [`Error::Mpi`] — MPI rejects the arguments.
     ///
     /// # Example
     ///
