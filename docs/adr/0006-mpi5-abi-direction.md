@@ -1,6 +1,6 @@
 # ADR-0006: MPI 5.0 Standard ABI Direction
 
-**Status:** Accepted — 2026-09-24; amended 2026-10-29
+**Status:** Accepted — 2026-09-24; amended 2026-10-29 and 2026-12-09
 
 ## Context
 
@@ -19,6 +19,8 @@ ferrompi's C shim is compiled against one selected MPI implementation's
 against every implementation's headers — source portability — not a single
 binary that runs against any conforming MPI library. Binary portability is
 what a ratified-ABI build adds.
+
+> **Amended 2026-12-09 — Handles by value and the ABI run-time builds in 0.8.0.** See [Amendments](#amendments).
 
 MPICH 4.3's `-DMPI_ABI` build defines `MPI_ABI_VERSION` but predates
 ratification: its error-handler and thread-level constants differ from the
@@ -39,6 +41,9 @@ alone cannot tell the draft header from the ratified one.
    is below 5.
 3. ferrompi supports the ratified-ABI build with run-time testing once it
    stores MPI handles by value instead of in the shim's handle tables.
+
+   > **Amended 2026-12-09 — Handles by value and the ABI run-time builds in 0.8.0.** See [Amendments](#amendments).
+
 4. A Rust-native ABI backend — ABI struct and constant declarations written
    directly in Rust, with no C shim — waits for a concrete requirement,
    such as interoperability with another MPI-using C library or dropping
@@ -50,6 +55,9 @@ alone cannot tell the draft header from the ratified one.
   until 0.8.0. CI's "MPI ABI stubs" job builds the crate and its examples
   against the MPI Forum's reference ABI stubs through their `mpicc_abi`
   wrapper; the stubs abort inside every non-trivial call, so nothing runs.
+
+  > **Amended 2026-12-09 — Handles by value and the ABI run-time builds in 0.8.0.** See [Amendments](#amendments).
+
 - The `DatatypeTag` and `ReduceOp` discriminants are internal (ADR-0003,
   amended 2026-09-24), which leaves room to encode them as ABI handle
   values later.
@@ -59,6 +67,8 @@ alone cannot tell the draft header from the ratified one.
   Decision 3.
 
   > **Amended 2026-10-29 — No handle accessor.** See [Amendments](#amendments).
+
+  > **Amended 2026-12-09 — Handles by value and the ABI run-time builds in 0.8.0.** See [Amendments](#amendments).
 
 - `docs/mpi-compatibility.md` is the reference for selecting an ABI build.
 
@@ -78,3 +88,13 @@ alone cannot tell the draft header from the ratified one.
 ### 2026-10-29 — No handle accessor
 
 0.7.0 removed `raw_handle()`; the public API exposes no handle value, not even an index into ferrompi's tables.
+
+> **Amended 2026-12-09 — Handles by value and the ABI run-time builds in 0.8.0.** See [Amendments](#amendments).
+
+### 2026-12-09 — Handles by value and the ABI run-time builds in 0.8.0
+
+ADR-0009 (`docs/adr/0009-by-value-handles.md`) records the by-value handle design.
+
+- Every MPI handle crosses the FFI by value, so the condition of Decision 3 is met. The C layer keeps no handle table, and a handle's 64-bit integer carries an MPICH integer, an Open MPI pointer or a standard ABI handle.
+- CI builds and runs the standard-ABI build on two implementations in the `abi-runtime` job. `docs/mpi-compatibility.md` names them and says how to select each. The "MPI ABI stubs" job still only builds, against the MPI Forum's reference stubs.
+- There is still no public handle accessor: `git grep raw_handle src` finds nothing, `mod ffi` is private, and the handle encoding is internal to the crate.
