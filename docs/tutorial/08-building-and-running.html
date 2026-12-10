@@ -58,7 +58,7 @@ apart.</p>
 in <code>Cargo.toml</code>:</p>
 
 <pre data-lang="toml"><code>[dependencies]
-ferrompi = "0.7"</code></pre>
+ferrompi = "0.8"</code></pre>
 
 <p>Two features add optional parts of the API. Neither needs another system
 library:</p>
@@ -74,7 +74,7 @@ library:</p>
 </div>
 
 <pre data-lang="toml"><code>[dependencies]
-ferrompi = { version = "0.7", features = ["rma", "slurm"] }</code></pre>
+ferrompi = { version = "0.8", features = ["rma", "slurm"] }</code></pre>
 
 <p>The machine that builds the program needs an MPI library with its headers,
 as <a href="index.html#before-you-start">Before you start</a> describes, and
@@ -192,17 +192,17 @@ leaves notes for people on standard error. <code>cargo build -vv</code> shows
 both, each line prefixed with the package’s name. Among the cc crate’s own
 lines, the build above printed:</p>
 
-<pre class="output"><code>[ferrompi 0.7.0] cargo:rerun-if-changed=csrc/ferrompi.c
-[ferrompi 0.7.0] cargo:rerun-if-changed=csrc/ferrompi.h
-[ferrompi 0.7.0] cargo:rerun-if-env-changed=MPI_PKG_CONFIG
-[ferrompi 0.7.0] cargo:rerun-if-env-changed=MPICC
-[ferrompi 0.7.0] cargo:rerun-if-env-changed=CRAY_MPICH_DIR
-[ferrompi 0.7.0] cargo:rerun-if-env-changed=PATH
-[ferrompi 0.7.0] Found MPI via MPICC=$PREFIX/bin/mpicc
-[ferrompi 0.7.0] cargo:rustc-link-lib=static=ferrompi
-[ferrompi 0.7.0] cargo:rustc-link-search=native=…/target/debug/build/ferrompi/…/out
-[ferrompi 0.7.0] cargo:rustc-link-search=native=$PREFIX/lib
-[ferrompi 0.7.0] cargo:rustc-link-lib=mpi</code></pre>
+<pre class="output"><code>[ferrompi 0.8.0] cargo:rerun-if-changed=csrc/ferrompi.c
+[ferrompi 0.8.0] cargo:rerun-if-changed=csrc/ferrompi.h
+[ferrompi 0.8.0] cargo:rerun-if-env-changed=MPI_PKG_CONFIG
+[ferrompi 0.8.0] cargo:rerun-if-env-changed=MPICC
+[ferrompi 0.8.0] cargo:rerun-if-env-changed=CRAY_MPICH_DIR
+[ferrompi 0.8.0] cargo:rerun-if-env-changed=PATH
+[ferrompi 0.8.0] Found MPI via MPICC=$PREFIX/bin/mpicc
+[ferrompi 0.8.0] cargo:rustc-link-lib=static=ferrompi
+[ferrompi 0.8.0] cargo:rustc-link-search=native=…/target/debug/build/ferrompi/…/out
+[ferrompi 0.8.0] cargo:rustc-link-search=native=$PREFIX/lib
+[ferrompi 0.8.0] cargo:rustc-link-lib=mpi</code></pre>
 
 <ul>
   <li>The <code>rerun-if</code> lines say when cargo must run the script
@@ -285,7 +285,7 @@ wrong one:</p>
 
 <pre data-lang="bash"><code>MPICC=/opt/nowhere/bin/mpicc cargo build --example hello_world</code></pre>
 
-<pre class="output"><code>error: failed to run custom build command for `ferrompi v0.7.0 (…)`
+<pre class="output"><code>error: failed to run custom build command for `ferrompi v0.8.0 (…)`
 …
   --- stderr
   thread 'main' (…) panicked at build.rs:70:61:
