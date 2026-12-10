@@ -109,15 +109,33 @@ fn main() {
     // ========================================================================
     // Test 5: group construction is not associated with any communicator
     //
-    // MPI_Group_incl takes no communicator argument. Since MPI 4.0, an error
-    // raised by such a call is delivered through MPI_COMM_SELF's error
-    // handler, whose default is MPI_ERRORS_ARE_FATAL. Rank 999 is out of
-    // range for every group size used in this test suite.
+    // MPI_Group_incl takes no communicator argument. Open MPI 5 raises an
+    // out-of-range rank through MPI_COMM_WORLD's error handler, so this test
+    // does not depend on the handler of MPI_COMM_SELF (see Test 5b). Rank 999
+    // is out of range for every group size used in this test suite.
     // ========================================================================
     {
         let group = world.group().expect("group failed");
         let ok = expect_class(group.include(&[999]), MpiErrorClass::Rank);
         report(&world, rank, ok, "group include rank=999 -> Rank");
+    }
+
+    // ========================================================================
+    // Test 5b: an out-of-range rank in MPI_Group_excl returns Err(class: Rank)
+    //
+    // MPI-4.1 section 9.3 delivers an error that no object is associated
+    // with through MPI_COMM_SELF's error handler, whose default is
+    // MPI_ERRORS_ARE_FATAL, and Open MPI 5 raises this one that way when its
+    // mpi_compat_mpi3 parameter is false. By default Open MPI 5 uses
+    // MPI_COMM_WORLD's handler, and MPICH 4.2 falls back to it while
+    // MPI_COMM_SELF's is unset, so the test pins the MPI_ERRORS_RETURN
+    // install on MPI_COMM_SELF only under OMPI_MCA_mpi_compat_mpi3=0;
+    // anywhere else it checks that the error returns.
+    // ========================================================================
+    {
+        let group = world.group().expect("group failed");
+        let ok = expect_class(group.exclude(&[999]), MpiErrorClass::Rank);
+        report(&world, rank, ok, "group exclude rank=999 -> Rank");
     }
 
     // ========================================================================
@@ -164,7 +182,7 @@ fn main() {
     world.barrier().expect("final barrier failed");
     if rank == 0 {
         println!("\n========================================");
-        println!("All errhandler tests passed! (7 tests)");
+        println!("All errhandler tests passed! (8 tests)");
         println!("========================================");
     }
 }

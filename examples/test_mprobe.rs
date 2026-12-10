@@ -9,7 +9,9 @@
 //! 3. `improbe` returns a queued message, and `mrecv` receives it.
 //! 4. A probe of `Source::ProcNull` returns at once. Its message receives
 //!    nothing and leaves the buffer alone, and one that is dropped is discarded
-//!    like any other.
+//!    like any other. A tag above `MPI_TAG_UB` is refused with class `Tag`, as
+//!    for any probe; where no tag is above it, as with Open MPI's default PML,
+//!    there is nothing to refuse.
 //! 5. Dropping a `Message` receives it: the synchronous send it matched
 //!    completes, and the next message with that tag is the one sent after it.
 //! 6. An `mrecv` into a buffer that is too small returns class `Truncate`.
@@ -112,6 +114,16 @@ fn main() {
         &world,
         ok,
         "a probe of ProcNull matches a message of no data",
+    );
+    let ok = common::tag_ub(&world).checked_add(1).is_none_or(|above| {
+        common::class_of(&world.mprobe::<f64>(Source::ProcNull, above)) == Some(MpiErrorClass::Tag)
+            && common::class_of(&world.improbe::<f64>(Source::ProcNull, above))
+                == Some(MpiErrorClass::Tag)
+    });
+    common::check(
+        &world,
+        ok,
+        "a probe of ProcNull refuses a tag above MPI_TAG_UB",
     );
 
     // 5. A dropped message is received: the synchronous send completes. The

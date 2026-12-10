@@ -10,9 +10,9 @@
 //! 2. A request the closure never waits is completed by the epoch before it
 //!    unlocks, whether the closure returns `Ok`, returns an error or panics.
 //!    Rank 0 runs many `lock` epochs per exit, each posting one `rput` it
-//!    never waits. That the epoch completed the request is checked by the
-//!    `checks_that_need_mpi` unit test in `src/lib.rs`, which can read the
-//!    request's table slot.
+//!    never waits. The `checks_that_need_mpi` unit test in `src/lib.rs` runs the
+//!    same epochs and checks that each ends as asked; it exercises the epoch's
+//!    completion of the request without observing it.
 //!
 //! Run with: mpiexec -n 2 ./target/debug/examples/test_rma_rput
 // mpi-test: np=2
@@ -66,7 +66,7 @@ fn main() {
 
     assert!(
         size >= 2,
-        "test_rma_rput requires exactly 2 processes, got {size}"
+        "test_rma_rput requires at least 2 processes, got {size}"
     );
 
     let mut local_ok = true;
@@ -133,8 +133,8 @@ fn main() {
         }
     }
 
-    world.barrier().expect("barrier after test 1 failed");
-    if rank == 0 && local_ok {
+    common::check(&world, local_ok, "test_rma_rput: Test 1");
+    if rank == 0 {
         println!("PASS: PassiveEpoch::rput with local completion");
     }
 

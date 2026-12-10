@@ -1,5 +1,9 @@
 //! Process-wide FFI lifecycle guard:
 //! `Uninit -> Initializing -> Active(level) -> Finalizing -> Finalized`.
+//! `Initializing` also ends in `InitFailed`, when `MPI_Init_thread` fails, or
+//! in `Finalized`, when MPI turns out to be finalized already. Both are
+//! terminal: nothing returns to `Uninit`, so a second `MPI_Init_thread`,
+//! which is erroneous after a failed one (MPI-4.1 §11.2.1), is never made.
 //!
 //! [`enter`] is called by every guarded extern wrapper in [`crate::ffi`] and
 //! rejects the call, without touching MPI: in `Uninit`; in `Initializing` on
@@ -13,11 +17,11 @@
 //! check for a `Drop` impl, which cannot return `Err`: it skips the MPI call
 //! silently once finalizing, and aborts the process on a wrong-thread drop
 //! below `Serialized`. `Initializing` is a transient state held only between
-//! [`begin_init`] and [`activate`]/[`abandon_init`]: `Mpi::init_thread` reads
-//! the world's rank and size in it, so `enter` admits the initializing thread
-//! there. `drop_guard` passes `Uninit` and `Initializing` through: a handle
-//! reaches a caller only after [`activate`], so none exists yet for a `Drop`
-//! impl to free.
+//! [`begin_init`] and [`activate`]/[`init_failed`]/[`init_found_finalized`]:
+//! `Mpi::init_thread` reads the world's rank and size in it, so `enter` admits
+//! the initializing thread there. `drop_guard` passes `Uninit`,
+//! `Initializing` and `InitFailed` through: a handle reaches a caller only
+//! after [`activate`], so none exists yet for a `Drop` impl to free.
 //!
 //! Finalizing is two steps. [`begin_finalize`] stores `Finalizing`, which
 //! refuses new calls, waits for the nonblocking scopes open on other threads
@@ -55,7 +59,9 @@
 
 use std::cell::Cell;
 use std::io::Write;
+use std::mem::ManuallyDrop;
 use std::os::raw::c_int;
+use std::ptr;
 #[cfg(debug_assertions)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -73,6 +79,7 @@ const ACTIVE_MULTIPLE: u8 = 4;
 const FINALIZED: u8 = 5;
 const INITIALIZING: u8 = 6;
 const FINALIZING: u8 = 7;
+const INIT_FAILED: u8 = 8;
 
 static STATE: AtomicU8 = AtomicU8::new(UNINIT);
 
@@ -83,8 +90,9 @@ static LEVEL: AtomicU8 = AtomicU8::new(ThreadLevel::Single as u8);
 
 thread_local! {
     /// Set by `begin_init` on the thread that wins it and cleared by
-    /// `abandon_init`, so at most one thread has it set. `Mpi` is `!Send`, so
-    /// that thread also makes every later write of `STATE`.
+    /// `init_failed` or `init_found_finalized`, so at most one thread has it
+    /// set. `Mpi` is `!Send`, so that thread also makes every later write of
+    /// `STATE`.
     static ON_INIT_THREAD: Cell<bool> = const { Cell::new(false) };
 
     /// This thread's index into `IN_FLIGHT`, `LIVE_SCOPES` and `LIVE_HANDLES`;
@@ -169,7 +177,8 @@ impl Drop for ScopeToken {
 /// until MPI received it. Unlike a [`ScopeToken`] it is movable: it keeps
 /// no thread-local count and can be dropped on any thread, so it always counts in
 /// its shard and [`begin_finalize`] never waits for it. [`live_handle_tokens`]
-/// feeds the skip decision of `Mpi::drop`.
+/// feeds the skip decision of `Mpi::drop`. A token may also be released through
+/// a [`HandleTokenRelease`].
 #[must_use]
 pub(crate) struct HandleToken(&'static Shard);
 
@@ -214,6 +223,49 @@ impl Drop for HandleTokens {
     }
 }
 
+/// Releases the [`HandleToken`]s put into it, with one decrement per run of
+/// consecutive tokens counted in the same shard; the last run is released when
+/// this drops. The release-side twin of [`HandleTokens`].
+#[must_use]
+pub(crate) struct HandleTokenRelease {
+    shard: Cell<Option<&'static Shard>>,
+    held: Cell<usize>,
+}
+
+impl HandleTokenRelease {
+    pub(crate) fn new() -> Self {
+        Self {
+            shard: Cell::new(None),
+            held: Cell::new(0),
+        }
+    }
+
+    /// Takes over `token`'s count, subtracted when its run ends.
+    #[inline]
+    pub(crate) fn put(&self, token: HandleToken) {
+        let shard = ManuallyDrop::new(token).0;
+        if !self.shard.get().is_some_and(|held| ptr::eq(held, shard)) {
+            self.release_run();
+            self.shard.set(Some(shard));
+        }
+        self.held.set(self.held.get() + 1);
+    }
+
+    fn release_run(&self) {
+        if let Some(shard) = self.shard.get() {
+            // Release: as in `HandleToken`'s drop.
+            shard.0.fetch_sub(self.held.replace(0), Ordering::Release);
+        }
+    }
+}
+
+impl Drop for HandleTokenRelease {
+    #[inline]
+    fn drop(&mut self) {
+        self.release_run();
+    }
+}
+
 /// This thread's shard of `shards`, taken round-robin on first use and kept.
 /// `IN_FLIGHT`, `LIVE_SCOPES` and `LIVE_HANDLES` all go through it, so a thread
 /// uses one index in all three.
@@ -239,42 +291,54 @@ fn assign_shard(shards: &'static [Shard; SHARDS]) -> &'static Shard {
 
 /// Move `Uninit` to `Initializing` and mark the calling thread as the init
 /// thread, serialising concurrent `Mpi::init`/`init_thread` calls. Returns
-/// `Err(Error::Finalized)` once state is `Finalizing` or `Finalized`, and
+/// `Err(Error::Finalized)` once state is `Finalizing` or `Finalized`,
+/// `Err(Error::InvalidState)` once state is `InitFailed`, and
 /// `Err(Error::AlreadyInitialized)` for any other state (an `Mpi` is alive, or
 /// another thread is already initialising).
 /// Called once, at the top of `Mpi::init_thread`; every path out of that
-/// function afterward reaches either [`activate`] or [`abandon_init`].
+/// function afterward reaches [`activate`], [`init_failed`] or
+/// [`init_found_finalized`].
 pub(crate) fn begin_init() -> Result<()> {
-    // Relaxed: the winner needs no order with an earlier writer of `Uninit`.
-    // That value is the initial one or `abandon_init`'s, and no later call
-    // rests on the calls an abandoned attempt made: `MPI_Finalized` may be
-    // called at any time and by several threads at once (MPI-4.1 §11.4.1),
-    // and after an `MPI_Init_thread` that failed a second one is erroneous
-    // whichever thread makes it (MPI-4.1 §11.2.1). A losing thread returns
-    // without calling MPI, whatever value its compare-exchange read.
+    // Relaxed: `Uninit` is only the initial value and nothing stores it again,
+    // so the winner needs no order with an earlier writer. A losing thread
+    // returns without calling MPI, whatever value its compare-exchange read:
+    // after an `MPI_Init_thread` that failed a second one is erroneous
+    // whichever thread makes it (MPI-4.1 §11.2.1).
     match STATE.compare_exchange(UNINIT, INITIALIZING, Ordering::Relaxed, Ordering::Relaxed) {
         Ok(_) => {
             ON_INIT_THREAD.with(|c| c.set(true));
             Ok(())
         }
         Err(FINALIZING | FINALIZED) => Err(Error::Finalized),
+        Err(INIT_FAILED) => Err(Error::InvalidState {
+            reason: "MPI_Init_thread failed earlier in this process",
+        }),
         Err(_) => Err(Error::AlreadyInitialized),
     }
 }
 
 /// Take the init-thread mark off the calling thread and move `Initializing`
-/// back to `Uninit`. Called when `Mpi::init_thread` does not complete after
-/// [`begin_init`] succeeded: MPI turned out already finalized, or
-/// `MPI_Init_thread` itself failed. Only the thread that won `begin_init`'s
-/// compare-exchange calls this, so a plain store is safe.
-pub(crate) fn abandon_init() {
-    // The mark first: once the state is given back, another thread can win
-    // `begin_init` and set its own.
+/// to `InitFailed`, which nothing leaves. Called by `Mpi::init_thread` when
+/// `MPI_Init_thread` returns non-zero. Only the thread that won
+/// `begin_init`'s compare-exchange calls this, so a plain store is safe, and
+/// Relaxed suffices: no call is admitted on this state, and `begin_init`'s
+/// compare-exchange reads any value.
+pub(crate) fn init_failed() {
+    // The mark first: the store makes the state visible.
     ON_INIT_THREAD.with(|c| c.set(false));
-    // Relaxed: no reader needs the store ordered. The guard refuses a thread
-    // without the mark in `Uninit` as in `Initializing`, and the next
-    // `begin_init` needs no order with this thread (see there).
-    STATE.store(UNINIT, Ordering::Relaxed);
+    STATE.store(INIT_FAILED, Ordering::Relaxed);
+}
+
+/// Take the init-thread mark off the calling thread and move `Initializing`
+/// to `Finalized`. Called by `Mpi::init_thread` when `MPI_Finalized` reports
+/// that MPI is already finalized. Only the thread that won `begin_init`'s
+/// compare-exchange calls this, so a plain store is safe, and Relaxed
+/// suffices: no call is admitted on this state, and `begin_init`'s
+/// compare-exchange reads any value.
+pub(crate) fn init_found_finalized() {
+    // The mark first: the store makes the state visible.
+    ON_INIT_THREAD.with(|c| c.set(false));
+    STATE.store(FINALIZED, Ordering::Relaxed);
 }
 
 /// Move `Initializing` to `Active(level)`. Called once, from
@@ -403,14 +467,6 @@ pub(crate) fn open_handle_tokens(n: usize) -> std::result::Result<HandleTokens, 
     })
 }
 
-/// Takes back one count a forgotten [`HandleToken`] left on this thread's shard,
-/// so a test that leaks a token on purpose does not keep the sum raised for the
-/// rest of the process.
-#[cfg(test)]
-pub(crate) fn release_forgotten_handle_token() {
-    shard(&LIVE_HANDLES).0.fetch_sub(1, Ordering::Release);
-}
-
 /// How many persistent requests are active and matched messages are unreceived,
 /// summed over the shards of `LIVE_HANDLES`. Read by `Mpi::drop` after
 /// [`begin_finalize`], which does not wait for them: a nonzero sum makes it
@@ -429,9 +485,10 @@ pub(crate) fn release_forgotten_handle_token() {
 ///   cause a skip that was not needed, never a missed one. So can a start or a
 ///   probe the guarded call refuses after the open succeeded, and a probe that
 ///   failed or matched nothing, each of which gives the count back after its
-///   call returned, and a `wait`, a `test`, an `mrecv` or the discard of a
-///   dropped message racing `Mpi::drop`, which releases its token after its own
-///   call returned.
+///   call returned, and a `wait`, a `test`, a `PersistentRequest::wait_all`, an
+///   `mrecv` or the discard of a dropped message racing `Mpi::drop`, which
+///   releases its token after its own call returned (`wait_all` releases its
+///   tokens in one batch, after `MPI_Waitall` returned).
 /// - Every write to a shard is a read-modify-write, so each Release decrement
 ///   heads a release sequence holding all later writes, whichever thread made
 ///   them. A load that sees a shard without a request's count read that
@@ -612,10 +669,11 @@ fn enter_other(state: u8) -> std::result::Result<InFlight, c_int> {
 #[cold]
 #[inline(never)]
 fn enter_before_active() -> std::result::Result<InFlight, c_int> {
-    // `begin_init` sets the mark and `abandon_init` clears it, so in these two
-    // states it is set only on the thread that holds `Initializing`. A thread
-    // without it that read one of them late, after `activate`'s store, holds
-    // no handle that would order the two: it is refused, never admitted.
+    // `begin_init` sets the mark and `init_failed`/`init_found_finalized` clear
+    // it, so in these two states it is set only on the thread that holds
+    // `Initializing`. A thread without it that read one of them late, after
+    // `activate`'s store, holds no handle that would order the two: it is
+    // refused, never admitted.
     if ON_INIT_THREAD.with(Cell::get) {
         return Ok(InFlight(None));
     }
@@ -862,10 +920,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        abandon_init, begin_init, check, check_completion, drain_shards, enter, enter_completion,
-        live_handle_tokens, open_handle_tokens, open_scope, scopes_on_this_thread, shard,
-        HandleToken, HandleTokens, InFlight, Shard, COUNTED_HERE, FERROMPI_ERR_NOT_INITIALIZED,
-        IN_FLIGHT, LIVE_HANDLES, LIVE_SCOPES, ON_INIT_THREAD, SHARDS,
+        begin_init, check, check_completion, drain_shards, enter, enter_completion, init_failed,
+        live_handle_tokens, open_handle_tokens, open_scope, scopes_on_this_thread, shard, Error,
+        HandleToken, HandleTokenRelease, HandleTokens, InFlight, Shard, COUNTED_HERE,
+        FERROMPI_ERR_NOT_INITIALIZED, IN_FLIGHT, LIVE_HANDLES, LIVE_SCOPES, ON_INIT_THREAD, SHARDS,
     };
     #[cfg(debug_assertions)]
     use super::{release_in_call_flag, take_in_call_flag, CallFlag};
@@ -986,7 +1044,8 @@ mod tests {
 
     /// The one test of a default run that moves the state: no test that runs
     /// beside it tells `Uninit` from `Initializing` on a thread that is not
-    /// initializing. The ignored test that initializes MPI runs alone.
+    /// initializing. The ignored test that initializes MPI runs alone. The
+    /// state it leaves, `InitFailed`, answers every guard as `Uninit` does.
     #[test]
     fn only_the_initializing_thread_is_admitted_while_initializing() {
         fn elsewhere() -> std::result::Result<bool, c_int> {
@@ -1003,13 +1062,54 @@ mod tests {
         assert_eq!(outcome(enter_completion()), Ok(false));
         assert_eq!(elsewhere(), Err(FERROMPI_ERR_NOT_INITIALIZED));
 
-        abandon_init();
+        init_failed();
         assert!(!ON_INIT_THREAD.with(Cell::get));
         assert_eq!(outcome(enter()), Err(FERROMPI_ERR_NOT_INITIALIZED));
         assert_eq!(elsewhere(), Err(FERROMPI_ERR_NOT_INITIALIZED));
+        assert!(matches!(begin_init(), Err(Error::InvalidState { .. })));
+    }
 
-        begin_init().expect("abandon_init gave the state back");
-        abandon_init();
+    /// A thread that holds no handle is admitted by the counted path and reads
+    /// what the initializing thread wrote before `activate`. Only `activate`'s
+    /// Release store of `STATE`, acquired by the SeqCst load in
+    /// `enter_counted`, orders that read after the write: with a Relaxed store
+    /// Miri reports a data race. The test leaves the lifecycle state `Active`
+    /// for the rest of the process, so it cannot share one with the tests that
+    /// read `Uninit`; run it alone, by its exact name, under Miri.
+    #[cfg(miri)]
+    #[test]
+    #[ignore = "moves the lifecycle state to Active; run alone under Miri by its exact name"]
+    fn activate_orders_init_writes_before_a_counted_call() {
+        use std::cell::UnsafeCell;
+
+        struct Plain(UnsafeCell<u32>);
+        // SAFETY: the test is about the order of the one write and the one read.
+        unsafe impl Sync for Plain {}
+        static WRITTEN_BEFORE_ACTIVATE: Plain = Plain(UnsafeCell::new(0));
+
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| loop {
+                if let Ok(token) = enter() {
+                    assert!(token.0.is_some(), "admitted by the counted path");
+                    // SAFETY: what the test examines; see the type's comment.
+                    let seen = unsafe { *WRITTEN_BEFORE_ACTIVATE.0.get() };
+                    drop(token);
+                    break seen;
+                }
+                std::thread::yield_now();
+            });
+
+            // Let the reader poll first. The write below comes after the spawn,
+            // so the spawn does not order it before the reader's read.
+            for _ in 0..64 {
+                std::thread::yield_now();
+            }
+            begin_init().expect("this test runs alone");
+            // SAFETY: as above. This stands for what `MPI_Init_thread` writes.
+            unsafe { *WRITTEN_BEFORE_ACTIVATE.0.get() = 7 };
+            super::activate(crate::ThreadLevel::Multiple);
+            assert_eq!(reader.join().expect("reader panicked"), 7);
+        });
     }
 
     #[test]
@@ -1107,5 +1207,30 @@ mod tests {
         assert_eq!(UNDER_TEST.0.load(Ordering::SeqCst), 1);
         drop(token);
         assert_eq!(UNDER_TEST.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn handle_token_release_subtracts_once_per_shard_run() {
+        static FIRST: Shard = Shard(AtomicUsize::new(0));
+        static SECOND: Shard = Shard(AtomicUsize::new(0));
+        let counts = || {
+            (
+                FIRST.0.load(Ordering::SeqCst),
+                SECOND.0.load(Ordering::SeqCst),
+            )
+        };
+
+        FIRST.0.fetch_add(3, Ordering::SeqCst);
+        SECOND.0.fetch_add(1, Ordering::SeqCst);
+        let release = HandleTokenRelease::new();
+        release.put(HandleToken(&FIRST));
+        release.put(HandleToken(&FIRST));
+        assert_eq!(counts(), (3, 1));
+        release.put(HandleToken(&SECOND));
+        assert_eq!(counts(), (1, 1));
+        release.put(HandleToken(&FIRST));
+        assert_eq!(counts(), (1, 0));
+        drop(release);
+        assert_eq!(counts(), (0, 0));
     }
 }

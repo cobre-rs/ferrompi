@@ -1,9 +1,13 @@
 //! Integration test for `CustomDatatype::contiguous`.
 //!
 //! Exercises:
-//! - Successful construction
-//! - Count=0 returns an MPI error (`Count` or `Arg` class, implementation-defined)
-//! - Drop frees the underlying MPI handle (no double-free on exit)
+//! 1. `contiguous::<f64>(10)` returns `Ok`.
+//! 2. `contiguous::<f64>(0)` returns `Ok`: MPI defines the count as a
+//!    non-negative integer, so zero is valid.
+//! 4. `contiguous::<T>(4)` returns `Ok` for each primitive base type, and the
+//!    datatypes drop cleanly.
+//!
+//! Each datatype drops at the end of its test, freeing the MPI handle.
 //!
 //! All assertions are protected by a sentinel allreduce(Min) before any
 //! `process::exit` call so that no rank exits while others are still inside MPI.
@@ -11,7 +15,7 @@
 //! Run with: mpiexec -n 2 ./target/debug/examples/test_custom_dt_contiguous
 // mpi-test: np=2
 
-use ferrompi::{CustomDatatype, Error, Mpi, MpiDatatype, MpiErrorClass};
+use ferrompi::{CustomDatatype, Mpi, MpiDatatype};
 
 mod common;
 
@@ -38,58 +42,30 @@ fn main() {
     // Test 1: contiguous::<f64>(10) returns Ok
     // ========================================================================
     {
-        match CustomDatatype::contiguous::<f64>(10) {
-            Ok(_) => {
-                if rank == 0 {
-                    println!("PASS: Test 1 — contiguous::<f64>(10) returned Ok");
-                }
-                // The datatype drops at the end of the match, freeing the MPI handle
-            }
-            Err(e) => {
-                eprintln!("rank {rank}: FAIL Test 1 — contiguous::<f64>(10) returned Err: {e}");
-                local_ok = false;
-            }
+        if let Err(e) = CustomDatatype::contiguous::<f64>(10) {
+            eprintln!("rank {rank}: FAIL Test 1 — contiguous::<f64>(10) returned Err: {e}");
+            local_ok = false;
+        }
+        common::check(&world, local_ok, "test_custom_dt_contiguous: Test 1");
+        if rank == 0 {
+            println!("PASS: Test 1 — contiguous::<f64>(10) returned Ok");
         }
     }
 
     // ========================================================================
-    // Test 2: contiguous::<f64>(0) returns an MPI error.
+    // Test 2: contiguous::<f64>(0) returns Ok.
     //
-    // MPI_Type_contiguous with count=0 returns MPI_ERR_COUNT on most
-    // implementations, but MPI_ERR_ARG on some (e.g., MPICH 4.x). Both are
-    // acceptable per the MPI standard (the standard says count must be >= 0,
-    // but error reporting is implementation-defined).
+    // MPI defines the count as a non-negative integer, so zero is valid, and
+    // MPICH 4.2.3 returns Ok for it.
     // ========================================================================
     {
-        match CustomDatatype::contiguous::<f64>(0) {
-            Err(Error::Mpi { class, .. }) => {
-                let accepted = matches!(class, MpiErrorClass::Count | MpiErrorClass::Arg);
-                if accepted {
-                    if rank == 0 {
-                        println!("PASS: Test 2 — contiguous::<f64>(0) returned Err({class:?}) (implementation-defined Count or Arg)");
-                    }
-                } else {
-                    eprintln!("rank {rank}: FAIL Test 2 — contiguous::<f64>(0) returned unexpected class {class:?}");
-                    local_ok = false;
-                }
-            }
-            Err(e) => {
-                eprintln!(
-                    "rank {rank}: FAIL Test 2 — contiguous::<f64>(0) returned unexpected error: {e}"
-                );
-                local_ok = false;
-            }
-            Ok(_) => {
-                // Some MPI implementations (notably Open MPI >= 5.0) accept
-                // count=0 and produce a valid zero-size datatype. This is
-                // technically conforming; accept it but emit a note.
-                if rank == 0 {
-                    println!(
-                        "NOTE: Test 2 — contiguous::<f64>(0) succeeded — \
-                         MPI implementation accepts count=0 (conforming)"
-                    );
-                }
-            }
+        if let Err(e) = CustomDatatype::contiguous::<f64>(0) {
+            eprintln!("rank {rank}: FAIL Test 2 — contiguous::<f64>(0) returned Err: {e}");
+            local_ok = false;
+        }
+        common::check(&world, local_ok, "test_custom_dt_contiguous: Test 2");
+        if rank == 0 {
+            println!("PASS: Test 2 — contiguous::<f64>(0) returned Ok");
         }
     }
 
@@ -97,7 +73,7 @@ fn main() {
     // Test 4: Multiple CustomDatatype instances all drop cleanly
     // ========================================================================
     {
-        let success = [
+        local_ok &= [
             builds::<f32>(rank, "f32"),
             builds::<f64>(rank, "f64"),
             builds::<i32>(rank, "i32"),
@@ -108,14 +84,9 @@ fn main() {
         ]
         .iter()
         .all(|&built| built);
-        if success {
-            if rank == 0 {
-                println!("PASS: Test 4 — all primitive base types construct and drop cleanly");
-            }
-        } else {
-            local_ok = false;
+        common::check(&world, local_ok, "test_custom_dt_contiguous: Test 4");
+        if rank == 0 {
+            println!("PASS: Test 4 — all primitive base types construct and drop cleanly");
         }
     }
-
-    common::check(&world, local_ok, "test_custom_dt_contiguous");
 }

@@ -152,6 +152,9 @@
 
 use std::ffi::{c_char, CString};
 use std::io::Write;
+use std::marker::PhantomData;
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 
 mod comm;
 mod datatype;
@@ -208,9 +211,6 @@ pub use window::{
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
-
-use std::marker::PhantomData;
-use std::sync::Mutex;
 
 /// Process-wide buffer attached for buffered sends (`MPI_Buffer_attach`).
 ///
@@ -387,8 +387,10 @@ impl Mpi {
     ///
     /// Returns `Err(`[`Error::AlreadyInitialized`]`)` while an `Mpi` handle
     /// exists or another thread is initializing, `Err(`[`Error::Finalized`]`)`
-    /// once an `Mpi` handle has been dropped or MPI has been finalized, or
-    /// `Err(`[`Error::Mpi`]`)` if `MPI_Init_thread` itself fails. An error
+    /// once an `Mpi` handle has been dropped or MPI has been finalized,
+    /// `Err(`[`Error::InvalidState`]`)` once an earlier
+    /// `MPI_Init_thread` in this process failed: MPI permits no second call,
+    /// or `Err(`[`Error::Mpi`]`)` if `MPI_Init_thread` itself fails. An error
     /// inside `MPI_Init_thread` itself usually aborts the process before
     /// `Err(`[`Error::Mpi`]`)` can be returned; see [`Error`]. If MPI then
     /// fails to report this process's rank or the size of `MPI_COMM_WORLD`,
@@ -413,8 +415,10 @@ impl Mpi {
     ///
     /// Returns `Err(`[`Error::AlreadyInitialized`]`)` while an `Mpi` handle
     /// exists or another thread is initializing, `Err(`[`Error::Finalized`]`)`
-    /// once an `Mpi` handle has been dropped or MPI has been finalized, or
-    /// `Err(`[`Error::Mpi`]`)` if `MPI_Init_thread` itself fails. An error
+    /// once an `Mpi` handle has been dropped or MPI has been finalized,
+    /// `Err(`[`Error::InvalidState`]`)` once an earlier
+    /// `MPI_Init_thread` in this process failed: MPI permits no second call,
+    /// or `Err(`[`Error::Mpi`]`)` if `MPI_Init_thread` itself fails. An error
     /// inside `MPI_Init_thread` itself usually aborts the process before
     /// `Err(`[`Error::Mpi`]`)` can be returned; see [`Error`]. That error's
     /// class is [`MpiErrorClass::Unknown`], because MPI cannot be asked for
@@ -432,7 +436,7 @@ impl Mpi {
         // lifecycle, including before MPI_Init_thread.
         unsafe { ffi::ferrompi_finalized(&mut already_finalized) };
         if already_finalized != 0 {
-            rt::abandon_init();
+            rt::init_found_finalized();
             return Err(Error::Finalized);
         }
 
@@ -444,7 +448,7 @@ impl Mpi {
         let ret = unsafe { ffi::ferrompi_init_thread(required as i32, &mut provided) };
 
         if ret != 0 {
-            rt::abandon_init();
+            rt::init_failed();
             return Err(Error::Mpi {
                 class: MpiErrorClass::Unknown,
                 code: ret,
@@ -461,21 +465,27 @@ impl Mpi {
         };
 
         // Read before `rt::activate`: until then the guard admits this thread
-        // and no other, so only MPI itself can fail these two.
-        let world = Communicator::from_handle(comm::WORLD_HANDLE);
+        // and no other, so only MPI itself can fail this.
+        let mut world = ffi::FerrompiComm::default();
+        // SAFETY: `world` is a local out-parameter that `ferrompi_comm_world`
+        // writes whole on success; MPI is initialized and no other thread can
+        // call MPI yet.
+        let ret = unsafe { ffi::ferrompi_comm_world(&mut world) };
+        let world_read = Error::check_with_op(ret, "comm_world");
+        if world_read.is_ok() {
+            comm::WORLD.store(world.handle, Ordering::Release);
+        }
 
         rt::activate(thread_level);
 
-        let mut mpi = Mpi {
+        let mpi = Mpi {
             thread_level,
-            world_rank: 0,
-            world_size: 0,
+            world_rank: world.rank,
+            world_size: world.size,
             _marker: PhantomData,
         };
         // If the read failed, `?` drops `mpi`, which finalizes MPI.
-        let world = world?;
-        mpi.world_rank = world.rank;
-        mpi.world_size = world.size;
+        world_read?;
         Ok(mpi)
     }
 
@@ -490,7 +500,7 @@ impl Mpi {
     /// initialized, and neither changes afterwards.
     pub fn world(&self) -> Communicator {
         Communicator {
-            handle: comm::WORLD_HANDLE,
+            handle: comm::WORLD.load(Ordering::Acquire),
             rank: self.world_rank,
             size: self.world_size,
         }
@@ -591,14 +601,16 @@ impl Mpi {
     /// with another, 1024 in Open MPI 5.0.
     ///
     /// Returns `Ok(Some(comm))` to a member of `group`, and `Ok(None)` when
-    /// MPI creates no communicator for the caller:
+    /// the caller gets no communicator:
     /// - with the empty group, where the call is local
     ///   (MPI-4.1 §7.4.2, p.339);
     /// - on a rank that is not a member of a non-empty `group`. MPI-4.1 does
     ///   not spell this case out for `MPI_Comm_create_from_group`: it calls the
     ///   function similar to `MPI_Comm_create_group`, which returns no
-    ///   communicator to such a rank (MPI-4.1 §7.4.2, p.328). MPICH 4.2 and
-    ///   Open MPI 5.0 return none here.
+    ///   communicator to such a rank (MPI-4.1 §7.4.2, p.328). Both cases are
+    ///   answered without an MPI call, so the result is the same on every
+    ///   library: MPICH 5.0.x and Open MPI 6.0.0rc4 do not handle that call
+    ///   for such a rank.
     ///
     /// # Errors
     ///
@@ -609,8 +621,6 @@ impl Mpi {
     ///   against an MPI older than 4.0 other than Open MPI 5, whatever the
     ///   length of the tag: such a library defines no limit.
     /// - Returns `Err(Error::Mpi { .. })` if the underlying MPI call fails.
-    /// - Returns `Err(`[`Error::ResourceExhausted`]`)` if the communicator
-    ///   table is full.
     ///
     /// # Example
     ///
@@ -646,16 +656,16 @@ impl Mpi {
                 reason: "longer than MPI_MAX_STRINGTAG_LEN allows",
             });
         }
-        let mut new_handle: i32 = -1;
+        let mut new_comm = ffi::FerrompiComm::default();
         // SAFETY: c_tag.as_ptr() is a valid, null-terminated C string that
-        // lives for the duration of this call. group.handle is a valid group
-        // handle obtained from ferrompi_comm_group or a group-constructor shim.
-        // &mut new_handle is a pointer to a stack-allocated i32.
+        // lives for the duration of this call. group.handle is the MPI_Group of
+        // a live Group.
+        // &mut new_comm is a pointer to a stack-allocated FerrompiComm.
         let ret = unsafe {
-            ffi::ferrompi_comm_create_from_group(group.handle, c_tag.as_ptr(), &mut new_handle)
+            ffi::ferrompi_comm_create_from_group(group.handle, c_tag.as_ptr(), &mut new_comm)
         };
         Error::check_with_op(ret, "comm_create_from_group")?;
-        Communicator::from_optional_handle(new_handle)
+        Ok(Communicator::from_info(new_comm))
     }
 
     /// Attach a user-provided buffer for use by buffered sends.
@@ -801,12 +811,10 @@ impl Drop for Mpi {
         // Finalizing for the rest of the process and MPI stays initialized.
         // Otherwise rt::end_finalize() stores Finalized, waits for the
         // completion calls admitted meanwhile, and only then does
-        // ferrompi_finalize run, so a handle whose drop is nested inside the
-        // finalize sweep (a closure captured by a request/op that the sweep
-        // drops) observes Finalized and makes no MPI call. begin_finalize
-        // returns false for a stub Mpi built without init (Uninit) and for a
-        // second call on an already-finalized state, so this runs
-        // ferrompi_finalize at most once.
+        // ferrompi_finalize run, so a handle dropped from then on observes
+        // Finalized and makes no MPI call. begin_finalize returns false for a
+        // stub Mpi built without init (Uninit) and for a second call on an
+        // already-finalized state, so this runs ferrompi_finalize at most once.
         if !rt::begin_finalize() {
             return;
         }
@@ -1028,12 +1036,7 @@ mod tests {
             | MpiErrorClass::Raw(_) => {}
         };
         let _ = |r: ResourceKind| match r {
-            ResourceKind::Request
-            | ResourceKind::Communicator
-            | ResourceKind::Datatype
-            | ResourceKind::Operation
-            | ResourceKind::Window
-            | ResourceKind::Group => {}
+            ResourceKind::Operation => {}
         };
         let _ = |op: ReduceOp| match op {
             ReduceOp::Sum
@@ -1083,28 +1086,13 @@ mod tests {
         // between their calls, which is valid only in a world of one process.
         assert_eq!(world.size(), 1, "this test needs a world of one process");
 
-        // An out-of-range group handle reaches MPI as MPI_GROUP_NULL.
-        let mut size: i32 = 0;
-        // SAFETY: `size` is a valid out-parameter; handle 999 is past the group table.
-        let ret = unsafe { crate::ffi::ferrompi_group_size(999, &mut size) };
-        assert!(
-            matches!(
-                Error::from_code(ret),
-                Error::Mpi {
-                    class: MpiErrorClass::Group,
-                    ..
-                }
-            ),
-            "group_size(999) returned {ret}"
-        );
-
         // A count above INT_MAX is refused before either array is read.
-        let handle: i64 = -1;
+        let mut handle = crate::ffi::NULL_HANDLE;
         let mut done: u8 = 0;
         let mut failed: i64 = -1;
         // SAFETY: the count guard returns before the two arrays are read or written.
         let ret =
-            unsafe { crate::ffi::ferrompi_waitall(i64::MAX, &handle, &mut done, &mut failed) };
+            unsafe { crate::ffi::ferrompi_waitall(i64::MAX, &mut handle, &mut done, &mut failed) };
         assert!(
             matches!(
                 Error::from_code(ret),
@@ -1116,23 +1104,32 @@ mod tests {
             "waitall(i64::MAX) returned {ret}"
         );
 
-        // A refused create-from-group call writes no handle: the group handle
-        // is past the table, and where the library lacks
+        // A refused create-from-group call writes nothing: the null group handle
+        // is refused before any MPI call, and where the library lacks
         // MPI_Comm_create_from_group the shim refuses every call.
-        let mut out: i32 = -2;
+        let mut out = crate::ffi::FerrompiComm {
+            handle: -2,
+            rank: -2,
+            size: -2,
+        };
         // SAFETY: the tag is a C string and `out` is a valid out-parameter.
         let ret = unsafe {
-            crate::ffi::ferrompi_comm_create_from_group(999, c"refused".as_ptr(), &mut out)
+            crate::ffi::ferrompi_comm_create_from_group(
+                crate::ffi::NULL_HANDLE,
+                c"refused".as_ptr(),
+                &mut out,
+            )
         };
         assert!(
-            ret != 0 && out == -2,
-            "create_from_group(999) returned {ret}, handle {out}"
+            ret != 0 && (out.handle, out.rank, out.size) == (-2, -2, -2),
+            "create_from_group(NULL_HANDLE) returned {ret}, handle {}, rank {}, size {}",
+            out.handle,
+            out.rank,
+            out.size
         );
 
-        crate::request::tests::stale_handle_is_rejected(&world);
-
-        // Four threads duplicate the world communicator at once: every handle
-        // names its own table slot.
+        // Four threads duplicate the world communicator at once: every live
+        // duplicate has its own handle.
         if mpi.thread_level() == ThreadLevel::Multiple {
             let comms = std::sync::Mutex::new(Vec::new());
             std::thread::scope(|s| {
@@ -1146,42 +1143,45 @@ mod tests {
                 }
             });
             let comms = comms.into_inner().expect("mutex poisoned");
-            let unique: std::collections::HashSet<i32> = comms.iter().map(|c| c.handle).collect();
+            let unique: std::collections::HashSet<i64> = comms.iter().map(|c| c.handle).collect();
             assert_eq!((comms.len(), unique.len()), (200, 200));
         }
 
-        fn contiguous_handle<T: MpiDatatype>() -> i32 {
-            CustomDatatype::contiguous::<T>(4)
-                .expect("contiguous failed")
-                .handle
+        fn contiguous<T: MpiDatatype>() {
+            CustomDatatype::contiguous::<T>(4).expect("contiguous failed");
         }
-        for handle in [
-            contiguous_handle::<f32>(),
-            contiguous_handle::<f64>(),
-            contiguous_handle::<i32>(),
-            contiguous_handle::<i64>(),
-            contiguous_handle::<u8>(),
-            contiguous_handle::<u32>(),
-            contiguous_handle::<u64>(),
-        ] {
-            assert!(handle >= 0);
-        }
-        let vector = CustomDatatype::vector::<f64>(3, 2, 5).expect("vector failed");
-        assert!(vector.handle >= 0);
-        let empty_blocks = CustomDatatype::vector::<f64>(3, 0, 5).expect("vector failed");
-        assert!(empty_blocks.handle >= 0);
+        contiguous::<f32>();
+        contiguous::<f64>();
+        contiguous::<i32>();
+        contiguous::<i64>();
+        contiguous::<u8>();
+        contiguous::<u32>();
+        contiguous::<u64>();
+        let _vector = CustomDatatype::vector::<f64>(3, 2, 5).expect("vector failed");
+        let _empty_blocks = CustomDatatype::vector::<f64>(3, 0, 5).expect("vector failed");
         let s = CustomDatatype::create_struct(&[
             StructField::new::<f64>(1, 0),
             StructField::new::<i32>(1, 8),
         ])
         .expect("create_struct failed");
-        assert!(s.handle >= 0);
         let r = s.resized(0, 16).expect("resized failed");
-        assert!(r.handle >= 0 && r.handle != s.handle);
+        assert_ne!(r.handle, s.handle);
+
+        // No limit on the datatypes alive at once.
+        let many: Vec<_> = (0..65)
+            .map(|_| CustomDatatype::contiguous::<f64>(1).expect("contiguous failed"))
+            .collect();
+        drop(many);
+
+        crate::request::tests::completed_requests_report_completed(&world);
+        crate::request::tests::any_calls_mark_a_request_mpi_freed_unreported_as_done(&world);
+        crate::request::tests::batch_calls_report_done_per_entry(&world);
 
         #[cfg(feature = "rma")]
         {
             crate::window::tests::window_handles_and_put_count(&world);
+            crate::window::tests::into_buffer_takes_the_window_off_the_count_once(&world);
+            crate::window::tests::leak_flag_decides_whether_a_failed_call_keeps_its_count();
             crate::request::tests::epoch_completes_pending_rput(&world);
         }
     }
@@ -1190,15 +1190,16 @@ mod tests {
 
     /// Verify that a `stringtag` containing a null byte is rejected before
     /// the FFI call is ever invoked.  We test the null-byte path directly
-    /// by calling the public method on a `Group` stub with handle 0
-    /// (MPI_GROUP_EMPTY); the early-return on bad tag means MPI is never
-    /// touched, so no running MPI environment is needed.
+    /// by calling the public method on a `Group` stub with the null handle;
+    /// the early-return on bad tag means MPI is never touched, so no running
+    /// MPI environment is needed. Dropping a `Group` calls into MPI, so the
+    /// stub is forgotten.
     #[test]
     fn create_from_group_null_byte_in_tag() {
         let mpi = stub_mpi();
-        // Group with handle 0 (MPI_GROUP_EMPTY sentinel) — never dereferenced
-        // because the null-byte check fires first.
-        let g = group::Group { handle: 0 };
+        let g = group::Group {
+            handle: crate::ffi::NULL_HANDLE,
+        };
         let result = mpi.create_from_group(&g, "bad\0tag");
         assert!(
             matches!(
@@ -1210,6 +1211,7 @@ mod tests {
             ),
             "expected Err(InvalidArgument) for a NUL byte in the tag"
         );
+        std::mem::forget(g);
     }
 
     /// The longest `stringtag` the linked library allows passes the length
@@ -1217,9 +1219,12 @@ mod tests {
     /// here: a tag that passes goes on to the lifecycle guard, which refuses
     /// the call, so no MPI call is made either way.
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C layer")]
     fn create_from_group_checks_the_length_of_the_tag() {
         let mpi = stub_mpi();
-        let g = group::Group { handle: 0 };
+        let g = group::Group {
+            handle: crate::ffi::NULL_HANDLE,
+        };
         // SAFETY: the call takes no argument and makes no MPI call.
         let limit = unsafe { crate::ffi::ferrompi_max_stringtag_len() };
         // Without `MPI_Comm_create_from_group` the library defines no limit,
@@ -1255,5 +1260,6 @@ mod tests {
                 longest + 1
             );
         }
+        std::mem::forget(g);
     }
 }

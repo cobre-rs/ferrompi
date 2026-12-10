@@ -1,33 +1,35 @@
-//! Integration test for comm-table concurrency under MPI_THREAD_MULTIPLE.
+//! Integration test for concurrent communicator creation under
+//! MPI_THREAD_MULTIPLE.
 //!
 //! Spawns 4 std::thread workers on a single MPI rank; each thread calls
 //! `world.duplicate()` 50 times and collects all 50 live Communicator objects
-//! before appending them to a shared list.  All 200 communicators are kept
-//! alive until every thread has finished allocating, so they are all
-//! simultaneously resident in the table when we count them.
-//! That their handles are distinct (a duplicate handle would mean two threads
-//! claimed the same `comm_table` slot via a data race in `alloc_comm`) is
-//! checked by the `checks_that_need_mpi` unit test in `src/lib.rs`, which can
-//! read the handles.
+//! before appending them to a shared list.  Each `duplicate()` is one
+//! concurrent `MPI_Comm_dup` through the shim, and each communicator is a
+//! value held by its owner, so the threads share no communicator state in the C
+//! layer.  All 200 communicators are kept alive until every thread has
+//! finished creating them, so they are all live at once when we count them.
+//! That every live duplicate has its own handle is checked by the
+//! `checks_that_need_mpi` unit test in `src/lib.rs`, which can read the
+//! handles.
 //!
-//! With 4 threads × 50 duplications = 200 concurrent alloc_comm calls, this
-//! example races them for the table slots.  The communicators are freed one
-//! after another, on the main thread, when `comms` drops at the end of `main`.
+//! With 4 threads × 50 duplications = 200 concurrent `MPI_Comm_dup` calls, this
+//! example races them.  The communicators are freed one after another, on the
+//! main thread, when `comms` drops at the end of `main`.
 //!
-//! Run with: mpiexec -n 1 ./target/debug/examples/test_comm_table_concurrency
+//! Run with: mpiexec -n 1 ./target/debug/examples/test_comm_concurrency
 //!
 //! TSan manual verification (pre-release step, not CI-gated because libmpi
 //! internals trigger false positives):
 //!   RUSTFLAGS="-Zsanitizer=thread" CFLAGS="-fsanitize=thread" \
 //!   cargo +nightly build --target x86_64-unknown-linux-gnu --examples && \
 //!   mpiexec -n 1 \
-//!     ./target/x86_64-unknown-linux-gnu/debug/examples/test_comm_table_concurrency
+//!     ./target/x86_64-unknown-linux-gnu/debug/examples/test_comm_concurrency
 //! Expected result: no TSan diagnostics from ferrompi C code; any reports
 //! from libmpi internals are known benign.
 // mpi-test: np=1
 
 use ferrompi::{Communicator, Mpi, ThreadLevel};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 mod common;
 
@@ -53,19 +55,18 @@ fn main() {
     }
 
     // Shared collection: each thread appends its Communicators (still live) so
-    // all 200 slots are simultaneously occupied when we count them.
-    let comms: Arc<Mutex<Vec<Communicator>>> =
-        Arc::new(Mutex::new(Vec::with_capacity(TOTAL_HANDLES)));
+    // all 200 are simultaneously live when we count them.
+    let comms = Mutex::new(Vec::<Communicator>::with_capacity(TOTAL_HANDLES));
 
     // std::thread::scope borrows `world` and `comms` for all workers.
     std::thread::scope(|s| {
         for _thread_id in 0..NUM_THREADS {
-            let comms_ref = Arc::clone(&comms);
+            let comms_ref = &comms;
             let world_ref = &world;
 
             s.spawn(move || {
-                // Allocate all 50 communicators before touching the shared vec
-                // so that threads are racing in alloc_comm for as long as possible.
+                // Create all 50 communicators before touching the shared vec so
+                // that threads race in MPI_Comm_dup for as long as possible.
                 let mut local: Vec<Communicator> = Vec::with_capacity(DUPS_PER_THREAD);
                 for _ in 0..DUPS_PER_THREAD {
                     let dup = world_ref
@@ -75,7 +76,7 @@ fn main() {
                 }
                 // Transfer all live communicators to the shared collection.
                 // The Mutex acquisition happens only once per thread, after all
-                // allocations are done, keeping the hot alloc_comm loop lock-free.
+                // duplications are done, keeping the duplicate loop lock-free.
                 comms_ref.lock().expect("mutex poisoned").extend(local);
             });
         }
@@ -92,9 +93,25 @@ fn main() {
         collected.len()
     );
 
+    // A duplicate has the rank and size of the communicator it copies, and a
+    // rank inside it.
+    for dup in collected.iter() {
+        assert!(
+            (0..dup.size()).contains(&dup.rank()),
+            "duplicate rank {} is outside 0..{}",
+            dup.rank(),
+            dup.size()
+        );
+        assert_eq!(
+            (dup.rank(), dup.size()),
+            (world.rank(), world.size()),
+            "a duplicate must keep the rank and size of its parent"
+        );
+    }
+
     // Release the lock. The communicators are freed when `comms` drops at the
     // end of `main`.
     drop(collected);
 
-    println!("OK: comm table concurrency test passed ({TOTAL_HANDLES} communicators)");
+    println!("OK: communicator concurrency test passed ({TOTAL_HANDLES} communicators)");
 }

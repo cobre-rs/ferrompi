@@ -129,7 +129,7 @@ impl Communicator {
         op: impl Into<CollectiveOp<'a, T>>,
     ) -> Result<PersistentRequest<T>> {
         let op = op.into();
-        let code = op.code(tag_of::<T>())?;
+        let (code, user_op) = op.code(tag_of::<T>())?;
         check_same_len("recv", send.len(), recv.len())?;
         let mut request_handle: i64 = 0;
         let (sp, n, dt) = vec_buf(&send);
@@ -141,7 +141,16 @@ impl Communicator {
         // `PersistentRequest::new_pair`, and a user op is cloned into it, so its closure
         // outlives every start.
         let ret = unsafe {
-            ffi::ferrompi_allreduce_init(sp, rp, n, dt, code, self.handle, &mut request_handle)
+            ffi::ferrompi_allreduce_init(
+                sp,
+                rp,
+                n,
+                dt,
+                code,
+                user_op,
+                self.handle,
+                &mut request_handle,
+            )
         };
         Error::check_with_op(ret, "allreduce_init")?;
         let mut request = PersistentRequest::new_pair(request_handle, send, recv, Vec::new());
@@ -173,7 +182,7 @@ impl Communicator {
         op: impl Into<CollectiveOp<'a, T>>,
     ) -> Result<PersistentRequest<T>> {
         let op = op.into();
-        let code = op.code(tag_of::<T>())?;
+        let (code, user_op) = op.code(tag_of::<T>())?;
         let mut request_handle: i64 = 0;
         let (p, n, dt) = vec_buf_mut(&mut data);
         // SAFETY: `p` and `n` describe `data`'s heap allocation, taken from the `Vec` by
@@ -190,6 +199,7 @@ impl Communicator {
                 n,
                 dt,
                 code,
+                user_op,
                 self.handle,
                 &mut request_handle,
             )
@@ -247,7 +257,7 @@ impl Communicator {
         root: i32,
     ) -> Result<PersistentRequest<T>> {
         let op = op.into();
-        let code = op.code(tag_of::<T>())?;
+        let (code, user_op) = op.code(tag_of::<T>())?;
         if self.rank == root {
             check_same_len("recv", send.len(), recv.len())?;
         }
@@ -264,7 +274,17 @@ impl Communicator {
         // both under the ownership invariant documented on `PersistentRequest::new_pair`,
         // and a user op is cloned into it, so its closure outlives every start.
         let ret = unsafe {
-            ffi::ferrompi_reduce_init(sp, rp, n, dt, code, root, self.handle, &mut request_handle)
+            ffi::ferrompi_reduce_init(
+                sp,
+                rp,
+                n,
+                dt,
+                code,
+                user_op,
+                root,
+                self.handle,
+                &mut request_handle,
+            )
         };
         Error::check_with_op(ret, "reduce_init")?;
         let mut request = PersistentRequest::new_pair(request_handle, send, recv, Vec::new());
@@ -324,7 +344,7 @@ impl Communicator {
         root: i32,
     ) -> Result<PersistentRequest<T>> {
         let op = op.into();
-        let code = op.code(tag_of::<T>())?;
+        let (code, user_op) = op.code(tag_of::<T>())?;
         let mut request_handle: i64 = 0;
         let (p, n, dt) = vec_buf_mut(&mut data);
         let sendbuf = if self.rank == root {
@@ -333,14 +353,15 @@ impl Communicator {
             p.cast_const()
         };
         // SAFETY: `p` and `n` describe `data`'s heap allocation, taken from the `Vec` by
-        // `vec_buf_mut`. At root, NULL sendbuf is the in-place marker (a Vec's pointer is
-        // never null, so this NULL is unambiguous); ferrompi_reduce_init maps it to
-        // MPI_IN_PLACE, so data is both input and output there. At every other rank data is
-        // the send buffer, and it is passed as recvbuf too, as reduce_inplace does: recvbuf
-        // is significant only at the root (MPI-4.1 section 6.9.1), so a non-root rank's data
-        // is only read. The request built below owns `data` under the ownership invariant
-        // documented on `PersistentRequest::new_pair`, and a user op is cloned into it, so
-        // its closure outlives every start.
+        // `vec_buf_mut`. At root, NULL sendbuf is the in-place marker (vec_buf_mut's
+        // pointer is non-null for every buffer, an empty one included, so this NULL is
+        // unambiguous); ferrompi_reduce_init maps it to MPI_IN_PLACE, so data is both
+        // input and output there. At every other rank data is the send buffer, and it is
+        // passed as recvbuf too, as reduce_inplace does: recvbuf is significant only at
+        // the root (MPI-4.1 section 6.9.1), so a non-root rank's data is only read. The
+        // request built below owns `data` under the ownership invariant documented on
+        // `PersistentRequest::new_pair`, and a user op is cloned into it, so its closure
+        // outlives every start.
         let ret = unsafe {
             ffi::ferrompi_reduce_init(
                 sendbuf,
@@ -348,6 +369,7 @@ impl Communicator {
                 n,
                 dt,
                 code,
+                user_op,
                 root,
                 self.handle,
                 &mut request_handle,
@@ -594,7 +616,7 @@ impl Communicator {
         op: impl Into<CollectiveOp<'a, T>>,
     ) -> Result<PersistentRequest<T>> {
         let op = op.into();
-        let code = op.code(tag_of::<T>())?;
+        let (code, user_op) = op.code(tag_of::<T>())?;
         check_same_len("recv", send.len(), recv.len())?;
         let mut request_handle: i64 = 0;
         let (sp, n, dt) = vec_buf(&send);
@@ -606,7 +628,16 @@ impl Communicator {
         // `PersistentRequest::new_pair`, and a user op is cloned into it, so its closure
         // outlives every start.
         let ret = unsafe {
-            ffi::ferrompi_scan_init(sp, rp, n, dt, code, self.handle, &mut request_handle)
+            ffi::ferrompi_scan_init(
+                sp,
+                rp,
+                n,
+                dt,
+                code,
+                user_op,
+                self.handle,
+                &mut request_handle,
+            )
         };
         Error::check_with_op(ret, "scan_init")?;
         let mut request = PersistentRequest::new_pair(request_handle, send, recv, Vec::new());
@@ -658,7 +689,7 @@ impl Communicator {
         op: impl Into<CollectiveOp<'a, T>>,
     ) -> Result<PersistentRequest<T>> {
         let op = op.into();
-        let code = op.code(tag_of::<T>())?;
+        let (code, user_op) = op.code(tag_of::<T>())?;
         check_same_len("recv", send.len(), recv.len())?;
         let mut request_handle: i64 = 0;
         let (sp, n, dt) = vec_buf(&send);
@@ -670,7 +701,16 @@ impl Communicator {
         // both under the ownership invariant documented on `PersistentRequest::new_pair`,
         // and a user op is cloned into it, so its closure outlives every start.
         let ret = unsafe {
-            ffi::ferrompi_exscan_init(sp, rp, n, dt, code, self.handle, &mut request_handle)
+            ffi::ferrompi_exscan_init(
+                sp,
+                rp,
+                n,
+                dt,
+                code,
+                user_op,
+                self.handle,
+                &mut request_handle,
+            )
         };
         Error::check_with_op(ret, "exscan_init")?;
         let mut request = PersistentRequest::new_pair(request_handle, send, recv, Vec::new());
@@ -790,7 +830,7 @@ impl Communicator {
         op: impl Into<CollectiveOp<'a, T>>,
     ) -> Result<PersistentRequest<T>> {
         let op = op.into();
-        let code = op.code(tag_of::<T>())?;
+        let (code, user_op) = op.code(tag_of::<T>())?;
         check_same_len(
             "recv",
             rank_block("send", send.len(), self.size)?,
@@ -812,6 +852,7 @@ impl Communicator {
                 n,
                 dt,
                 code,
+                user_op,
                 self.handle,
                 &mut request_handle,
             )
@@ -1036,10 +1077,11 @@ impl Communicator {
         // SAFETY: `p` describes `data`'s heap allocation, taken from the `Vec` by
         // `vec_buf_mut`; the pointers scatter_inplace_args derived from a slice reborrow
         // are discarded, and only its counts and tag are used. At root, recvbuf is NULL,
-        // the in-place marker (a Vec's pointer is never null, so this NULL is
-        // unambiguous); ferrompi_scatter_init maps it to MPI_IN_PLACE so root's own slot is
-        // retained, and sendbuf is `data`. The one `vec_buf_mut` pointer serves both
-        // branches: it is recvbuf at non-root and, cast to const, sendbuf at root.
+        // the in-place marker (vec_buf_mut's pointer is non-null for every buffer, an
+        // empty one included, so this NULL is unambiguous); ferrompi_scatter_init maps it
+        // to MPI_IN_PLACE so root's own slot is retained, and sendbuf is `data`. The one
+        // `vec_buf_mut` pointer serves both branches: it is recvbuf at non-root and, cast to
+        // const, sendbuf at root.
         // scatter_inplace_args checks that the block size evenly divides data.len(). At
         // non-root, sendbuf is null, which the MPI standard ignores on non-root scatter.
         // The request built below owns `data` under the ownership invariant documented on

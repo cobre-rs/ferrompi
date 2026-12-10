@@ -226,8 +226,37 @@ pub(crate) fn vec_buf_mut<T: MpiDatatype>(v: &mut Vec<T>) -> (*mut c_void, i64, 
 ///   op, which the request keeps alive (see [`UserOp`](crate::UserOp)). The
 ///   request also keeps counting as active, so a later [`Mpi`](crate::Mpi)
 ///   drop skips `MPI_Finalize`.
+/// - A request MPI freed during a failed wait or test holds the null handle,
+///   and the drop frees nothing: Open MPI 4.1 and 5.0 free a failed persistent
+///   request, Open MPI 6 leaves it inactive.
+///
+/// Only that drop frees the MPI request, so nothing may copy the request: a
+/// copy would free it a second time.
+///
+/// ```compile_fail,E0599
+/// # fn f(world: &ferrompi::Communicator) -> ferrompi::Result<()> {
+/// let p = world.recv_init(vec![0u64; 4], 1, 9)?;
+/// let _q = p.clone();
+/// # Ok(())
+/// # }
+/// ```
+///
+/// `into_buffer` consumes the request, so a request whose buffer was taken back
+/// cannot be started:
+///
+/// ```compile_fail,E0382
+/// # fn f(world: &ferrompi::Communicator) -> ferrompi::Result<()> {
+/// let mut p = world.recv_init(vec![0u64; 4], 1, 9)?;
+/// let _buf = p.into_buffer()?;
+/// p.start()?;
+/// # Ok(())
+/// # }
+/// ```
 pub struct PersistentRequest<T> {
     handle: i64,
+    /// The datatype of a `recv_init` request's receive, the null handle for
+    /// every other request.
+    recv_type: i64,
     token: Option<rt::HandleToken>,
     send: Vec<T>,
     buffer: Vec<T>,
@@ -240,6 +269,14 @@ impl<T> PersistentRequest<T> {
     /// owns.
     pub(crate) fn new(handle: i64, buffer: Vec<T>) -> Self {
         Self::new_pair(handle, Vec::new(), buffer, Vec::new())
+    }
+
+    /// Create the persistent receive of `recv_init`, which reports a status
+    /// for the datatype `recv_type` it was posted with.
+    pub(crate) fn new_recv(handle: i64, recv_type: i64, buffer: Vec<T>) -> Self {
+        let mut request = Self::new(handle, buffer);
+        request.recv_type = recv_type;
+        request
     }
 
     /// Create a persistent request that owns a send buffer, a receive buffer
@@ -260,6 +297,7 @@ impl<T> PersistentRequest<T> {
     pub(crate) fn new_pair(handle: i64, send: Vec<T>, buffer: Vec<T>, counts: Vec<i32>) -> Self {
         PersistentRequest {
             handle,
+            recv_type: ffi::NULL_HANDLE,
             token: None,
             send,
             buffer,
@@ -304,11 +342,10 @@ impl<T> PersistentRequest<T> {
         }
         let tokens =
             rt::open_handle_tokens(1).map_err(|code| Error::from_code_with_op(code, "start"))?;
-        // SAFETY: self.handle is a valid persistent MPI request handle
-        // registered in the C-side request table by the *_init constructor
-        // that produced this PersistentRequest; the request is inactive (no
-        // token), so MPI_Start is not being called on an already-active
-        // request.
+        // SAFETY: self.handle is the persistent MPI request the *_init
+        // constructor produced and this PersistentRequest owns; the request
+        // is inactive (no token), so MPI_Start is not being called on an
+        // already-active request.
         let ret = unsafe { ffi::ferrompi_start(self.handle) };
         Error::check_with_op(ret, "start")?;
         self.token = tokens.take();
@@ -338,9 +375,11 @@ impl<T> PersistentRequest<T> {
     /// raised an error may not have satisfied its specification, so the
     /// standard does not promise it. The same assumption holds for
     /// [`test`](Self::test) and [`wait_all`](Self::wait_all); only `Drop`
-    /// does not make it. A call rejected before reaching MPI (wrong thread,
-    /// after finalize, or, in a debug build at `Serialized`, overlapping
-    /// another thread's call) leaves the request active.
+    /// does not make it. Open MPI 4.1 and 5.0 free a failed persistent
+    /// request, which then holds nothing to start or free; Open MPI 6 leaves
+    /// it inactive. A call rejected before reaching MPI (wrong thread, after
+    /// finalize, or, in a debug build at `Serialized`, overlapping another
+    /// thread's call) leaves the request active.
     #[inline]
     pub fn wait(&mut self) -> Result<Status> {
         if !self.is_active() {
@@ -357,17 +396,20 @@ impl<T> PersistentRequest<T> {
     #[inline(never)]
     fn wait_raw(&mut self, status: &mut ffi::FerrompiStatus) -> Result<()> {
         Error::check_with_op(rt::check_completion(), "wait")?;
-        // SAFETY: self.handle is a valid persistent MPI request handle
-        // registered in the C-side request table; the request was active on
-        // entry (checked by wait), so start() was called and MPI holds an
-        // in-flight operation on this handle for ferrompi_wait to complete.
-        // status is a valid out-parameter.
-        let ret = unsafe { ffi::ferrompi_wait(self.handle, status) };
+        // SAFETY: self.handle is the persistent MPI request this
+        // PersistentRequest owns, written back by the shim; the request was
+        // active on entry (checked by wait), so start() was called and MPI
+        // holds an in-flight operation on it for ferrompi_wait to complete.
+        // recv_type is the datatype of this request's receive, or the null
+        // handle. status is a valid out-parameter.
+        let ret = unsafe { ffi::ferrompi_wait(&mut self.handle, self.recv_type, status) };
         // A call the guard rejects before MPI sees it leaves the request
         // active, token included: a debug build's Serialized overlap check, or
         // a finalize that stored `Finalized` after the pre-check above.
         // Otherwise MPI completed it whatever it returned: it is inactive now,
-        // or freed if the library frees failed persistent requests.
+        // or freed and written back as the null handle where the library frees
+        // a failed persistent request (Open MPI 4.1 and 5.0; Open MPI 6 leaves
+        // it inactive).
         if ret != FERROMPI_ERR_THREAD_LEVEL && ret != FERROMPI_ERR_FINALIZED {
             self.token = None;
         }
@@ -398,13 +440,17 @@ impl<T> PersistentRequest<T> {
     #[inline(never)]
     fn test_raw(&mut self, status: &mut ffi::FerrompiStatus) -> Result<bool> {
         let mut flag: i32 = 0;
-        // SAFETY: self.handle is a valid persistent MPI request handle
-        // registered in the C-side request table; the request was active on
-        // entry (checked by test). flag is a local out-parameter written by
-        // ferrompi_test before this function reads it below; status is a valid
-        // out-parameter.
-        let ret = unsafe { ffi::ferrompi_test(self.handle, &mut flag, status) };
-        // flag is set when MPI completed the request, even with an error.
+        // SAFETY: self.handle is the persistent MPI request this
+        // PersistentRequest owns, written back by the shim; the request was
+        // active on entry (checked by test). recv_type is the datatype of this
+        // request's receive, or the null handle. flag is a local out-parameter
+        // written by ferrompi_test before this function reads it below; status
+        // is a valid out-parameter.
+        let ret =
+            unsafe { ffi::ferrompi_test(&mut self.handle, self.recv_type, &mut flag, status) };
+        // flag is set when MPI completed the request, even with an error; a
+        // failed persistent request the library freed was written back as the
+        // null handle (Open MPI 4.1 and 5.0; Open MPI 6 leaves it inactive).
         if flag != 0 {
             self.token = None;
         }
@@ -545,15 +591,24 @@ impl<T> PersistentRequest<T> {
             .map_err(|code| Error::from_code_with_op(code, "startall"))?;
 
         // SAFETY: with_handles provides a valid, contiguous [i64] of the
-        // persistent-request handles and a same-length [u8] started buffer,
-        // both sized to the count we pass.
+        // persistent-request handles, which the call writes back, and a
+        // same-length [u8] started buffer, both sized to the count we pass.
         let ret = crate::request::with_handles(
             requests,
             |r| r.handle,
             |handles, started| unsafe {
-                ffi::ferrompi_startall(handles.len() as i64, handles.as_ptr(), started.as_mut_ptr())
+                ffi::ferrompi_startall(
+                    handles.len() as i64,
+                    handles.as_mut_ptr(),
+                    started.as_mut_ptr(),
+                )
             },
-            |r| r.token = tokens.take(),
+            |r, value, started| {
+                r.handle = value;
+                if started {
+                    r.token = tokens.take();
+                }
+            },
         );
         Error::check_with_op(ret, "startall")
     }
@@ -575,29 +630,56 @@ impl<T> PersistentRequest<T> {
     /// is inactive, so a later [`wait`](Self::wait) on it returns the empty
     /// status; to read a receive's [`Status`], complete that request with
     /// `wait` or [`test`](Self::test) instead.
+    ///
+    /// # Portability
+    ///
+    /// With more than one failed request, the call returns the error of the
+    /// failed request with the lowest index on every library; what becomes of
+    /// the others depends on the library. MPICH 4.2.3 leaves them active, and a
+    /// later call reports each. Open MPI completes the ones that had failed by
+    /// the time the call returned, and their errors are lost: the next
+    /// [`test`](Self::test) on such a request returns `Ok` with no error. One
+    /// still in flight stays active, as on MPICH. This was run on Open MPI 5.0.7
+    /// and read in the source of 4.1. To see every error, complete each request
+    /// with [`wait`](Self::wait) or [`test`](Self::test) instead.
     pub fn wait_all(requests: &mut [PersistentRequest<T>]) -> Result<()> {
         if requests.is_empty() {
             return Ok(());
         }
 
         let mut failed: i64 = -1;
+        let release = rt::HandleTokenRelease::new();
         // SAFETY: with_handles provides a valid, contiguous [i64] of the
-        // persistent-request handles and a same-length [u8] done buffer, both
-        // sized to the count we pass; failed is a valid stack-allocated i64
-        // output parameter.
+        // persistent-request handles, which the call writes back, and a
+        // same-length [u8] done buffer, both sized to the count we pass;
+        // failed is a valid stack-allocated i64 output parameter.
         let ret = crate::request::with_handles(
             requests,
-            |r| if r.is_active() { r.handle } else { -1 },
+            |r| {
+                if r.is_active() {
+                    r.handle
+                } else {
+                    ffi::NULL_HANDLE
+                }
+            },
             |handles, done| unsafe {
                 ffi::ferrompi_waitall(
                     handles.len() as i64,
-                    handles.as_ptr(),
+                    handles.as_mut_ptr(),
                     done.as_mut_ptr(),
                     &mut failed,
                 )
             },
-            |r| r.token = None,
+            |r, value, done| {
+                if done {
+                    r.handle = value;
+                    if let Some(token) = r.token.take() {
+                        release.put(token);
+                    }
+                }
+            },
         );
+        drop(release);
         crate::request::check_batch(ret, "waitall", failed)
     }
 }
@@ -613,26 +695,35 @@ impl<T> Drop for PersistentRequest<T> {
             return;
         };
         if self.is_active() {
-            // SAFETY: self.handle is a valid MPI request handle registered in the
-            // C-side request table by the *_init constructor. The request is
-            // active, so start() was called and MPI holds an in-flight operation
-            // on this handle. ferrompi_wait calls MPI_Wait which completes the
-            // operation and releases the handle's active state before
-            // request_free below.
+            // SAFETY: self.handle is the persistent MPI request this
+            // PersistentRequest owns, written back by the shim. The request is
+            // active, so start() was called and MPI holds an in-flight
+            // operation on it. ferrompi_wait calls MPI_Wait which completes the
+            // operation before the free below; the null datatype and the null
+            // status ask for no status.
             // Calls the unguarded raw wrapper (not the lifecycle-guarded one):
             // rt::drop_guard above already handles the FFI lifecycle check, so
             // this call must still attempt the wait once reached.
-            let ret = unsafe { ffi::raw::ferrompi_wait(self.handle, std::ptr::null_mut()) };
+            let ret = unsafe {
+                ffi::raw::ferrompi_wait(&mut self.handle, ffi::NULL_HANDLE, std::ptr::null_mut())
+            };
             if ret != 0 {
                 self.leak();
                 return;
             }
         }
-        // SAFETY: self.handle is a valid persistent MPI request handle. If it was
-        // active, ferrompi_wait above has already completed the operation, so
-        // MPI_Request_free is safe to call. If it was inactive, no operation is
-        // in flight and MPI_Request_free is unconditionally safe on the handle.
-        unsafe { ffi::ferrompi_request_free(self.handle) };
+        // The wait wrote the null handle back where the library freed a failed
+        // persistent request (Open MPI 4.1 and 5.0), and a request the library
+        // left inactive (Open MPI 6) still holds its handle: only the latter
+        // is freed here.
+        if self.handle != ffi::NULL_HANDLE {
+            // SAFETY: self.handle is the persistent MPI request this
+            // PersistentRequest owns. If it was active, ferrompi_wait above has
+            // already completed the operation, so MPI_Request_free is safe to
+            // call. If it was inactive, no operation is in flight and
+            // MPI_Request_free is unconditionally safe on the handle.
+            unsafe { ffi::ferrompi_request_free(self.handle) };
+        }
         // Released before `_call`, so a finalizer that waited for `_call` also
         // sees the request gone.
         self.token = None;
@@ -644,6 +735,7 @@ mod tests {
     use super::{vec_buf, vec_buf_mut, PersistentRequest};
     use crate::datatype::MpiDatatype;
     use crate::error::Error;
+    use crate::ffi;
     use crate::op::OpRegistration;
     use crate::rt;
     use crate::status::{Source, Tag};
@@ -664,6 +756,7 @@ mod tests {
     fn start_when_already_active_returns_error() {
         let mut req = PersistentRequest::<u8> {
             handle: 0,
+            recv_type: ffi::NULL_HANDLE,
             token: Some(active_token()),
             send: Vec::new(),
             buffer: Vec::new(),
@@ -722,6 +815,7 @@ mod tests {
     fn start_all_with_active_request_returns_error() {
         let mut req = PersistentRequest::<u8> {
             handle: 0,
+            recv_type: ffi::NULL_HANDLE,
             token: Some(active_token()),
             send: Vec::new(),
             buffer: Vec::new(),
@@ -752,6 +846,7 @@ mod tests {
     fn buffer_when_active_returns_invalid_state() {
         let mut req = PersistentRequest {
             handle: 0,
+            recv_type: ffi::NULL_HANDLE,
             token: Some(active_token()),
             send: Vec::new(),
             buffer: vec![0u8],
@@ -787,6 +882,7 @@ mod tests {
     fn send_buffer_when_active_returns_invalid_state() {
         let mut req = PersistentRequest {
             handle: 0,
+            recv_type: ffi::NULL_HANDLE,
             token: Some(active_token()),
             send: vec![0u8],
             buffer: Vec::new(),
@@ -939,51 +1035,41 @@ mod tests {
         forget(req);
     }
 
-    /// A drop does not assume that a failed raw wait completed the request, so
-    /// it must neither free the request nor release what MPI may still use,
-    /// the token that keeps `Mpi::drop` from finalizing included.
-    /// Handle -1 names no request: the C layer refuses the wait without
-    /// calling MPI, which stands in for an `MPI_Wait` that returned an error.
+    /// A request MPI nulled (Open MPI 4.1 and 5.0 free a failed persistent
+    /// request) is refused by start, startall and cancel before MPI is called,
+    /// and startall marks nothing started.
     #[test]
     #[cfg_attr(miri, ignore = "calls the C layer")]
-    fn drop_after_a_failed_wait_leaks_the_buffers_and_the_op() {
-        let registration = Arc::new(OpRegistration { slot: 9 });
-        let mut send = vec![0u64; 4];
-        let mut recv = vec![0u64; 4];
-        let mut counts = vec![0i32; 4];
-        let (sp, rp, cp) = (send.as_mut_ptr(), recv.as_mut_ptr(), counts.as_mut_ptr());
-        let mut req = PersistentRequest::new_pair(-1, send, recv, counts);
-        req.op = Some(Arc::clone(&registration));
-        req.token = Some(active_token());
-        drop(req);
-        assert_eq!(Arc::strong_count(&registration), 2);
-        // The token stays counted, so `Mpi::drop` still skips `MPI_Finalize`.
-        // Other tests hold tokens too, so the sum is only bounded below.
-        assert!(rt::live_handle_tokens() >= 1);
-        // SAFETY: the failed wait made the drop forget the three `Vec`s (each
-        // of length and capacity four, as built above) and the op clone, so
-        // each allocation is live and has no other owner, and the leaked strong
-        // count is the one released here.
-        unsafe {
-            drop(Vec::from_raw_parts(sp, 4, 4));
-            drop(Vec::from_raw_parts(rp, 4, 4));
-            drop(Vec::from_raw_parts(cp, 4, 4));
-            Arc::decrement_strong_count(Arc::as_ptr(&registration));
-        }
-        assert_eq!(Arc::strong_count(&registration), 1);
-        rt::release_forgotten_handle_token();
+    fn a_nulled_request_is_refused_by_start_startall_and_cancel() {
+        let mut requests = [ffi::NULL_HANDLE; 2];
+        let mut started = [0u8; 2];
+        // SAFETY: each shim refuses the null handle before it reads or writes
+        // anything else; `requests` and `started` hold two entries each.
+        let rets = unsafe {
+            [
+                ffi::raw::ferrompi_start(ffi::NULL_HANDLE),
+                ffi::raw::ferrompi_startall(2, requests.as_mut_ptr(), started.as_mut_ptr()),
+                ffi::raw::ferrompi_cancel(ffi::NULL_HANDLE),
+            ]
+        };
+        assert!(rets.iter().all(|&ret| ret != 0), "returned {rets:?}");
+        assert_eq!(started, [0, 0]);
     }
 
     /// An inactive request releases its op clone with the request, after the
-    /// free. Handle -1 makes the free a no-op in the C layer.
+    /// free. The null handle frees nothing, so the drop calls no C function;
+    /// the registration is forgotten, because dropping it would call one.
     #[test]
-    #[cfg_attr(miri, ignore = "calls the C layer")]
     fn drop_of_an_inactive_request_releases_the_op() {
-        let registration = Arc::new(OpRegistration { slot: 9 });
-        let mut req = PersistentRequest::new(-1, vec![0u8; 4]);
+        let registration = Arc::new(OpRegistration {
+            slot: 9,
+            op: ffi::NULL_HANDLE,
+        });
+        let mut req = PersistentRequest::new(ffi::NULL_HANDLE, vec![0u8; 4]);
         req.op = Some(Arc::clone(&registration));
         assert_eq!(Arc::strong_count(&registration), 2);
         drop(req);
         assert_eq!(Arc::strong_count(&registration), 1);
+        forget(Arc::try_unwrap(registration).ok());
     }
 }

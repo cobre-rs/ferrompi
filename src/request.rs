@@ -18,7 +18,8 @@ const HANDLE_STACK_CAP: usize = 64;
 /// Run `f` with the handles of `items` copied into a stack buffer when the
 /// batch is small, falling back to a heap `Vec` only for large batches, and
 /// a same-length zeroed `done` buffer for `f` to report completions into.
-/// After `f` returns, calls `on_done` on every item whose `done` byte is
+/// `f` may write a handle back. After `f` returns, calls `after` on every
+/// item with the value `f` left in its handle and whether its `done` byte is
 /// non-zero, whatever `f`'s result. Removes the per-call `Vec<i64>`
 /// allocation on the completion path. Shared by `Request` and
 /// `PersistentRequest`.
@@ -26,8 +27,8 @@ const HANDLE_STACK_CAP: usize = 64;
 pub(crate) fn with_handles<E, R>(
     items: &mut [E],
     handle: impl Fn(&E) -> i64,
-    f: impl FnOnce(&[i64], &mut [u8]) -> R,
-    on_done: impl Fn(&mut E),
+    f: impl FnOnce(&mut [i64], &mut [u8]) -> R,
+    after: impl Fn(&mut E, i64, bool),
 ) -> R {
     let len = items.len();
     if len <= HANDLE_STACK_CAP {
@@ -36,40 +37,39 @@ pub(crate) fn with_handles<E, R>(
         for (slot, item) in hbuf[..len].iter_mut().zip(items.iter()) {
             *slot = handle(item);
         }
-        let result = f(&hbuf[..len], &mut dbuf[..len]);
-        for (item, &done) in items.iter_mut().zip(&dbuf[..len]) {
-            if done != 0 {
-                on_done(item);
-            }
+        let result = f(&mut hbuf[..len], &mut dbuf[..len]);
+        for ((item, &value), &done) in items.iter_mut().zip(&hbuf[..len]).zip(&dbuf[..len]) {
+            after(item, value, done != 0);
         }
         result
     } else {
-        let hvec: Vec<i64> = items.iter().map(&handle).collect();
+        let mut hvec: Vec<i64> = items.iter().map(&handle).collect();
         let mut dvec = vec![0u8; len];
-        let result = f(&hvec, &mut dvec);
-        for (item, &done) in items.iter_mut().zip(&dvec) {
-            if done != 0 {
-                on_done(item);
-            }
+        let result = f(&mut hvec, &mut dvec);
+        for ((item, &value), &done) in items.iter_mut().zip(&hvec).zip(&dvec) {
+            after(item, value, done != 0);
         }
         result
     }
 }
 
-/// The handle a batch call passes for `r`: `-1` (the C layer's null
-/// handle) once `r` has completed.
+/// The handle a batch call passes for `r`: the null handle once `r` has
+/// completed.
 fn handle_or_skip(r: &Request<'_>) -> i64 {
     if r.completed {
-        -1
+        ffi::NULL_HANDLE
     } else {
         r.handle
     }
 }
 
-/// Records that MPI completed `r`.
-fn mark_completed(r: &mut Request<'_>) {
-    r.completed = true;
-    r.release();
+/// Records that MPI completed `r` when `done`. The value MPI wrote back is
+/// ignored: a completed `Request` never passes its handle again.
+fn mark_completed(r: &mut Request<'_>, _value: i64, done: bool) {
+    if done {
+        r.completed = true;
+        r.release();
+    }
 }
 
 /// Run `f` with zeroed `i32` index and status scratch buffers, both of length
@@ -86,6 +86,25 @@ fn with_index_buf<R>(len: usize, f: impl FnOnce(&mut [i32], &mut [ffi::FerrompiS
         let mut statuses = vec![ffi::FerrompiStatus::default(); len];
         f(&mut buf, &mut statuses)
     }
+}
+
+/// The receive datatype of every request in `requests` for a completion shim,
+/// in `tbuf` when the batch is small and in `tvec` otherwise.
+fn fill_recv_types<'b>(
+    requests: &[Request<'_>],
+    tbuf: &'b mut [i64; HANDLE_STACK_CAP],
+    tvec: &'b mut Vec<i64>,
+) -> &'b [i64] {
+    let recv_types: &mut [i64] = if requests.len() <= HANDLE_STACK_CAP {
+        &mut tbuf[..requests.len()]
+    } else {
+        tvec.resize(requests.len(), ffi::NULL_HANDLE);
+        tvec
+    };
+    for (t, r) in recv_types.iter_mut().zip(requests) {
+        *t = r.recv_type();
+    }
+    recv_types
 }
 
 /// The `(index, Status)` pairs a `*some` shim reported. Empty unless `ret` is
@@ -130,9 +149,10 @@ pub(crate) fn check_batch(ret: i32, operation: &'static str, failed: i64) -> Res
 }
 
 /// The operation family a [`Request`] came from; only point-to-point
-/// requests can be cancelled.
+/// requests can be cancelled, and only a receive has a datatype to report.
 pub(crate) enum RequestKind {
-    PointToPoint,
+    Send,
+    Recv,
     Collective,
     #[cfg(feature = "rma")]
     Rma,
@@ -186,6 +206,32 @@ pub(crate) enum RequestKind {
 ///     });
 /// });
 /// # Ok(())
+/// # }
+/// ```
+///
+/// A request cannot be copied:
+///
+/// ```compile_fail,E0599
+/// # fn f(world: &ferrompi::Communicator) -> ferrompi::Result<()> {
+/// ferrompi::scope(|s| {
+///     let req = world.ibarrier(s)?;
+///     let _copy = req.clone();
+///     Ok(())
+/// })
+/// # }
+/// ```
+///
+/// and `wait` takes it by value, so a request that was waited for cannot be named
+/// again:
+///
+/// ```compile_fail,E0382
+/// # fn f(world: &ferrompi::Communicator) -> ferrompi::Result<()> {
+/// ferrompi::scope(|s| {
+///     let req = world.ibarrier(s)?;
+///     req.wait()?;
+///     req.wait()?;
+///     Ok(())
+/// })
 /// # }
 /// ```
 ///
@@ -250,6 +296,16 @@ impl Request<'_> {
         self.registry.release(self.slot as u32);
     }
 
+    /// The datatype this request's receive was posted with, or the null handle
+    /// for a request that is not a receive or has completed, whose slot is
+    /// released.
+    fn recv_type(&self) -> i64 {
+        match self.kind {
+            RequestKind::Recv if !self.completed => self.registry.recv_type(self.slot as u32),
+            _ => ffi::NULL_HANDLE,
+        }
+    }
+
     /// Check if this request has been completed.
     pub fn is_completed(&self) -> bool {
         self.completed
@@ -291,12 +347,13 @@ impl Request<'_> {
     #[inline(never)]
     fn wait_raw(self, status: &mut ffi::FerrompiStatus) -> Result<()> {
         Error::check_with_op(rt::check_completion(), "wait")?;
-        // SAFETY: self.handle is a valid MPI request handle registered in the
-        // C-side request table by the nonblocking constructor that produced
-        // this Request; self.completed was false on entry (checked by wait),
-        // so MPI_Wait has not already consumed this handle. status is a valid
-        // out-parameter.
-        let ret = unsafe { ffi::ferrompi_wait(self.handle, status) };
+        let mut handle = self.handle;
+        // SAFETY: handle is the MPI request this Request owns, copied here
+        // because the shim writes it back; self.completed was false on entry
+        // (checked by wait), so MPI_Wait has not already consumed it. The
+        // receive datatype is the one the registry slot holds for this
+        // request, or the null handle. status is a valid out-parameter.
+        let ret = unsafe { ffi::ferrompi_wait(&mut handle, self.recv_type(), status) };
         #[cfg(debug_assertions)]
         if ret == FERROMPI_ERR_THREAD_LEVEL {
             // rt::check_completion() above already returns this same sentinel
@@ -352,17 +409,19 @@ impl Request<'_> {
     #[inline(never)]
     fn test_raw(&mut self, status: &mut ffi::FerrompiStatus) -> Result<bool> {
         let mut flag: i32 = 0;
-        // SAFETY: self.handle is a valid MPI request handle registered in the
-        // C-side request table; self.completed was false on entry (checked by
-        // test), so MPI_Test has not already consumed this handle. flag is a
-        // local out-parameter written before this function reads it below;
-        // status is a valid out-parameter.
-        let ret = unsafe { ffi::ferrompi_test(self.handle, &mut flag, status) };
-        // Set completed from flag BEFORE the `?` below: ferrompi_test frees
-        // the slot and reports flag=1 whenever MPI completed the request,
-        // even when it returns an error (e.g. MPI_ERR_TRUNCATE), so a later
-        // `wait`, or the final wait of the scope or epoch that owns the
-        // request, must not wait on that now-freed handle.
+        let recv_type = self.recv_type();
+        // SAFETY: self.handle is the MPI request this Request owns, written
+        // back by the shim; self.completed was false on entry (checked by
+        // test), so MPI_Test has not already consumed it. recv_type is the
+        // datatype the registry slot holds for this request, or the null
+        // handle. flag is a local out-parameter written before this function
+        // reads it below; status is a valid out-parameter.
+        let ret = unsafe { ffi::ferrompi_test(&mut self.handle, recv_type, &mut flag, status) };
+        // Set completed from flag BEFORE the `?` below: ferrompi_test reports
+        // flag=1 whenever MPI completed the request, even when it returns an
+        // error (e.g. MPI_ERR_TRUNCATE), so a later `wait`, or the final wait
+        // of the scope or epoch that owns the request, must not wait on that
+        // now-completed request.
         if flag != 0 {
             self.completed = true;
             self.release();
@@ -392,22 +451,37 @@ impl Request<'_> {
     /// class and code. When the MPI library reports which request failed
     /// (MPICH and Open MPI do), the message also ends with `(request N)`,
     /// `N` being its index in `requests`.
+    ///
+    /// # Portability
+    ///
+    /// On Open MPI, when `requests` holds more than one failed request, this
+    /// call may complete the failed requests it does not report as well, and
+    /// their errors are lost: the next [`test`](Request::test) on such a request
+    /// returns `Ok` with no error. This was run on Open MPI 5.0.7 and read in the
+    /// source of 4.1. MPICH 4.2.3 leaves them pending and reports each error on
+    /// a later call. Use [`wait_some`](Request::wait_some) or
+    /// [`test_some`](Request::test_some) when every error matters.
     pub fn wait_any(requests: &mut [Request<'_>]) -> Result<Option<(usize, Status)>> {
         if requests.is_empty() {
             return Ok(None);
         }
+        let mut tbuf = [ffi::NULL_HANDLE; HANDLE_STACK_CAP];
+        let mut tvec = Vec::new();
+        let recv_types = fill_recv_types(requests, &mut tbuf, &mut tvec);
         let mut index: i32 = 0;
         let mut status = ffi::FerrompiStatus::default();
         // SAFETY: with_handles provides a valid, contiguous [i64] of the request
-        // handles and a same-length [u8] done buffer, both sized to the count we
-        // pass; index and status are valid stack-allocated output parameters.
+        // handles to read and write back and a same-length [u8] done buffer;
+        // recv_types has the same length; all are sized to the count we pass.
+        // index and status are valid stack-allocated output parameters.
         let ret = with_handles(
             requests,
             handle_or_skip,
             |handles, done| unsafe {
                 ffi::ferrompi_waitany(
                     handles.len() as i64,
-                    handles.as_ptr(),
+                    handles.as_mut_ptr(),
+                    recv_types.as_ptr(),
                     &mut index,
                     done.as_mut_ptr(),
                     &mut status,
@@ -445,6 +519,9 @@ impl Request<'_> {
         if requests.is_empty() {
             return Ok(vec![]);
         }
+        let mut tbuf = [ffi::NULL_HANDLE; HANDLE_STACK_CAP];
+        let mut tvec = Vec::new();
+        let recv_types = fill_recv_types(requests, &mut tbuf, &mut tvec);
         let len = requests.len();
         let mut outcount: i64 = 0;
         let (ret, completed) = with_handles(
@@ -454,12 +531,14 @@ impl Request<'_> {
                 with_index_buf(len, |indices, statuses| {
                     // SAFETY: with_handles / with_index_buf supply valid,
                     // appropriately-sized [i64] handle, [u8] done, [i32] index
-                    // and status buffers whose lengths match `count`; outcount
-                    // is a valid stack-allocated output parameter.
+                    // and status buffers, and recv_types is as long, all with
+                    // lengths matching `count`; outcount is a valid
+                    // stack-allocated output parameter.
                     let ret = unsafe {
                         ffi::ferrompi_waitsome(
                             handles.len() as i64,
-                            handles.as_ptr(),
+                            handles.as_mut_ptr(),
+                            recv_types.as_ptr(),
                             &mut outcount,
                             indices.as_mut_ptr(),
                             done.as_mut_ptr(),
@@ -495,24 +574,38 @@ impl Request<'_> {
     /// class and code. When the MPI library reports which request failed
     /// (MPICH and Open MPI do), the message also ends with `(request N)`,
     /// `N` being its index in `requests`.
+    ///
+    /// # Portability
+    ///
+    /// On Open MPI, when `requests` holds more than one failed request, this
+    /// call may complete the failed requests it does not report as well, and
+    /// their errors are lost: the next [`test`](Request::test) on such a request
+    /// returns `Ok` with no error. This was run on Open MPI 5.0.7 and read in the
+    /// source of 4.1. MPICH 4.2.3 leaves them pending and reports each error on
+    /// a later call. Use [`wait_some`](Request::wait_some) or
+    /// [`test_some`](Request::test_some) when every error matters.
     pub fn test_any(requests: &mut [Request<'_>]) -> Result<Option<(usize, Status)>> {
         if requests.is_empty() {
             return Ok(None);
         }
+        let mut tbuf = [ffi::NULL_HANDLE; HANDLE_STACK_CAP];
+        let mut tvec = Vec::new();
+        let recv_types = fill_recv_types(requests, &mut tbuf, &mut tvec);
         let mut index: i32 = 0;
         let mut flag: i32 = 0;
         let mut status = ffi::FerrompiStatus::default();
         // SAFETY: with_handles provides a valid, contiguous [i64] of the request
-        // handles and a same-length [u8] done buffer, both sized to the count we
-        // pass; index, flag and status are valid stack-allocated output
-        // parameters.
+        // handles to read and write back and a same-length [u8] done buffer;
+        // recv_types has the same length; all are sized to the count we pass.
+        // index, flag and status are valid stack-allocated output parameters.
         let ret = with_handles(
             requests,
             handle_or_skip,
             |handles, done| unsafe {
                 ffi::ferrompi_testany(
                     handles.len() as i64,
-                    handles.as_ptr(),
+                    handles.as_mut_ptr(),
+                    recv_types.as_ptr(),
                     &mut index,
                     &mut flag,
                     done.as_mut_ptr(),
@@ -522,11 +615,8 @@ impl Request<'_> {
             mark_completed,
         );
         check_batch(ret, "testany", index as i64)?;
-        if flag == 0 {
-            return Ok(None);
-        }
-        if index < 0 {
-            // All requests were null — nothing to mark.
+        // No request completed, or every one was null: nothing to mark.
+        if flag == 0 || index < 0 {
             return Ok(None);
         }
         Ok(Some((index as usize, Status::from_ffi(status))))
@@ -555,6 +645,9 @@ impl Request<'_> {
         if requests.is_empty() {
             return Ok(vec![]);
         }
+        let mut tbuf = [ffi::NULL_HANDLE; HANDLE_STACK_CAP];
+        let mut tvec = Vec::new();
+        let recv_types = fill_recv_types(requests, &mut tbuf, &mut tvec);
         let len = requests.len();
         let mut outcount: i64 = 0;
         let (ret, completed) = with_handles(
@@ -564,12 +657,14 @@ impl Request<'_> {
                 with_index_buf(len, |indices, statuses| {
                     // SAFETY: with_handles / with_index_buf supply valid,
                     // appropriately-sized [i64] handle, [u8] done, [i32] index
-                    // and status buffers whose lengths match `count`; outcount
-                    // is a valid stack-allocated output parameter.
+                    // and status buffers, and recv_types is as long, all with
+                    // lengths matching `count`; outcount is a valid
+                    // stack-allocated output parameter.
                     let ret = unsafe {
                         ffi::ferrompi_testsome(
                             handles.len() as i64,
-                            handles.as_ptr(),
+                            handles.as_mut_ptr(),
+                            recv_types.as_ptr(),
                             &mut outcount,
                             indices.as_mut_ptr(),
                             done.as_mut_ptr(),
@@ -598,8 +693,9 @@ impl Request<'_> {
             return Ok(true);
         }
         let mut flag: i32 = 0;
-        // SAFETY: self.handle is a valid request handle issued by the C shim.
-        // flag is a valid stack-allocated i32 output parameter.
+        // SAFETY: self.handle is the MPI request this Request owns, and
+        // self.completed is false. flag is a valid stack-allocated i32 output
+        // parameter.
         let ret = unsafe { ffi::ferrompi_request_get_status(self.handle, &mut flag) };
         Error::check_with_op(ret, "request_get_status")?;
         Ok(flag != 0)
@@ -643,7 +739,7 @@ impl Request<'_> {
     /// ```
     pub fn cancel(&mut self) -> Result<()> {
         match self.kind {
-            RequestKind::PointToPoint => {}
+            RequestKind::Send | RequestKind::Recv => {}
             RequestKind::Collective => {
                 return Err(Error::NotSupported(
                     "cancel of a nonblocking collective request".into(),
@@ -657,7 +753,8 @@ impl Request<'_> {
         if self.completed {
             return Ok(());
         }
-        // SAFETY: self.handle is a valid request handle issued by the C shim.
+        // SAFETY: self.handle is the MPI request this Request owns, and
+        // self.completed is false.
         let ret = unsafe { ffi::ferrompi_cancel(self.handle) };
         Error::check_with_op(ret, "cancel")
     }
@@ -677,6 +774,18 @@ impl Request<'_> {
     /// On a failed request, the returned error carries that request's own
     /// class and code, and its message ends with `(request N)`, `N` being
     /// its index in `requests`.
+    ///
+    /// # Portability
+    ///
+    /// With more than one failed request, the call returns the error of the
+    /// failed request with the lowest index on every library; what becomes of
+    /// the others depends on the library. MPICH 4.2.3 leaves them pending, and
+    /// a later call reports each. Open MPI completes the ones that had failed by
+    /// the time the call returned, and their errors are lost: the next
+    /// [`test`](Request::test) on such a request returns `Ok` with no error. One
+    /// still in flight stays pending, as on MPICH. This was run on Open MPI 5.0.7
+    /// and read in the source of 4.1. Use [`wait_some`](Request::wait_some) or
+    /// [`test_some`](Request::test_some) when every error matters.
     pub fn wait_all(requests: &mut [Request<'_>]) -> Result<()> {
         if requests.is_empty() {
             return Ok(());
@@ -684,15 +793,16 @@ impl Request<'_> {
 
         let mut failed: i64 = -1;
         // SAFETY: with_handles provides a valid, contiguous [i64] of the request
-        // handles and a same-length [u8] done buffer, both sized to the count we
-        // pass; failed is a valid stack-allocated i64 output parameter.
+        // handles to read and write back and a same-length [u8] done buffer,
+        // both sized to the count we pass; failed is a valid stack-allocated
+        // i64 output parameter.
         let ret = with_handles(
             requests,
             handle_or_skip,
             |handles, done| unsafe {
                 ffi::ferrompi_waitall(
                     handles.len() as i64,
-                    handles.as_ptr(),
+                    handles.as_mut_ptr(),
                     done.as_mut_ptr(),
                     &mut failed,
                 )
@@ -710,24 +820,26 @@ pub(crate) mod tests {
         some_results, with_handles, with_index_buf, Request, RequestKind, HANDLE_STACK_CAP,
     };
     use crate::error::Error;
+    use crate::ffi;
     use crate::ffi::FerrompiStatus;
     use crate::scope::Registry;
     use crate::status::{Source, Status, Tag};
-    use crate::{Communicator, MpiErrorClass};
+    use crate::Communicator;
 
-    fn test_request(completed: bool, kind: RequestKind) -> Request<'static> {
+    fn test_request(registry: &Registry, completed: bool, kind: RequestKind) -> Request<'_> {
         Request {
             handle: 0,
             completed,
             kind,
-            registry: Box::leak(Box::new(Registry::new())),
+            registry,
             slot: 0,
         }
     }
 
     #[test]
     fn test_when_already_completed_returns_empty_status() {
-        let mut req = test_request(true, RequestKind::PointToPoint);
+        let registry = Registry::new();
+        let mut req = test_request(&registry, true, RequestKind::Send);
         let result = req.test();
         assert!(matches!(result, Ok(Some(Status::EMPTY))));
     }
@@ -735,7 +847,8 @@ pub(crate) mod tests {
     #[test]
     fn wait_when_already_completed_returns_ok() {
         // With completed: true, wait() returns Ok(Status::EMPTY) before any FFI call.
-        let req = test_request(true, RequestKind::PointToPoint);
+        let registry = Registry::new();
+        let req = test_request(&registry, true, RequestKind::Send);
         let result = req.wait();
         assert!(matches!(result, Ok(Status::EMPTY)));
     }
@@ -754,39 +867,54 @@ pub(crate) mod tests {
             &mut stack,
             |h| *h,
             |handles, _done| handles.to_vec(),
-            |_| {},
+            |_, _, _| {},
         );
         assert_eq!(seen, expected);
 
         let mut heap: Vec<i64> = (0..(HANDLE_STACK_CAP as i64 + 1)).collect();
         let expected = heap.clone();
-        let seen = with_handles(&mut heap, |h| *h, |handles, _done| handles.to_vec(), |_| {});
+        let seen = with_handles(
+            &mut heap,
+            |h| *h,
+            |handles, _done| handles.to_vec(),
+            |_, _, _| {},
+        );
         assert_eq!(seen, expected);
     }
 
     #[test]
     fn with_handles_calls_on_done_for_done_items() {
-        // Stack path (len=3): the C side reports index 1 done.
-        let mut marks = vec![0u8; 3];
+        // Stack path (len=3): the C side writes every handle back and reports
+        // index 1 done; `after` sees each written value, `done` only for index 1.
+        let mut marks = vec![(0i64, false); 3];
         with_handles(
             &mut marks,
             |_| 0i64,
-            |_handles, done| done[1] = 1,
-            |item| *item = 1,
+            |handles, done| {
+                for (i, h) in handles.iter_mut().enumerate() {
+                    *h = 10 + i as i64;
+                }
+                done[1] = 1;
+            },
+            |item, value, done| *item = (value, done),
         );
-        assert_eq!(marks, vec![0, 1, 0]);
+        assert_eq!(marks, vec![(10, false), (11, true), (12, false)]);
 
-        // Heap path (len=HANDLE_STACK_CAP+1=65): the C side reports index 64 done.
+        // Heap path (len=HANDLE_STACK_CAP+1=65): index 64 done.
         let len = HANDLE_STACK_CAP + 1;
-        let mut marks = vec![0u8; len];
+        let mut marks = vec![(0i64, false); len];
         with_handles(
             &mut marks,
             |_| 0i64,
-            |_handles, done| done[len - 1] = 1,
-            |item| *item = 1,
+            |handles, done| {
+                for (i, h) in handles.iter_mut().enumerate() {
+                    *h = 10 + i as i64;
+                }
+                done[len - 1] = 1;
+            },
+            |item, value, done| *item = (value, done),
         );
-        let mut expected = vec![0u8; len];
-        expected[len - 1] = 1;
+        let expected: Vec<(i64, bool)> = (0..len).map(|i| (10 + i as i64, i == len - 1)).collect();
         assert_eq!(marks, expected);
     }
 
@@ -846,20 +974,23 @@ pub(crate) mod tests {
 
     #[test]
     fn get_status_on_completed_request_returns_true_without_ffi() {
-        let req = test_request(true, RequestKind::PointToPoint);
+        let registry = Registry::new();
+        let req = test_request(&registry, true, RequestKind::Send);
         let result = req.get_status();
         assert!(matches!(result, Ok(true)));
     }
 
     #[test]
     fn cancel_on_completed_request_returns_ok_without_ffi() {
-        let mut req = test_request(true, RequestKind::PointToPoint);
+        let registry = Registry::new();
+        let mut req = test_request(&registry, true, RequestKind::Send);
         let result = req.cancel();
         assert!(matches!(result, Ok(())));
     }
 
     fn assert_cancel_not_supported(kind: RequestKind) {
-        let mut req = test_request(false, kind);
+        let registry = Registry::new();
+        let mut req = test_request(&registry, false, kind);
         let result = req.cancel();
         assert!(matches!(result, Err(Error::NotSupported(_))));
     }
@@ -875,52 +1006,443 @@ pub(crate) mod tests {
         assert_cancel_not_supported(RequestKind::Rma);
     }
 
-    /// Called by the one test that initializes MPI. A handle kept past its
-    /// request's completion is rejected by the C layer, and does not act on the
-    /// request that reused the slot.
-    pub(crate) fn stale_handle_is_rejected(world: &Communicator) {
-        let me = world.rank();
-        let mut a_buf = [0u8; 4];
-        let mut b_buf = [0u8; 4];
-        crate::scope(|s| {
-            let a = world.irecv(s, &mut a_buf, me, 31)?;
-            let stale = a.handle;
-            world.send(&[31u8; 4], me, 31)?;
-            a.wait()?;
+    fn spin(what: &str, mut done: impl FnMut() -> bool) {
+        use std::time::{Duration, Instant};
 
-            let b = world.irecv(s, &mut b_buf, me, 32)?;
-            // Sent before either assertion below can fail: the scope waits for
-            // `b` while it unwinds, and `b` completes only if its message exists.
-            world.send(&[32u8; 4], me, 32)?;
+        let start = Instant::now();
+        while !done() {
             assert!(
-                (b.handle & 0xffff_ffff) == (stale & 0xffff_ffff) && b.handle != stale,
-                "slot not reused with a new generation: {stale:#x} then {:#x}",
-                b.handle
+                start.elapsed() < Duration::from_secs(30),
+                "{what} did not complete"
             );
-            let mut flag: i32 = 0;
-            // SAFETY: `flag` is a valid out-parameter and a null status is
-            // MPI_STATUS_IGNORE; the stale handle must be refused by the lookup.
-            let ret = unsafe { crate::ffi::ferrompi_test(stale, &mut flag, std::ptr::null_mut()) };
+        }
+    }
+
+    /// Called by the one test that initializes MPI, in a world of one process.
+    /// Whichever call completed a request, the request then reports itself
+    /// completed and a `test` on it returns at once, so a completed request's
+    /// handle value never reaches MPI again. That holds when the completing call
+    /// failed too, and a request still pending when its scope ends is completed
+    /// by the scope.
+    pub(crate) fn completed_requests_report_completed(world: &Communicator) {
+        use crate::MpiErrorClass;
+
+        const N: usize = 3;
+        let me = world.rank();
+
+        // Posts N receives and N sends of one `i32` to this rank, lets `drive`
+        // complete them, and checks every request `drive` left in the vector.
+        let round = |what: &str, drive: &dyn Fn(&mut Vec<Request<'_>>)| {
+            let sent = [[1i32], [2], [3]];
+            let mut got = [[0i32]; N];
+            crate::scope(|s| {
+                let mut reqs = Vec::new();
+                for (tag, buf) in got.iter_mut().enumerate() {
+                    reqs.push(world.irecv(s, buf, me, tag as i32)?);
+                }
+                for (tag, buf) in sent.iter().enumerate() {
+                    reqs.push(world.isend(s, buf, me, tag as i32)?);
+                }
+                drive(&mut reqs);
+                for (i, req) in reqs.iter_mut().enumerate() {
+                    assert!(req.is_completed(), "{what}: request {i} is not completed");
+                    assert!(
+                        matches!(req.test(), Ok(Some(Status::EMPTY))),
+                        "{what}: test on completed request {i} did not return at once"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{what}: scope failed: {e}"));
+            assert_eq!(got, sent, "{what}: a receive did not complete");
+        };
+
+        // Consuming: the request cannot be named again, so only its effect is checked.
+        round("wait", &|reqs| {
+            for req in reqs.drain(..) {
+                req.wait().expect("wait failed");
+            }
+        });
+        round("test", &|reqs| {
+            for req in reqs.iter_mut() {
+                spin("test", || req.test().expect("test failed").is_some());
+                assert!(req.is_completed(), "test left a request incomplete");
+            }
+        });
+        round("wait_all", &|reqs| {
+            Request::wait_all(reqs).expect("wait_all failed");
+        });
+        round("wait_any", &|reqs| {
+            while let Some((i, _)) = Request::wait_any(reqs).expect("wait_any failed") {
+                assert!(
+                    reqs[i].is_completed(),
+                    "wait_any left request {i} incomplete"
+                );
+            }
+        });
+        round("wait_some", &|reqs| loop {
+            let done = Request::wait_some(reqs).expect("wait_some failed");
+            if done.is_empty() {
+                break;
+            }
+            for (i, _) in done {
+                assert!(
+                    reqs[i].is_completed(),
+                    "wait_some left request {i} incomplete"
+                );
+            }
+        });
+        round("test_any", &|reqs| {
+            let mut seen = 0;
+            spin("test_any", || {
+                if let Some((i, _)) = Request::test_any(reqs).expect("test_any failed") {
+                    assert!(
+                        reqs[i].is_completed(),
+                        "test_any left request {i} incomplete"
+                    );
+                    seen += 1;
+                }
+                seen == reqs.len()
+            });
+        });
+        round("test_some", &|reqs| {
+            let mut seen = 0;
+            spin("test_some", || {
+                for (i, _) in Request::test_some(reqs).expect("test_some failed") {
+                    assert!(
+                        reqs[i].is_completed(),
+                        "test_some left request {i} incomplete"
+                    );
+                    seen += 1;
+                }
+                seen == reqs.len()
+            });
+        });
+        // Dropping a request completes nothing: the scope completes the pending receives.
+        round("scope pass", &|reqs| {
+            Request::wait_all(&mut reqs[N..]).expect("wait_all failed");
+            reqs.clear();
+        });
+
+        // A message longer than the receive buffer is an overflow error
+        // (MPI-4.1 §3.2.4); MPICH and Open MPI report it in class
+        // `MPI_ERR_TRUNCATE`. MPI completed the receive all the same.
+        let two = [1i32, 2];
+        let mut one = [0i32; 1];
+        crate::scope(|s| {
+            let send = world.isend(s, &two, me, 9)?;
+            let mut recv = world.irecv(s, &mut one, me, 9)?;
+            let mut result = Ok(None);
+            spin("test of a truncated receive", || {
+                result = recv.test();
+                !matches!(result, Ok(None))
+            });
             assert!(
                 matches!(
-                    Error::from_code(ret),
-                    Error::Mpi {
-                        class: MpiErrorClass::Request,
+                    result,
+                    Err(Error::Mpi {
+                        class: MpiErrorClass::Truncate,
                         ..
-                    }
+                    })
                 ),
-                "test(stale) returned {ret}"
+                "the truncated receive returned {result:?}"
             );
-            b.wait()?;
+            assert!(
+                recv.is_completed(),
+                "a failed test left the receive pending"
+            );
+            assert!(matches!(recv.test(), Ok(Some(Status::EMPTY))));
+            send.wait()?;
             Ok(())
         })
-        .expect("scope failed");
-        assert_eq!(b_buf, [32u8; 4]);
+        .expect("truncation scope failed");
+    }
+
+    /// Called by the one test that initializes MPI, in a world of one process.
+    /// Two receives that overflow their buffers are complete in MPI, and
+    /// `ferrompi_testany` and `ferrompi_waitany` run over both. Open MPI frees
+    /// every failed request of the array, not only the one the call reports, so
+    /// the shim must write each request MPI freed back as completed, or the
+    /// caller keeps a value MPI freed and hands it back to MPI. MPICH frees only
+    /// the request it reports and leaves the other one pending, so the assertion
+    /// holds there with nothing to see: it can fail on Open MPI only.
+    pub(crate) fn any_calls_mark_a_request_mpi_freed_unreported_as_done(world: &Communicator) {
+        use crate::datatype::{buf, buf_mut};
+        use crate::MpiErrorClass;
+
+        let me = world.rank();
+        let truncate = |ret: i32| {
+            matches!(
+                Error::from_code(ret),
+                Error::Mpi {
+                    class: MpiErrorClass::Truncate,
+                    ..
+                }
+            )
+        };
+
+        for call in ["testany", "waitany"] {
+            let sent = [[1i32, 2], [3, 4]];
+            let mut got = [[0i32; 1]; 2];
+            let mut sends = [ffi::NULL_HANDLE; 2];
+            let mut recvs = [ffi::NULL_HANDLE; 2];
+            let mut recv_types = [ffi::NULL_HANDLE; 2];
+            for tag in 0..2 {
+                let (p, n, dt) = buf(&sent[tag]);
+                // SAFETY: p is valid for reading n elements of sent[tag], which
+                // outlives the send: it is waited below, before this iteration
+                // of the outer loop ends. The request is a valid out-parameter.
+                let ret = unsafe {
+                    ffi::ferrompi_isend(p, n, dt, me, tag as i32, world.handle, &mut sends[tag])
+                };
+                Error::check_with_op(ret, "isend").expect("isend failed");
+                let (p, n, dt) = buf_mut(&mut got[tag]);
+                // SAFETY: p is valid for writing n elements of got[tag], which
+                // outlives the receive: the call under test or the wait below
+                // completes it before this iteration of the outer loop ends, and
+                // nothing else touches got. The request and the receive type are
+                // valid out-parameters.
+                let ret = unsafe {
+                    ffi::ferrompi_irecv(
+                        p,
+                        n,
+                        dt,
+                        me,
+                        tag as i32,
+                        world.handle,
+                        &mut recvs[tag],
+                        &mut recv_types[tag],
+                    )
+                };
+                Error::check_with_op(ret, "irecv").expect("irecv failed");
+            }
+
+            // The status probe frees nothing. MPICH returns the overflow from
+            // it and leaves flag alone; Open MPI returns success with flag set.
+            for recv in recvs {
+                spin("an overflowing receive", || {
+                    let mut flag = 0;
+                    // SAFETY: recv is a request posted above and not yet freed,
+                    // and flag is a valid out-parameter.
+                    let ret = unsafe { ffi::ferrompi_request_get_status(recv, &mut flag) };
+                    assert!(ret == 0 || truncate(ret), "get_status returned {ret}");
+                    ret != 0 || flag != 0
+                });
+            }
+            for send in &mut sends {
+                // SAFETY: send is a request posted above and not yet freed; the
+                // null status is allowed.
+                let ret =
+                    unsafe { ffi::ferrompi_wait(send, ffi::NULL_HANDLE, std::ptr::null_mut()) };
+                Error::check_with_op(ret, "wait").expect("wait of a send failed");
+            }
+
+            let before = recvs;
+            let mut done = [0u8; 2];
+            let mut index = 0;
+            let mut flag = 0;
+            let mut status = FerrompiStatus::default();
+            let ret = if call == "testany" {
+                // SAFETY: recvs, recv_types and done each hold the two entries
+                // the count names; index, flag and status are valid out-parameters.
+                unsafe {
+                    ffi::ferrompi_testany(
+                        2,
+                        recvs.as_mut_ptr(),
+                        recv_types.as_ptr(),
+                        &mut index,
+                        &mut flag,
+                        done.as_mut_ptr(),
+                        &mut status,
+                    )
+                }
+            } else {
+                // SAFETY: as for testany, without flag.
+                unsafe {
+                    ffi::ferrompi_waitany(
+                        2,
+                        recvs.as_mut_ptr(),
+                        recv_types.as_ptr(),
+                        &mut index,
+                        done.as_mut_ptr(),
+                        &mut status,
+                    )
+                }
+            };
+            assert_ne!(ret, 0, "{call}: two overflowing receives reported success");
+            for i in 0..2 {
+                if before[i] != ffi::NULL_HANDLE && recvs[i] == ffi::NULL_HANDLE {
+                    assert_eq!(
+                        done[i], 1,
+                        "{call}: request {i} was freed by MPI but is written back as not completed"
+                    );
+                }
+            }
+
+            for i in 0..2 {
+                if recvs[i] != ffi::NULL_HANDLE {
+                    // SAFETY: recvs[i] is a request posted above that MPI did
+                    // not free; the null status is allowed.
+                    let ret = unsafe {
+                        ffi::ferrompi_wait(&mut recvs[i], recv_types[i], std::ptr::null_mut())
+                    };
+                    assert!(truncate(ret), "{call}: wait of request {i} returned {ret}");
+                }
+            }
+        }
+    }
+
+    /// Called by the one test that initializes MPI, in a world of one process.
+    /// Over [the null handle, a started persistent receive], each batch
+    /// completion call reports the receive done and the null entry not done, and
+    /// leaves the receive's handle as it was: MPI leaves a completed persistent
+    /// request inactive, not null, on MPICH and on Open MPI alike, so only the
+    /// call's own report can mark it done. A batch of null entries completes
+    /// with none done. The check fails on both libraries when a call reports a
+    /// null entry done or a completed persistent request not done.
+    pub(crate) fn batch_calls_report_done_per_entry(world: &Communicator) {
+        use crate::datatype::{buf, buf_mut};
+
+        let me = world.rank();
+        let null = ffi::NULL_HANDLE;
+
+        let mut handles = [null];
+        let mut done = [u8::MAX];
+        let mut failed = -1;
+        // SAFETY: handles and done hold the one entry the count names; failed
+        // is a valid out-parameter.
+        let ret = unsafe {
+            ffi::ferrompi_waitall(1, handles.as_mut_ptr(), done.as_mut_ptr(), &mut failed)
+        };
+        assert_eq!(
+            (ret, handles, done),
+            (0, [null], [0]),
+            "waitall over a null entry"
+        );
+
+        for (tag, call) in ["waitall", "waitany", "testany", "waitsome", "testsome"]
+            .into_iter()
+            .enumerate()
+        {
+            let tag = tag as i32;
+            let sent = [tag + 1];
+            let mut got = [0i32];
+            let (mut send, mut recv, mut recv_type) = (null, null, null);
+
+            let (p, n, dt) = buf(&sent);
+            // SAFETY: p is valid for reading n elements of sent, which outlives
+            // the send: it is completed and freed below. The request is a valid
+            // out-parameter.
+            let ret =
+                unsafe { ffi::ferrompi_send_init(p, n, dt, me, tag, world.handle, &mut send) };
+            Error::check_with_op(ret, "send_init").expect("send_init failed");
+            let (p, n, dt) = buf_mut(&mut got);
+            // SAFETY: p is valid for writing n elements of got, which outlives
+            // the receive: it is freed below, and nothing else touches got until
+            // then. The request and the receive type are valid out-parameters.
+            let ret = unsafe {
+                ffi::ferrompi_recv_init(p, n, dt, me, tag, world.handle, &mut recv, &mut recv_type)
+            };
+            Error::check_with_op(ret, "recv_init").expect("recv_init failed");
+            for request in [recv, send] {
+                // SAFETY: request is a persistent request created above and
+                // not yet started.
+                let ret = unsafe { ffi::ferrompi_start(request) };
+                Error::check_with_op(ret, "start").expect("start failed");
+            }
+
+            let mut handles = [null, recv];
+            let types = [null, recv_type];
+            let mut done = [u8::MAX; 2];
+            spin(call, || {
+                let mut index = -2;
+                let mut flag = 0;
+                let mut outcount = -2;
+                let mut indices = [0i32; 2];
+                let mut statuses = [FerrompiStatus::default(); 2];
+                // SAFETY: handles, types, done, indices and statuses each hold
+                // the two entries the count names; failed, index, flag and
+                // outcount are valid out-parameters; the null status is
+                // allowed.
+                let ret = unsafe {
+                    match call {
+                        "waitall" => ffi::ferrompi_waitall(
+                            2,
+                            handles.as_mut_ptr(),
+                            done.as_mut_ptr(),
+                            &mut failed,
+                        ),
+                        "waitany" => ffi::ferrompi_waitany(
+                            2,
+                            handles.as_mut_ptr(),
+                            types.as_ptr(),
+                            &mut index,
+                            done.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                        ),
+                        "testany" => ffi::ferrompi_testany(
+                            2,
+                            handles.as_mut_ptr(),
+                            types.as_ptr(),
+                            &mut index,
+                            &mut flag,
+                            done.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                        ),
+                        "waitsome" => ffi::ferrompi_waitsome(
+                            2,
+                            handles.as_mut_ptr(),
+                            types.as_ptr(),
+                            &mut outcount,
+                            indices.as_mut_ptr(),
+                            done.as_mut_ptr(),
+                            statuses.as_mut_ptr(),
+                        ),
+                        _ => ffi::ferrompi_testsome(
+                            2,
+                            handles.as_mut_ptr(),
+                            types.as_ptr(),
+                            &mut outcount,
+                            indices.as_mut_ptr(),
+                            done.as_mut_ptr(),
+                            statuses.as_mut_ptr(),
+                        ),
+                    }
+                };
+                assert_eq!(ret, 0, "{call} returned {ret}");
+                match call {
+                    "testany" => flag != 0,
+                    "testsome" => outcount > 0,
+                    _ => true,
+                }
+            });
+            assert_eq!(
+                done,
+                [0, 1],
+                "{call}: done over [null, a completed persistent receive]"
+            );
+            assert_eq!(
+                handles,
+                [null, recv],
+                "{call}: handles over [null, a completed persistent receive]"
+            );
+            assert_eq!(got, sent, "{call}: the receive's data");
+
+            // SAFETY: send is the persistent send started above; the null
+            // status is allowed.
+            let ret = unsafe { ffi::ferrompi_wait(&mut send, null, std::ptr::null_mut()) };
+            Error::check_with_op(ret, "wait").expect("wait of the send failed");
+            for request in [send, recv] {
+                // SAFETY: request is an inactive persistent request created
+                // above.
+                let ret = unsafe { ffi::ferrompi_request_free(request) };
+                Error::check_with_op(ret, "request_free").expect("request_free failed");
+            }
+        }
     }
 
     /// Called by the one test that initializes MPI. An `rput` request the
-    /// closure never waits is completed by its epoch, whatever the closure does:
-    /// every epoch then gets the first epoch's table slot again.
+    /// closure never waits is completed by its epoch, whatever the closure does.
     #[cfg(feature = "rma")]
     pub(crate) fn epoch_completes_pending_rput(world: &Communicator) {
         use crate::{LockType, Win};
@@ -931,7 +1453,6 @@ pub(crate) mod tests {
         let mut win = Win::<i32>::allocate(world, 4).expect("Win::allocate failed");
         let buf = [10i32, 20, 30, 40];
         for exit in 0..3 {
-            let mut slots = Vec::with_capacity(ROUNDS);
             let mut ended_as_asked = true;
             // Silent only while the closures run (exit 2 panics once per round).
             // Nothing is asserted until the default hook is back, so a failed
@@ -940,8 +1461,7 @@ pub(crate) mod tests {
             for _ in 0..ROUNDS {
                 let ended = catch_unwind(AssertUnwindSafe(|| {
                     win.lock(LockType::Exclusive, me, |e| {
-                        let req = e.rput(&buf, me, 0)?;
-                        slots.push(req.handle as u32);
+                        let _req = e.rput(&buf, me, 0)?;
                         match exit {
                             0 => Ok(()),
                             // Rank 99 is outside the window's communicator.
@@ -957,11 +1477,6 @@ pub(crate) mod tests {
             }
             drop(take_hook());
             assert!(ended_as_asked, "exit {exit}: an epoch did not end as asked");
-            assert!(
-                slots.len() == ROUNDS && slots.iter().all(|&slot| slot == slots[0]),
-                "exit {exit}: slots {:?}",
-                &slots[..slots.len().min(8)]
-            );
         }
     }
 }

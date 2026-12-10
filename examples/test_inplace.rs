@@ -17,7 +17,7 @@
 //! | `iscatter`       | nonblocking | as `scatter`, via `iscatter_inplace` + `wait` |
 //! | `ialltoall`      | nonblocking | as `alltoall`, via `ialltoall_inplace` + `wait` |
 //! | `iallreduce_inplace` | nonblocking | every rank: `data` holds the reduction, for `ReduceOp::Sum` and for a user op; an empty buffer is accepted |
-//! | `ireduce_inplace` | nonblocking | to rank 0 and to the last rank: the root's `data` holds the sums, every other rank's `data` is unchanged; an empty buffer is accepted |
+//! | `ireduce_inplace` | nonblocking | to rank 0 and to the last rank: the root's `data` holds the sums, every other rank's `data` is unchanged, for `ReduceOp::Sum` and for a user op; an empty buffer is accepted |
 //! | `gather_init`    | persistent  | as `gather`, 3 iterations of `start`/`wait`, root re-seeds its slot each time |
 //! | `gather_init_all_inplace` | persistent | as `gather_all_inplace`, via `gather_init_inplace` on every rank, 3 iterations |
 //! | `allgather_init` | persistent  | as `allgather`, 3 iterations, re-seed |
@@ -303,6 +303,27 @@ fn ireduce_inplace(world: &Communicator) -> Result<()> {
         assert_eq!(
             data, expected,
             "ireduce_inplace to root {root}: rank {rank} expected {expected:?} but got {data:?}"
+        );
+    }
+
+    // a + b + 1000 gives sum + 1000 * (size - 1), which no predefined op does.
+    let plus = UserOp::<i32>::new(|invec, inoutvec| {
+        for (x, y) in invec.iter().zip(inoutvec.iter_mut()) {
+            *y = *x + *y + 1000;
+        }
+    })?;
+    for root in [0, size - 1] {
+        let mut data = vec![rank, rank + 1];
+        ferrompi::scope(|s| world.ireduce_inplace(s, &mut data, &plus, root)?.wait())?;
+        let k = 1000 * (size - 1);
+        let expected = if rank == root {
+            vec![sum + k, sum + size + k]
+        } else {
+            vec![rank, rank + 1]
+        };
+        assert_eq!(
+            data, expected,
+            "ireduce_inplace with a user op to root {root}: rank {rank} expected {expected:?} but got {data:?}"
         );
     }
 

@@ -23,9 +23,9 @@ impl Communicator {
     /// will return until all processes have entered the barrier.
     #[inline]
     pub fn barrier(&self) -> Result<()> {
-        // SAFETY: self.handle is a valid communicator handle registered in the C-side
-        // communicator table. ferrompi_barrier delegates to MPI_Barrier which requires no
-        // buffers; only a valid communicator handle is needed.
+        // SAFETY: self.handle is a valid communicator handle, passed by value.
+        // ferrompi_barrier delegates to MPI_Barrier which requires no buffers; only a
+        // valid communicator handle is needed.
         let ret = unsafe { ffi::ferrompi_barrier(self.handle) };
         Error::check_with_op(ret, "barrier")
     }
@@ -97,7 +97,7 @@ impl Communicator {
         op: impl Into<CollectiveOp<'a, T>>,
         root: i32,
     ) -> Result<()> {
-        let op = op.into().code(tag_of::<T>())?;
+        let (op, user_op) = op.into().code(tag_of::<T>())?;
         if self.rank == root {
             check_same_len("recv", send.len(), recv.len())?;
         }
@@ -105,7 +105,7 @@ impl Communicator {
         let (rp, _, _) = buf_mut(recv);
         // SAFETY: send.len() == recv.len() is verified above at the root; MPI ignores recvbuf at
         // every other rank (MPI-4.1 section 6.9.1). The two slices cannot alias (&[T] vs &mut [T]).
-        let ret = unsafe { ffi::ferrompi_reduce(sp, rp, n, dt, op, root, self.handle) };
+        let ret = unsafe { ffi::ferrompi_reduce(sp, rp, n, dt, op, user_op, root, self.handle) };
         Error::check_with_op(ret, "reduce")
     }
 
@@ -188,18 +188,20 @@ impl Communicator {
         op: impl Into<CollectiveOp<'a, T>>,
         root: i32,
     ) -> Result<()> {
-        let op = op.into().code(tag_of::<T>())?;
+        let (op, user_op) = op.into().code(tag_of::<T>())?;
         let (p, n, dt) = buf_mut(data);
         let ret = if self.rank() == root {
             // SAFETY: NULL sendbuf is the in-place marker (buf_mut's pointer is never null, so
             // this NULL is unambiguous); ferrompi_reduce maps it to MPI_IN_PLACE, so data is
             // both input and output at root.
-            unsafe { ffi::ferrompi_reduce(std::ptr::null(), p, n, dt, op, root, self.handle) }
+            unsafe {
+                ffi::ferrompi_reduce(std::ptr::null(), p, n, dt, op, user_op, root, self.handle)
+            }
         } else {
             // SAFETY: data is passed as both sendbuf and recvbuf because strict MPI builds
             // reject a NULL recvbuf at non-root; MPI ignores recvbuf there, so the computation
             // is unaffected.
-            unsafe { ffi::ferrompi_reduce(p, p, n, dt, op, root, self.handle) }
+            unsafe { ffi::ferrompi_reduce(p, p, n, dt, op, user_op, root, self.handle) }
         };
         Error::check_with_op(ret, "reduce_inplace")
     }
@@ -270,13 +272,13 @@ impl Communicator {
         recv: &mut [T],
         op: impl Into<CollectiveOp<'a, T>>,
     ) -> Result<()> {
-        let op = op.into().code(tag_of::<T>())?;
+        let (op, user_op) = op.into().code(tag_of::<T>())?;
         check_same_len("recv", send.len(), recv.len())?;
         let (sp, n, dt) = buf(send);
         let (rp, _, _) = buf_mut(recv);
         // SAFETY: send.len() == recv.len() is verified above; the two slices cannot alias
         // (&[T] vs &mut [T]).
-        let ret = unsafe { ffi::ferrompi_allreduce(sp, rp, n, dt, op, self.handle) };
+        let ret = unsafe { ffi::ferrompi_allreduce(sp, rp, n, dt, op, user_op, self.handle) };
         Error::check_with_op(ret, "allreduce")
     }
 
@@ -303,12 +305,14 @@ impl Communicator {
         data: &mut [T],
         op: impl Into<CollectiveOp<'a, T>>,
     ) -> Result<()> {
-        let op = op.into().code(tag_of::<T>())?;
+        let (op, user_op) = op.into().code(tag_of::<T>())?;
         let (p, n, dt) = buf_mut(data);
         // SAFETY: NULL sendbuf is the in-place marker (buf_mut's pointer is never null, so this
         // NULL is unambiguous); ferrompi_allreduce maps it to MPI_IN_PLACE, so data serves as
         // both send and receive buffer.
-        let ret = unsafe { ffi::ferrompi_allreduce(std::ptr::null(), p, n, dt, op, self.handle) };
+        let ret = unsafe {
+            ffi::ferrompi_allreduce(std::ptr::null(), p, n, dt, op, user_op, self.handle)
+        };
         Error::check_with_op(ret, "allreduce_inplace")
     }
 
@@ -407,7 +411,7 @@ impl Communicator {
         recv: &mut [T],
         op: impl Into<CollectiveOp<'a, T>>,
     ) -> Result<()> {
-        let op = op.into().code(pair_tag_of::<T>())?;
+        let (op, user_op) = op.into().code(pair_tag_of::<T>())?;
         check_same_len("recv", send.len(), recv.len())?;
         // SAFETY: send is a valid shared slice and recv is a valid exclusive slice of T
         // (T: MpiIndexedDatatype — one of the six predefined MPI paired types). They cannot
@@ -421,6 +425,7 @@ impl Communicator {
                 send.len() as i64,
                 pair_tag_of::<T>() as i32,
                 op,
+                user_op,
                 self.handle,
             )
         };
@@ -497,6 +502,7 @@ impl Communicator {
                 byte_count as i64,
                 DatatypeTag::Byte as i32,
                 op.code(),
+                ffi::NULL_HANDLE,
                 self.handle,
             )
         };
@@ -540,13 +546,13 @@ impl Communicator {
         recv: &mut [T],
         op: impl Into<CollectiveOp<'a, T>>,
     ) -> Result<()> {
-        let op = op.into().code(tag_of::<T>())?;
+        let (op, user_op) = op.into().code(tag_of::<T>())?;
         check_same_len("recv", send.len(), recv.len())?;
         let (sp, n, dt) = buf(send);
         let (rp, _, _) = buf_mut(recv);
         // SAFETY: send.len() == recv.len() is verified above; the two slices cannot alias
         // (&[T] vs &mut [T]).
-        let ret = unsafe { ffi::ferrompi_scan(sp, rp, n, dt, op, self.handle) };
+        let ret = unsafe { ffi::ferrompi_scan(sp, rp, n, dt, op, user_op, self.handle) };
         Error::check_with_op(ret, "scan")
     }
 
@@ -593,13 +599,13 @@ impl Communicator {
         recv: &mut [T],
         op: impl Into<CollectiveOp<'a, T>>,
     ) -> Result<()> {
-        let op = op.into().code(tag_of::<T>())?;
+        let (op, user_op) = op.into().code(tag_of::<T>())?;
         check_same_len("recv", send.len(), recv.len())?;
         let (sp, n, dt) = buf(send);
         let (rp, _, _) = buf_mut(recv);
         // SAFETY: send.len() == recv.len() is verified above; the two slices cannot alias
         // (&[T] vs &mut [T]). MPI leaves recv undefined on rank 0, documented above.
-        let ret = unsafe { ffi::ferrompi_exscan(sp, rp, n, dt, op, self.handle) };
+        let ret = unsafe { ffi::ferrompi_exscan(sp, rp, n, dt, op, user_op, self.handle) };
         Error::check_with_op(ret, "exscan")
     }
 
@@ -1041,7 +1047,7 @@ impl Communicator {
         recv: &mut [T],
         op: impl Into<CollectiveOp<'a, T>>,
     ) -> Result<()> {
-        let op = op.into().code(tag_of::<T>())?;
+        let (op, user_op) = op.into().code(tag_of::<T>())?;
         check_same_len(
             "recv",
             rank_block("send", send.len(), self.size)?,
@@ -1051,7 +1057,8 @@ impl Communicator {
         let (rp, n, dt) = buf_mut(recv);
         // SAFETY: send and recv cannot alias (&[T] vs &mut [T]). send.len() == recv.len() * size
         // is verified above.
-        let ret = unsafe { ffi::ferrompi_reduce_scatter_block(sp, rp, n, dt, op, self.handle) };
+        let ret =
+            unsafe { ffi::ferrompi_reduce_scatter_block(sp, rp, n, dt, op, user_op, self.handle) };
         Error::check_with_op(ret, "reduce_scatter_block")
     }
 }

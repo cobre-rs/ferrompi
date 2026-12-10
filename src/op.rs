@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Arc;
 
 use crate::datatype::{DatatypeTag, MpiDatatype, MpiIndexedDatatype};
-use crate::error::{Error, Result};
+use crate::error::{Error, ResourceKind, Result};
 use crate::ffi;
 use crate::rt;
 
@@ -271,10 +271,12 @@ impl<T: MpiIndexedDatatype> CollectiveOp<'static, T> {
 }
 
 impl<T> CollectiveOp<'_, T> {
-    pub(crate) fn code(&self, tag: DatatypeTag) -> Result<i32> {
+    pub(crate) fn code(&self, tag: DatatypeTag) -> Result<(i32, i64)> {
         match self.op {
-            CollectiveRepr::Builtin(op) => check_op(op, tag).map(|()| op.code()),
-            CollectiveRepr::User(registration) => Ok(registration.code()),
+            CollectiveRepr::Builtin(op) => {
+                check_op(op, tag).map(|()| (op.code(), ffi::NULL_HANDLE))
+            }
+            CollectiveRepr::User(registration) => Ok((ffi::FERROMPI_OP_USER, registration.op)),
         }
     }
 
@@ -384,7 +386,8 @@ impl FetchOp {
 }
 
 // ============================================================================
-// Slot count — must match MAX_OPS in csrc/ferrompi.c
+// Slot count — must match MAX_OPS in csrc/ferrompi.c, which sizes the array of
+// C trampolines the slots index
 // ============================================================================
 const MAX_OPS: usize = 16;
 
@@ -392,17 +395,18 @@ const MAX_OPS: usize = 16;
 /// `invec`/`inoutvec` pointers and element count.
 type ByteClosure = Box<dyn Fn(*const c_void, *mut c_void, usize) + Send + Sync + 'static>;
 
-/// Per-slot registry of thin pointers to boxed closures.
+/// Per-slot registry of thin pointers to boxed closures; the only owner of the
+/// user-op slots.
 ///
 /// Each slot holds `Box::into_raw(Box::new(byte_closure))` — a thin
 /// `*mut ByteClosure` — or null.  Protocol:
-/// - `create_in_free_slot` publishes a slot with `Ordering::Release` before
-///   calling `MPI_Op_create`.
+/// - `claim_slot` publishes a closure to a null slot by compare-exchange with
+///   `Ordering::Release` before `MPI_Op_create` is called for it.
 /// - `rust_user_op_invoke` (the trampoline) loads a slot with
 ///   `Ordering::Acquire`.
-/// - `ferrompi_op_drop_closure` swaps a slot to null only after
-///   `MPI_Op_free` returns, so no trampoline call can observe a freed
-///   closure.
+/// - `release_slot` swaps a slot to null only after `MPI_Op_free` returned,
+///   or when MPI is finalizing or finalized, or when `MPI_Op_create` failed,
+///   so no trampoline call can observe a freed closure.
 static REGISTRY: [AtomicPtr<ByteClosure>; MAX_OPS] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_OPS];
 
@@ -418,7 +422,7 @@ static REGISTRY: [AtomicPtr<ByteClosure>; MAX_OPS] =
 ///
 /// # Safety
 ///
-/// * `slot` is in range `0..MAX_OPS` and was published by `create_in_free_slot`
+/// * `slot` is in range `0..MAX_OPS` and was published by `claim_slot`
 ///   before `MPI_Op_create` was called for it.
 /// * `invec` and `inoutvec` are the pointers MPI passed to the user
 ///   function, each to `len` elements of the datatype the op was applied
@@ -436,16 +440,16 @@ pub unsafe extern "C" fn rust_user_op_invoke(
     let ptr = REGISTRY[slot as usize].load(Ordering::Acquire);
     if ptr.is_null() {
         // A null slot here is an invariant violation: the publish-before-
-        // create / drop-after-free protocol on REGISTRY guarantees a live
+        // create / release-after-free protocol on REGISTRY guarantees a live
         // closure for every slot MPI can still invoke.  Treat it the same as
         // the panic path below — abort rather than deref a null pointer.
         std::process::abort();
     }
-    // SAFETY: ptr is non-null, published by `create_in_free_slot` with `Ordering::Release`
+    // SAFETY: ptr is non-null, published by `claim_slot` with `Ordering::Release`
     // before `MPI_Op_create`, and this `Ordering::Acquire` load of the same
-    // atomic synchronizes-with that store.  `ferrompi_op_drop_closure` nulls
-    // the slot only after `MPI_Op_free` returns, so no drop can race with
-    // this borrow.
+    // atomic synchronizes-with that store.  `release_slot` nulls the slot only
+    // after `MPI_Op_free` returned, or once MPI is finalizing or finalized and
+    // the op's last holder is gone, so no drop can race with this borrow.
     let closure: &ByteClosure = unsafe { &*ptr };
 
     // Wrap the closure call in catch_unwind (ADR-0005 Decision 6).
@@ -461,37 +465,61 @@ pub unsafe extern "C" fn rust_user_op_invoke(
     }
 }
 
-/// Called by `ferrompi_op_free` (in C) after `MPI_Op_free` returns — including
-/// when the `ferrompi_finalize` sweep invokes `ferrompi_op_free` on a still-used
-/// slot — and by `create_in_free_slot`'s rollback path when `MPI_Op_create` fails.
+/// Swaps `slot` to null, which frees the slot, and drops the boxed closure it
+/// held, if any.
 ///
-/// Swaps the slot to null and, if it held a pointer, drops the boxed
-/// closure.  Idempotent: a second call on the same slot is a no-op — this is
-/// the one drop routine both the C free path and the Rust rollback path
-/// share.
+/// Called when `MPI_Op_free` returned success, when `create_in_free_slot`'s
+/// `MPI_Op_create` failed, and when the last holder of an op drops once MPI is
+/// finalizing or finalized, where no MPI call is made.
+///
+/// Call it once per claim: a second call after another claim of the slot would
+/// drop that claim's closure.
 ///
 /// # Safety
 ///
 /// * `slot` must be in range `0..MAX_OPS`.
 /// * If `REGISTRY[slot]` is non-null, it must point to a `ByteClosure`
-///   produced by `Box::into_raw` in `create_in_free_slot` that has not yet been
-///   dropped, and no trampoline call for this slot may be in flight (i.e.
-///   `MPI_Op_create` for this slot never succeeded, or `MPI_Op_free` for it
-///   has already returned).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ferrompi_op_drop_closure(slot: i32) {
-    if slot < 0 || slot as usize >= MAX_OPS {
-        return;
-    }
+///   produced by `Box::into_raw` in `claim_slot` that has not yet been
+///   dropped, and no trampoline call for this slot may be in flight: the op
+///   was never created, or `MPI_Op_free` for it has returned, or its last
+///   holder is gone while MPI is finalizing or finalized, so no pending
+///   operation can use it.
+unsafe fn release_slot(slot: i32) {
     let ptr = REGISTRY[slot as usize].swap(std::ptr::null_mut(), Ordering::Acquire);
     if ptr.is_null() {
         return;
     }
-    // SAFETY: ptr was produced by Box::into_raw in create_in_free_slot and
-    // has not been dropped; the swap above claimed sole ownership by nulling
-    // the slot, and the caller guarantees no trampoline call for this slot
-    // is in flight.
+    // SAFETY: ptr was produced by Box::into_raw in claim_slot and has not been
+    // dropped; the swap above took sole ownership by nulling the slot, and the
+    // caller guarantees no trampoline call for this slot is in flight.
     drop(unsafe { Box::from_raw(ptr) });
+}
+
+/// Publishes `closure` to the lowest free slot of `REGISTRY` and returns the
+/// slot. Fails with `ResourceExhausted { Operation }` when all `MAX_OPS` slots
+/// are taken. The `Release` exchange publishes the closure to the trampoline's
+/// `Acquire` load before `MPI_Op_create` can let MPI call it.
+fn claim_slot(closure: ByteClosure) -> Result<i32> {
+    let ptr: *mut ByteClosure = Box::into_raw(Box::new(closure));
+    for (slot, entry) in REGISTRY.iter().enumerate() {
+        if entry
+            .compare_exchange(
+                std::ptr::null_mut(),
+                ptr,
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            return Ok(slot as i32);
+        }
+    }
+    // SAFETY: ptr was just produced by Box::into_raw and no slot took it, so
+    // nothing else can reach it.
+    drop(unsafe { Box::from_raw(ptr) });
+    Err(Error::ResourceExhausted {
+        resource: ResourceKind::Operation,
+    })
 }
 
 // ============================================================================
@@ -552,6 +580,22 @@ pub unsafe extern "C" fn ferrompi_op_drop_closure(slot: i32) {
 ///   request is freed, so dropping every `UserOp` handle earlier frees
 ///   nothing; the op is freed with the last request that uses it.
 ///
+/// The value cannot be copied, and a dropped one cannot be used again:
+///
+/// ```compile_fail,E0599
+/// # fn f(op: ferrompi::UserOp<f64>) {
+/// let _copy = op.clone();
+/// # }
+/// ```
+///
+/// ```compile_fail,E0382
+/// # fn f(world: &ferrompi::Communicator, op: ferrompi::UserOp<f64>) -> ferrompi::Result<()> {
+/// drop(op);
+/// world.allreduce(&[1.0], &mut [0.0], &op)?;
+/// # Ok(())
+/// # }
+/// ```
+///
 /// # Slot-table limit
 ///
 /// At most 16 `UserOp` instances may be live concurrently per process, and a
@@ -559,8 +603,9 @@ pub unsafe extern "C" fn ferrompi_op_drop_closure(slot: i32) {
 /// to create a seventeenth returns [`Error::ResourceExhausted`] with resource
 /// [`ResourceKind::Operation`](crate::ResourceKind::Operation).
 ///
-/// If a `UserOp` outlives the `Mpi` handle, finalizing MPI frees its op and
-/// drops its closure, and dropping the `UserOp` afterwards does nothing.
+/// If a `UserOp` outlives the `Mpi` handle, finalizing MPI leaves its op and
+/// closure in place, and dropping the `UserOp` afterwards drops the closure and
+/// frees the slot without calling MPI.
 ///
 /// # Examples
 ///
@@ -585,20 +630,18 @@ pub struct UserOp<T: MpiDatatype> {
     _marker: PhantomData<T>,
 }
 
-/// One live `MPI_Op` slot and its closure; freed when the last holder drops.
-#[derive(Debug)]
+/// One live `MPI_Op` and the slot of its closure; freed when the last holder
+/// drops.
 pub(crate) struct OpRegistration {
     pub(crate) slot: i32,
+    pub(crate) op: i64,
 }
 
-/// Op codes at or above this name the user op in slot `code - USER_OP_CODE_BASE`;
-/// smaller codes are the predefined ops `get_op` switches on. Mirrors
-/// `FERROMPI_OP_USER_BASE` in csrc/ferrompi.h; keep in sync.
-pub(crate) const USER_OP_CODE_BASE: i32 = 64;
-
-impl OpRegistration {
-    pub(crate) fn code(&self) -> i32 {
-        USER_OP_CODE_BASE + self.slot
+impl std::fmt::Debug for OpRegistration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpRegistration")
+            .field("slot", &self.slot)
+            .finish_non_exhaustive()
     }
 }
 
@@ -644,73 +687,38 @@ impl<T: MpiDatatype> UserOp<T> {
     where
         F: Fn(&[T], &mut [T]) + Send + Sync + 'static,
     {
-        // The guard admits the call before it takes a slot, and its token
-        // covers the claim, the create and any rollback. `Mpi::init` resets
-        // the op table before `MPI_Init_thread`, and the guard orders every
-        // call it admits after `MPI_Init_thread`, so no claim meets that
-        // reset. `Mpi::drop` frees the ops left in the table only when no
-        // admitted call is in progress, so it never meets a slot claimed for
-        // an op not yet created.
+        // The guard admits the call before it claims a slot, so a refused
+        // constructor takes none, and its token covers the claim, the create
+        // and any rollback.
         let _call = rt::enter().map_err(|code| Error::from_code_with_op(code, "op_create"))?;
         #[cfg(debug_assertions)]
         let _flag = rt::begin_call().map_err(|code| Error::from_code_with_op(code, "op_create"))?;
-        let slot = create_in_free_slot(typed_adapter::<T, F>(f), commute)?;
+        let (slot, op) = create_in_free_slot(typed_adapter::<T, F>(f), commute)?;
         Ok(UserOp {
-            registration: Arc::new(OpRegistration { slot }),
+            registration: Arc::new(OpRegistration { slot, op }),
             _marker: PhantomData,
         })
     }
 }
 
-/// Takes a free slot of the op table, publishes `closure` to it and creates
-/// the MPI op that calls it; returns the slot. If the create fails, drops the
-/// closure and gives the slot back. Called only under the in-flight token of
-/// a call the lifecycle guard admitted (see `UserOp::new_impl`).
-fn create_in_free_slot(closure: ByteClosure, commute: i32) -> Result<i32> {
-    let mut slot: i32 = -1;
-    // SAFETY: slot is a local out-parameter written by ferrompi_op_alloc_slot
-    // before this function reads it below (guarded by the `ret != 0` check).
-    let ret = unsafe { ffi::ferrompi_op_alloc_slot(&mut slot) };
+/// Claims a slot of `REGISTRY` for `closure` and creates the MPI op that calls
+/// it; returns the slot and the op. If the create fails, drops the closure and
+/// gives the slot back. Called only under the in-flight token of a call the
+/// lifecycle guard admitted (see `UserOp::new_impl`).
+fn create_in_free_slot(closure: ByteClosure, commute: i32) -> Result<(i32, i64)> {
+    let slot = claim_slot(closure)?;
+    let mut op = ffi::NULL_HANDLE;
+    // SAFETY: op is a local out-parameter that ferrompi_op_create_user writes
+    // on success; slot was claimed above, so it is in range `0..MAX_OPS`; the
+    // caller holds the in-flight token this unguarded MPI call needs.
+    let ret = unsafe { ffi::ferrompi_op_create_user(slot, commute, &mut op) };
     if ret != 0 {
+        // SAFETY: MPI_Op_create failed, so no MPI_Op exists for the slot and
+        // no trampoline call for it can be in flight.
+        unsafe { release_slot(slot) };
         return Err(Error::from_code_with_op(ret, "op_create"));
     }
-    let idx = slot as usize;
-    debug_assert!(idx < MAX_OPS, "slot out of range");
-
-    // Publish the boxed closure to the registry.  A thin
-    // `*mut ByteClosure` — no fat-pointer decomposition needed.  This
-    // Release store, paired with the trampoline's Acquire load of the
-    // same atomic, synchronizes-with that load directly (no external
-    // happens-before edge required).
-    let ptr: *mut ByteClosure = Box::into_raw(Box::new(closure));
-    REGISTRY[idx].store(ptr, Ordering::Release);
-
-    let mut handle: i32 = -1;
-    // SAFETY: handle is a local out-parameter written by
-    // ferrompi_op_create_user before this function reads it below; slot is
-    // the value ferrompi_op_alloc_slot returned above; the caller holds the
-    // in-flight token this unguarded MPI call needs.
-    let ret = unsafe { ffi::ferrompi_op_create_user(slot, commute, &mut handle) };
-    if ret != 0 {
-        // Rollback: MPI_Op_create failed so no MPI_Op was registered and
-        // no trampoline call for this slot can be in flight.  Use the
-        // same drop routine the C free path uses (ferrompi_op_drop_closure
-        // is idempotent and bounds-checked), then release the slot
-        // without calling MPI_Op_free — the slot never held a live
-        // MPI_Op, and MPI_Op_free on MPI_OP_NULL is implementation-defined.
-        // SAFETY: slot is in range (checked by ferrompi_op_alloc_slot
-        // above); the closure at REGISTRY[idx] was published above and no
-        // trampoline call for this slot has occurred, since
-        // ferrompi_op_create_user just returned failure.
-        unsafe { ferrompi_op_drop_closure(slot) };
-        // SAFETY: slot is the value ferrompi_op_alloc_slot returned above;
-        // the closure stored in it has just been dropped, so no dangling
-        // pointer remains for a later trampoline call to observe.
-        unsafe { ffi::ferrompi_op_free_slot_only(slot) };
-        return Err(Error::from_code_with_op(ret, "op_create"));
-    }
-    debug_assert_eq!(handle, slot);
-    Ok(slot)
+    Ok((slot, op))
 }
 
 /// Wraps a typed reduction closure in the type-erased form `REGISTRY` stores.
@@ -744,28 +752,37 @@ where
 
 impl Drop for OpRegistration {
     fn drop(&mut self) {
+        use std::io::Write;
+
         let Some(_call) = rt::drop_guard("UserOp") else {
+            // SAFETY: MPI is finalizing or finalized, so the last holder of
+            // this op is gone with no pending operation that could use it,
+            // and none can start. No MPI call is made.
+            unsafe { release_slot(self.slot) };
             return;
         };
         // Drop ordering (ADR-0005 Decision 3):
         //   1. ferrompi_op_free → MPI_Op_free (MPI will not invoke the
         //      trampoline after this returns, because no pending operation
         //      references the op: the last OpRegistration holder is gone).
-        //   2. ferrompi_op_free → ferrompi_op_drop_closure (Rust callback,
-        //      drops the Box).
-        //   3. ferrompi_op_free → free_op_slot (reclaims the C-side slot).
+        //   2. release_slot drops the closure and frees the slot, only after
+        //      step 1 returned success: on failure MPI may still hold the op,
+        //      so the slot and its closure stay.
         //
-        // The slot is valid for the lifetime of this registration; it is freed
-        // exactly once here.
-        let ret = unsafe {
-            // SAFETY: self.slot was allocated by create_in_free_slot and has
-            // not been freed.  Drop is called exactly once.
-            ffi::ferrompi_op_free(self.slot)
-        };
-        // Log but do not panic in Drop.
+        // SAFETY: self.op was created by create_in_free_slot and has not been
+        // freed. Drop is called exactly once.
+        let ret = unsafe { ffi::ferrompi_op_free(self.op) };
         if ret != 0 {
-            eprintln!("ferrompi: freeing a user op: ferrompi_op_free returned error code {ret}");
+            // Log but do not panic in Drop.
+            let _ = writeln!(
+                std::io::stderr(),
+                "ferrompi: freeing a user op: MPI_Op_free returned error code {ret}"
+            );
+            return;
         }
+        // SAFETY: MPI_Op_free returned success, so MPI will not invoke the
+        // trampoline of this slot again, and no other holder of the op is left.
+        unsafe { release_slot(self.slot) };
     }
 }
 
@@ -776,6 +793,7 @@ impl Drop for OpRegistration {
 #[cfg(test)]
 mod tests {
     use std::marker::PhantomData;
+    use std::mem::forget;
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
 
@@ -784,10 +802,10 @@ mod tests {
     use crate::ffi;
     use crate::DoubleInt;
 
-    use super::{check_op, ferrompi_op_drop_closure, rust_user_op_invoke, typed_adapter};
+    use super::{check_op, release_slot, rust_user_op_invoke, typed_adapter};
     use super::{
         AccumulateOp, Builtin, CollectiveOp, FetchOp, OpRegistration, ReduceOp, UserOp, MAX_OPS,
-        REGISTRY, USER_OP_CODE_BASE,
+        REGISTRY,
     };
 
     /// The trampoline must hand the closure typed, full-length buffers built
@@ -816,7 +834,7 @@ mod tests {
         }
         // SAFETY: slot is in range and was published above by this test
         // alone; no trampoline call for it is in flight.
-        unsafe { ferrompi_op_drop_closure(slot) };
+        unsafe { release_slot(slot) };
 
         assert_eq!(inout, [11.0, 22.0, 33.0, 44.0]);
     }
@@ -844,59 +862,25 @@ mod tests {
         }
         // SAFETY: slot is in range and was published above by this test
         // alone; no trampoline call for it is in flight.
-        unsafe { ferrompi_op_drop_closure(slot) };
+        unsafe { release_slot(slot) };
 
         assert_eq!(*seen.lock().unwrap(), Some((0, 0)));
-    }
-
-    /// `ferrompi_op_create_user` must reject a slot that was never allocated
-    /// via `ferrompi_op_alloc_slot`, before it touches MPI.  Needs no MPI
-    /// runtime: slot 0's `op_used` entry is zero-initialised static storage,
-    /// and no lib test takes a slot. The declaration is not guarded, since
-    /// `UserOp`'s constructors call it under the token they already hold; the
-    /// second assertion fails if it is routed through the lifecycle guard
-    /// again, which refuses every call before `Mpi::init`.
-    #[test]
-    fn create_user_rejects_unallocated_slot() {
-        let mut handle: i32 = -1;
-        // SAFETY: slot 0 has not been allocated in this process, so the
-        // op_used check must reject it before any MPI call; handle is a
-        // valid i32 out-parameter that ferrompi_op_create_user only writes
-        // on success.
-        let ret = unsafe { ffi::ferrompi_op_create_user(0, 1, &mut handle) };
-        assert_ne!(ret, 0, "must reject a slot that was never allocated");
-        assert_ne!(
-            ret, FERROMPI_ERR_NOT_INITIALIZED,
-            "the lifecycle guard refused it"
-        );
-        assert_eq!(handle, -1, "handle must be untouched on rejection");
-    }
-
-    /// `ferrompi_op_free` on a slot that was never allocated must return
-    /// MPI_SUCCESS without calling MPI. Needs no MPI runtime: slot 5's
-    /// `op_used` entry is zero-initialised static storage, and this test
-    /// never calls `ferrompi_op_alloc_slot`.
-    #[test]
-    fn op_free_on_unused_slot_skips_mpi() {
-        // SAFETY: slot 5 is in range and has not been allocated in this
-        // process, so the op_used check must return MPI_SUCCESS before any
-        // MPI call is made.
-        let ret = unsafe { ffi::ferrompi_op_free(5) };
-        assert_eq!(ret, 0, "must skip MPI_Op_free on an unused slot");
     }
 
     /// A user op is a classic `MPI_User_function` with an `int` length, so every
     /// reduction shim refuses a count above `i32::MAX` for it, before any MPI
     /// call or request allocation. Needs no MPI runtime: the refusal returns
-    /// ahead of every MPI function, and the lookups before it are table reads.
+    /// ahead of every MPI function, and the lookups before it are a switch and a decode.
     /// The calls go to the unguarded declarations, because the lifecycle guard
     /// refuses every wrapper before `Mpi::init`; the second assertion fails if
     /// a call is routed through a wrapper again.
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C layer")]
     fn user_op_code_refuses_large_counts_in_every_reduction_shim() {
         let count = i64::from(i32::MAX) + 1;
         let dt = DatatypeTag::F64 as i32;
-        let op = USER_OP_CODE_BASE;
+        let op = ffi::FERROMPI_OP_USER;
+        let user_op = ffi::NULL_HANDLE;
         let sb = std::ptr::null();
         let rb = std::ptr::null_mut();
         let mut reqs = [-1_i64; 10];
@@ -905,63 +889,63 @@ mod tests {
         let rets = [
             // SAFETY: the guard returns before any buffer access.
             ("reduce", unsafe {
-                ffi::raw::ferrompi_reduce(sb, rb, count, dt, op, 0, 0)
+                ffi::raw::ferrompi_reduce(sb, rb, count, dt, op, user_op, 0, 0)
             }),
             // SAFETY: the guard returns before any buffer access.
             ("allreduce", unsafe {
-                ffi::raw::ferrompi_allreduce(sb, rb, count, dt, op, 0)
+                ffi::raw::ferrompi_allreduce(sb, rb, count, dt, op, user_op, 0)
             }),
             // SAFETY: the guard returns before any buffer access.
             ("scan", unsafe {
-                ffi::raw::ferrompi_scan(sb, rb, count, dt, op, 0)
+                ffi::raw::ferrompi_scan(sb, rb, count, dt, op, user_op, 0)
             }),
             // SAFETY: the guard returns before any buffer access.
             ("exscan", unsafe {
-                ffi::raw::ferrompi_exscan(sb, rb, count, dt, op, 0)
+                ffi::raw::ferrompi_exscan(sb, rb, count, dt, op, user_op, 0)
             }),
             // SAFETY: the guard returns before any buffer access.
             ("reduce_scatter_block", unsafe {
-                ffi::raw::ferrompi_reduce_scatter_block(sb, rb, count, dt, op, 0)
+                ffi::raw::ferrompi_reduce_scatter_block(sb, rb, count, dt, op, user_op, 0)
             }),
             // SAFETY: the guard returns before any buffer access.
             ("iallreduce", unsafe {
-                ffi::raw::ferrompi_iallreduce(sb, rb, count, dt, op, 0, r0)
+                ffi::raw::ferrompi_iallreduce(sb, rb, count, dt, op, user_op, 0, r0)
             }),
             // SAFETY: the guard returns before any buffer access.
             ("ireduce", unsafe {
-                ffi::raw::ferrompi_ireduce(sb, rb, count, dt, op, 0, 0, r1)
+                ffi::raw::ferrompi_ireduce(sb, rb, count, dt, op, user_op, 0, 0, r1)
             }),
             // SAFETY: the guard returns before any buffer access.
             ("iscan", unsafe {
-                ffi::raw::ferrompi_iscan(sb, rb, count, dt, op, 0, r2)
+                ffi::raw::ferrompi_iscan(sb, rb, count, dt, op, user_op, 0, r2)
             }),
             // SAFETY: the guard returns before any buffer access.
             ("iexscan", unsafe {
-                ffi::raw::ferrompi_iexscan(sb, rb, count, dt, op, 0, r3)
+                ffi::raw::ferrompi_iexscan(sb, rb, count, dt, op, user_op, 0, r3)
             }),
             // SAFETY: the guard returns before any buffer access.
             ("ireduce_scatter_block", unsafe {
-                ffi::raw::ferrompi_ireduce_scatter_block(sb, rb, count, dt, op, 0, r4)
+                ffi::raw::ferrompi_ireduce_scatter_block(sb, rb, count, dt, op, user_op, 0, r4)
             }),
             // SAFETY: the guard returns before any buffer access.
             ("allreduce_init", unsafe {
-                ffi::raw::ferrompi_allreduce_init(sb, rb, count, dt, op, 0, r5)
+                ffi::raw::ferrompi_allreduce_init(sb, rb, count, dt, op, user_op, 0, r5)
             }),
             // SAFETY: the guard returns before any buffer access.
             ("reduce_init", unsafe {
-                ffi::raw::ferrompi_reduce_init(sb, rb, count, dt, op, 0, 0, r6)
+                ffi::raw::ferrompi_reduce_init(sb, rb, count, dt, op, user_op, 0, 0, r6)
             }),
             // SAFETY: the guard returns before any buffer access.
             ("scan_init", unsafe {
-                ffi::raw::ferrompi_scan_init(sb, rb, count, dt, op, 0, r7)
+                ffi::raw::ferrompi_scan_init(sb, rb, count, dt, op, user_op, 0, r7)
             }),
             // SAFETY: the guard returns before any buffer access.
             ("exscan_init", unsafe {
-                ffi::raw::ferrompi_exscan_init(sb, rb, count, dt, op, 0, r8)
+                ffi::raw::ferrompi_exscan_init(sb, rb, count, dt, op, user_op, 0, r8)
             }),
             // SAFETY: the guard returns before any buffer access.
             ("reduce_scatter_block_init", unsafe {
-                ffi::raw::ferrompi_reduce_scatter_block_init(sb, rb, count, dt, op, 0, r9)
+                ffi::raw::ferrompi_reduce_scatter_block_init(sb, rb, count, dt, op, user_op, 0, r9)
             }),
         ];
 
@@ -1014,7 +998,7 @@ mod tests {
                 CollectiveOp::<i32>::from(op)
                     .code(DatatypeTag::I32)
                     .unwrap(),
-                op as i32
+                (op as i32, ffi::NULL_HANDLE)
             );
             assert_eq!(AccumulateOp::from(op).0.code(), op as i32);
             assert_eq!(FetchOp::from(op).0.code(), op as i32);
@@ -1023,31 +1007,97 @@ mod tests {
             CollectiveOp::<DoubleInt>::MAX_LOC
                 .code(DatatypeTag::DoubleInt)
                 .unwrap(),
-            10
+            (10, ffi::NULL_HANDLE)
         );
         assert_eq!(
             CollectiveOp::<DoubleInt>::MIN_LOC
                 .code(DatatypeTag::DoubleInt)
                 .unwrap(),
-            11
+            (11, ffi::NULL_HANDLE)
         );
         assert_eq!(AccumulateOp::REPLACE.0.code(), 12);
         assert_eq!(FetchOp::REPLACE.0.code(), 12);
         assert_eq!(FetchOp::NO_OP.0.code(), 13);
     }
 
-    /// Slot 9 is never allocated by any test, so dropping this registration
-    /// makes no MPI call.
+    /// A user op lowers to the user code and the registration's `MPI_Op`. The
+    /// registration is taken back and forgotten, so no `Drop` runs.
     #[test]
     fn collective_op_user_code_is_the_registration_code() {
+        const MPI_OP: i64 = 0x1234;
         let op = UserOp::<f64> {
-            registration: Arc::new(OpRegistration { slot: 9 }),
+            registration: Arc::new(OpRegistration {
+                slot: 9,
+                op: MPI_OP,
+            }),
             _marker: PhantomData,
         };
-        assert_eq!(
-            CollectiveOp::from(&op).code(DatatypeTag::F64).unwrap(),
-            USER_OP_CODE_BASE + 9
-        );
+        let code = CollectiveOp::from(&op).code(DatatypeTag::F64).unwrap();
+        forget(Arc::into_inner(op.registration));
+        assert_eq!(code, (ffi::FERROMPI_OP_USER, MPI_OP));
+    }
+
+    /// `ferrompi_op_create_user` refuses a slot outside the trampoline array
+    /// before it calls MPI, and leaves the out-parameter alone. Needs no MPI
+    /// runtime. The declaration is not guarded, since `UserOp`'s constructors
+    /// call it under the token they already hold; the second assertion fails
+    /// if it is routed through the lifecycle guard again, which refuses every
+    /// call before `Mpi::init`.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C layer")]
+    fn create_user_refuses_a_slot_outside_the_registry() {
+        for slot in [-1, MAX_OPS as i32] {
+            let mut op = ffi::NULL_HANDLE;
+            // SAFETY: the slot is out of range, so the shim returns before
+            // any MPI call; op is a valid i64 out-parameter that it writes
+            // only on success.
+            let ret = unsafe { ffi::ferrompi_op_create_user(slot, 1, &mut op) };
+            assert_ne!(ret, 0, "slot {slot} must be refused");
+            assert_ne!(
+                ret, FERROMPI_ERR_NOT_INITIALIZED,
+                "the lifecycle guard refused slot {slot}"
+            );
+            assert_eq!(op, ffi::NULL_HANDLE, "op must be untouched on refusal");
+        }
+    }
+
+    /// `ferrompi_op_free` of the null handle returns success without calling
+    /// MPI. Needs no MPI runtime.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C layer")]
+    fn op_free_of_the_null_handle_skips_mpi() {
+        // SAFETY: the null handle decodes to MPI_OP_NULL, on which the shim
+        // returns before any MPI call.
+        let ret = unsafe { ffi::ferrompi_op_free(ffi::NULL_HANDLE) };
+        assert_eq!(ret, 0, "must skip MPI_Op_free on the null handle");
+    }
+
+    /// The registration's `MPI_Op` is a library handle: the `Debug` text of an op
+    /// that holds it names the slot and never the handle, in any radix. The
+    /// registration is taken back and forgotten, so no `Drop` runs.
+    #[test]
+    fn user_op_debug_prints_the_slot_and_not_the_mpi_op() {
+        const SENTINEL: i64 = 0x5EED_F00D_1234_5678;
+        let op = UserOp::<f64> {
+            registration: Arc::new(OpRegistration {
+                slot: 9,
+                op: SENTINEL,
+            }),
+            _marker: PhantomData,
+        };
+        let text = format!("{:?}", CollectiveOp::from(&op));
+        forget(Arc::into_inner(op.registration));
+        assert!(text.contains("slot: 9"), "{text}");
+        for radix in [
+            format!("{SENTINEL}"),
+            format!("{SENTINEL:x}"),
+            format!("{SENTINEL:X}"),
+        ] {
+            assert!(
+                !text.contains(&radix),
+                "{text} prints the MPI_Op as {radix}"
+            );
+        }
     }
 
     const FLOAT_TAGS: [DatatypeTag; 2] = [DatatypeTag::F32, DatatypeTag::F64];

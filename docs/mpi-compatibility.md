@@ -26,27 +26,32 @@ MPI, including one with `MPI_VERSION >= 4`. A reduction with a user op
 function with an `int` length, which MPICH narrows a larger count into without
 splitting.
 
-The table below is the outcome of ferrompi's three CI builds: MPICH 4.2.1
+The table below is the outcome of ferrompi's five CI builds: MPICH 4.2.1
 (`ubuntu-24.04`, the Noble package hotfixed to that version, np 2/3/4,
 default and `rma`), Open MPI 4.1.6 (`ubuntu-24.04`, np 4, default and
-`rma`), and Open MPI 5.0.7 (a pinned `debian:trixie` container, np 4,
-`rma`). Every other MPI — MPICH 3.x, Intel MPI, Cray MPICH, or any other Open
-MPI version — is untested; expect it to behave like the MPICH row if it reports
-`MPI_VERSION` 4, like the Open MPI 5.0.7 row if it is Open MPI 5 or later, and
-like the Open MPI 4.1.6 row otherwise.
+`rma`), Open MPI 5.0.7 (a pinned `debian:trixie` container, np 4, `rma`),
+and two MPI 5 standard-ABI builds, MPICH 5.0.2 and Open MPI 6.0.0rc4, each
+built from a pinned source release on `ubuntu-24.04` and run with `rma` at
+np 4 (an example whose `// mpi-test:` directive fixes another process count
+runs at that count; see [Building](#building)). Every other MPI — MPICH 3.x, Intel MPI, Cray MPICH, or
+any other Open MPI version — is untested; expect it to behave like the MPICH
+4.2.1 column if it reports `MPI_VERSION` 4, like the Open MPI 5.0.7 column if
+it is Open MPI 5, and like the Open MPI 4.1.6 column otherwise. Another
+implementation of the MPI 5 standard ABI should behave like the two ABI
+columns; `not run` there means CI has no result, not that the feature fails.
 
-| Feature family | MPICH 4.2.1 | Open MPI 4.1.6 | Open MPI 5.0.7 |
-| --- | --- | --- | --- |
-| Blocking and nonblocking collectives and point-to-point | tested | tested | tested |
-| Persistent point-to-point | tested | tested | tested |
-| Persistent collectives | tested | `NotSupported` | tested |
-| `create_from_group` | tested | `NotSupported` | tested |
-| Counts above `i32::MAX` | tested | `Err` (class `Count`) | `Err` (class `Count`) |
-| RMA windows (`rma`) | tested | tested | tested |
+| Feature family                                          | MPICH 4.2.1 | Open MPI 4.1.6        | Open MPI 5.0.7        | MPICH 5.0.2 (ABI) | Open MPI 6.0.0rc4 (ABI) |
+| ------------------------------------------------------- | ----------- | --------------------- | --------------------- | ----------------- | ----------------------- |
+| Blocking and nonblocking collectives and point-to-point | tested      | tested                | tested                | tested            | tested                  |
+| Persistent point-to-point                               | tested      | tested                | tested                | tested            | tested                  |
+| Persistent collectives                                  | tested      | `NotSupported`        | tested                | tested            | tested                  |
+| `create_from_group`                                     | tested      | `NotSupported`        | tested                | tested            | tested                  |
+| Counts above `i32::MAX`                                 | tested      | `Err` (class `Count`) | `Err` (class `Count`) | not run           | not run                 |
+| RMA windows (`rma`)                                     | tested      | tested                | tested                | tested            | tested                  |
 
 MPICH 4.2.1 reports `MPI_VERSION` 4; Open MPI 4.1.6 and 5.0.7 both report MPI
 3.1 (`MPI_VERSION` 3). ferrompi recognizes Open MPI 5 or later from the
-header's `OMPI_MAJOR_VERSION`.
+header's `OMPI_MAJOR_VERSION`. The two ABI headers report `MPI_VERSION` 5.
 
 ## Known implementation issues
 
@@ -89,7 +94,36 @@ One item each: the symptom, the affected library, and what to do.
 - Open MPI 4.1.6 and 5.0.7: a persistent request that fails inside `wait`,
   `test` or `wait_all` is freed by MPI. ferrompi marks the owning
   `PersistentRequest` inactive; a later `start` on it returns `Err` with
-  class `Request`. Create a new request to run the operation again.
+  class `Request`. Create a new request to run the operation again. Open MPI
+  6.0.0rc4 instead leaves the failed request inactive and valid; the
+  `PersistentRequest` rustdoc says what ferrompi does on each library.
+- Open MPI `Testany`, `Waitany` and `Waitall` (4.1, 5.0.7; read in the source
+  of 4.1 and run on 5.0.7): the call frees every request that had failed by
+  the time it returned, so the errors of the ones it does not report are lost
+  and the next `test` on such a request returns `Ok`. MPICH 4.2.3 leaves them
+  pending and a later call reports each. When every error matters, use
+  `Request::wait_some` or `Request::test_some`; the rustdoc of
+  `Request::wait_any`, `Request::test_any`, `Request::wait_all` and
+  `PersistentRequest::wait_all` holds the details.
+- MPICH 5.0.2 and Open MPI 6.0.0rc4 (standard-ABI builds): a process outside
+  the group that calls `MPI_Comm_create_from_group` crashes inside MPICH
+  (`MPIR_Comm_set_errhandler_impl` on a null communicator); Open MPI's ABI
+  wrappers return success without writing the new communicator for a
+  non-member of `MPI_Comm_create_group` or `MPI_Comm_create_from_group`, and
+  without writing the message for `MPI_Mprobe` or `MPI_Improbe` of
+  `MPI_PROC_NULL`. ferrompi answers each of these four locally, as the
+  standard allows, without calling MPI, so no ferrompi call reaches the
+  defect. A C program that calls MPI directly does.
+- Open MPI 5.0.0 through 5.0.11: `MPI_Comm_create_from_group` racing
+  `MPI_Comm_create` on another thread can hang. Fixed in Open MPI 5.0.12
+  (open-mpi/ompi pull request 14805). Serialize communicator creation across
+  threads, or use 5.0.12 or later.
+- Open MPI 6.0.0rc4 (ob1 point-to-point layer): concurrent communicator
+  creation from two threads, as `examples/test_create_threads.rs` runs it at
+  4 processes, hangs in 2 to 6 percent of runs, and a C program shows the same
+  without ferrompi. Every rank waits inside the activation of the new
+  communicator. Avoid creating communicators from several threads at once on
+  that build.
 - Open MPI 4.1: `Win::create` over a self/TCP-only transport fails with
   `MPI_ERR_WIN`, even at a single process; restricting the transport to one
   interface does not help. In that configuration, `Win::allocate` works
@@ -125,15 +159,22 @@ One item each: the symptom, the affected library, and what to do.
   dropping the `Mpi` handle so `MPI_Finalize` runs; under Open MPI, a
   skipped finalize makes the job exit non-zero, which batch schedulers and CI
   treat as a failure.
+- MPICH 4.2.3: `MPI_Finalize` frees each inactive persistent request that is
+  still on `MPI_COMM_WORLD` or `MPI_COMM_SELF` and prints
+  `MPICH: freeing inactive persistent request … on communicator ….` to
+  stderr, one line per request and rank; requests on other communicators get
+  no line. The job still exits 0. Drop every persistent request before the
+  `Mpi` handle to avoid the lines.
 - Fault-tolerant MPI (ULFM): ferrompi exposes no failure-acknowledgement
   API. With the library's process-fault-tolerance mode enabled (Open MPI
   5: `mpiexec --with-ft ulfm`), a receive from any source that a process
   failure leaves pending (`MPI_ERR_PROC_FAILED_PENDING`) cannot complete
-  through ferrompi. The `wait` or `test` call that reports it (or `irecv`
-  itself when the request table is full, since it then waits for the
-  receive before returning `ResourceExhausted`) prints
+  through ferrompi. The `wait` or `test` call that reports it prints
   `ferrompi: receive pending after a process failure` to stderr and aborts
   the process instead of returning. Other failures return `Err` as usual.
+  Under the standard-ABI header this abort is compiled out, because the
+  header defines neither `MPIX_ERR_PROC_FAILED_PENDING` nor
+  `MPI_ERR_PROC_FAILED_PENDING`; such a receive's error is returned as usual.
 - Open MPI 5.0.7, shared-memory transport with CMA single-copy: a receive
   truncated by a message above 4096 bytes corrupts the heap, in blocking and
   persistent receives alike, and in plain C too. Truncation is erroneous in
@@ -175,14 +216,21 @@ A compiler wrapper — `mpicc`, or the path named by `MPICC` — is queried with
   `include/mpi.h` together with `libmpich` or `libmpi` under `lib` or
   `lib64`. Never set `MPICC` to Cray's `cc`: it answers neither `-show` nor
   `--showme`, so the build fails.
-- **MPI 5 standard ABI**: set `MPICC` to the implementation's ABI wrapper,
-  for example `MPICC=<prefix>/bin/mpicc_abi`. CI builds the examples this
-  way against the MPI Forum's reference ABI stubs. Such a build compiles
-  and links, but nothing runs it: runtime support is planned for 0.8.0. See
-  ADR-0006 (`ferrompi::doc::adr_0006_mpi5_abi_direction`) for the
-  direction. The draft ABI — `MPI_ABI_VERSION` defined with `MPI_VERSION`
-  below 5, as an `-DMPI_ABI` MPICH 4.3 build produces — is rejected at
-  compile time.
+- **MPI 5 standard ABI**: the selection is the variable; `build.rs` has
+  no ABI-specific code. CI runs the whole suite on two builds from pinned
+  source releases (`.github/scripts/build-abi-mpi.sh`), and still compiles
+  and links the examples against the MPI Forum's reference ABI stubs.
+  - MPICH 5.0.2 configured with `--enable-mpi-abi --disable-fortran`: set
+    `MPICC=<prefix>/bin/mpicc_abi`.
+  - Open MPI 6.0.0rc4 configured with `--enable-standard-abi
+--disable-mpi-fortran`: set `MPI_PKG_CONFIG=ompi-forum-abi` and
+    `PKG_CONFIG_PATH=<prefix>/lib/pkgconfig`.
+
+  At run time `LD_LIBRARY_PATH` must reach `<prefix>/lib`; the binary needs
+  only `libmpi_abi.so` (CI checks the `NEEDED` entries). See ADR-0006
+  (`ferrompi::doc::adr_0006_mpi5_abi_direction`) for the direction. The draft
+  ABI — `MPI_ABI_VERSION` defined with `MPI_VERSION` below 5, as an
+  `-DMPI_ABI` MPICH 4.3 build produces — is rejected at compile time.
 
 Cargo reruns `build.rs`, and therefore recompiles the C shim, whenever
 `MPI_PKG_CONFIG`, `MPICC`, `CRAY_MPICH_DIR` or `PATH` changes — including a
@@ -219,7 +267,7 @@ Run-time costs of ferrompi's own checks:
 
 ### Reporting compatibility
 
-Compatibility reports from implementations outside the three CI builds
+Compatibility reports from implementations outside the five CI builds
 above are the primary way this reference improves. When filing a report,
 include:
 

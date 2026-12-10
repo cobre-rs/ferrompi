@@ -112,7 +112,7 @@ impl Communicator {
         recv: &'s mut [T],
         op: impl Into<CollectiveOp<'s, T>>,
     ) -> Result<Request<'s>> {
-        let op = op.into().code(tag_of::<T>())?;
+        let (op, user_op) = op.into().code(tag_of::<T>())?;
         check_same_len("recv", send.len(), recv.len())?;
         let mut request_handle: i64 = 0;
         let (sp, n, dt) = buf(send);
@@ -123,7 +123,7 @@ impl Communicator {
         // ends, so the buffers and the op outlive the span in which MPI may use them, and
         // nothing touches the buffers meanwhile.
         let ret = unsafe {
-            ffi::ferrompi_iallreduce(sp, rp, n, dt, op, self.handle, &mut request_handle)
+            ffi::ferrompi_iallreduce(sp, rp, n, dt, op, user_op, self.handle, &mut request_handle)
         };
         Error::check_with_op(ret, "iallreduce")?;
         Ok(s.request(request_handle, RequestKind::Collective))
@@ -182,7 +182,7 @@ impl Communicator {
         op: impl Into<CollectiveOp<'s, T>>,
         root: i32,
     ) -> Result<Request<'s>> {
-        let op = op.into().code(tag_of::<T>())?;
+        let (op, user_op) = op.into().code(tag_of::<T>())?;
         if self.rank == root {
             check_same_len("recv", send.len(), recv.len())?;
         }
@@ -196,7 +196,17 @@ impl Communicator {
         // buffers and the op outlive the span in which MPI may use them, and nothing touches the
         // buffers meanwhile.
         let ret = unsafe {
-            ffi::ferrompi_ireduce(sp, rp, n, dt, op, root, self.handle, &mut request_handle)
+            ffi::ferrompi_ireduce(
+                sp,
+                rp,
+                n,
+                dt,
+                op,
+                user_op,
+                root,
+                self.handle,
+                &mut request_handle,
+            )
         };
         Error::check_with_op(ret, "ireduce")?;
         Ok(s.request(request_handle, RequestKind::Collective))
@@ -470,7 +480,7 @@ impl Communicator {
         recv: &'s mut [T],
         op: impl Into<CollectiveOp<'s, T>>,
     ) -> Result<Request<'s>> {
-        let op = op.into().code(tag_of::<T>())?;
+        let (op, user_op) = op.into().code(tag_of::<T>())?;
         check_same_len("recv", send.len(), recv.len())?;
         let mut request_handle: i64 = 0;
         let (sp, n, dt) = buf(send);
@@ -480,8 +490,9 @@ impl Communicator {
         // is borrowed for 's through `op`. The scope completes every request it holds before 's
         // ends, so the buffers and the op outlive the span in which MPI may use them, and
         // nothing touches the buffers meanwhile.
-        let ret =
-            unsafe { ffi::ferrompi_iscan(sp, rp, n, dt, op, self.handle, &mut request_handle) };
+        let ret = unsafe {
+            ffi::ferrompi_iscan(sp, rp, n, dt, op, user_op, self.handle, &mut request_handle)
+        };
         Error::check_with_op(ret, "iscan")?;
         Ok(s.request(request_handle, RequestKind::Collective))
     }
@@ -543,7 +554,7 @@ impl Communicator {
         recv: &'s mut [T],
         op: impl Into<CollectiveOp<'s, T>>,
     ) -> Result<Request<'s>> {
-        let op = op.into().code(tag_of::<T>())?;
+        let (op, user_op) = op.into().code(tag_of::<T>())?;
         check_same_len("recv", send.len(), recv.len())?;
         let mut request_handle: i64 = 0;
         let (sp, n, dt) = buf(send);
@@ -554,8 +565,9 @@ impl Communicator {
         // ends, so the buffers and the op outlive the span in which MPI may use them, and
         // nothing touches the buffers meanwhile. MPI leaves recv undefined on rank 0,
         // documented above.
-        let ret =
-            unsafe { ffi::ferrompi_iexscan(sp, rp, n, dt, op, self.handle, &mut request_handle) };
+        let ret = unsafe {
+            ffi::ferrompi_iexscan(sp, rp, n, dt, op, user_op, self.handle, &mut request_handle)
+        };
         Error::check_with_op(ret, "iexscan")?;
         Ok(s.request(request_handle, RequestKind::Collective))
     }
@@ -678,7 +690,7 @@ impl Communicator {
         recv: &'s mut [T],
         op: impl Into<CollectiveOp<'s, T>>,
     ) -> Result<Request<'s>> {
-        let op = op.into().code(tag_of::<T>())?;
+        let (op, user_op) = op.into().code(tag_of::<T>())?;
         check_same_len(
             "recv",
             rank_block("send", send.len(), self.size)?,
@@ -693,7 +705,16 @@ impl Communicator {
         // ends, so the buffers and the op outlive the span in which MPI may use them, and
         // nothing touches the buffers meanwhile.
         let ret = unsafe {
-            ffi::ferrompi_ireduce_scatter_block(sp, rp, n, dt, op, self.handle, &mut request_handle)
+            ffi::ferrompi_ireduce_scatter_block(
+                sp,
+                rp,
+                n,
+                dt,
+                op,
+                user_op,
+                self.handle,
+                &mut request_handle,
+            )
         };
         Error::check_with_op(ret, "ireduce_scatter_block")?;
         Ok(s.request(request_handle, RequestKind::Collective))
@@ -1034,7 +1055,7 @@ impl Communicator {
         data: &'s mut [T],
         op: impl Into<CollectiveOp<'s, T>>,
     ) -> Result<Request<'s>> {
-        let op = op.into().code(tag_of::<T>())?;
+        let (op, user_op) = op.into().code(tag_of::<T>())?;
         let mut request_handle: i64 = 0;
         let (p, n, dt) = buf_mut(data);
         // SAFETY: NULL sendbuf is the in-place marker (buf_mut's pointer is never null, so
@@ -1050,6 +1071,7 @@ impl Communicator {
                 n,
                 dt,
                 op,
+                user_op,
                 self.handle,
                 &mut request_handle,
             )
@@ -1112,7 +1134,7 @@ impl Communicator {
         op: impl Into<CollectiveOp<'s, T>>,
         root: i32,
     ) -> Result<Request<'s>> {
-        let op = op.into().code(tag_of::<T>())?;
+        let (op, user_op) = op.into().code(tag_of::<T>())?;
         let mut request_handle: i64 = 0;
         let (p, n, dt) = buf_mut(data);
         let sendbuf = if self.rank == root {
@@ -1135,6 +1157,7 @@ impl Communicator {
                 n,
                 dt,
                 op,
+                user_op,
                 root,
                 self.handle,
                 &mut request_handle,

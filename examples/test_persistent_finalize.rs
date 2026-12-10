@@ -17,8 +17,8 @@
 //! follows is therefore a valid call:
 //! - the first pair completes, the receive holds the sent data, and its
 //!   `into_buffer` returns it;
-//! - the allreduce completes, and its op's closure was not dropped, so the
-//!   finalize sweep that frees user ops never ran;
+//! - the allreduce completes, and its op's closure was not dropped, because the
+//!   request holds the op until the request itself is dropped;
 //! - the idle request cannot be started, because starting is not a completion
 //!   and returns `Error::Finalized`;
 //! - the second pair is dropped while still active, which leaks it without an
@@ -165,7 +165,7 @@ fn main() {
         );
         check(
             CLOSURES_DROPPED.load(Ordering::SeqCst) == 0,
-            "the finalize sweep never ran: the user op's closure is still registered",
+            "the user op's closure is still registered",
         );
     }
     check(

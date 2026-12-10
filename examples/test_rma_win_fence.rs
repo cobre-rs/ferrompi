@@ -39,7 +39,7 @@ fn main() {
         .expect("Win::fence(default) failed");
     }
 
-    world.barrier().expect("barrier after test 1 failed");
+    common::check(&world, local_ok, "test_rma_win_fence: Test 1");
     if rank == 0 {
         println!("PASS: Win::fence with no assertion");
     }
@@ -54,7 +54,7 @@ fn main() {
             .expect("Win::fence(none) failed");
     }
 
-    world.barrier().expect("barrier after test 2 failed");
+    common::check(&world, local_ok, "test_rma_win_fence: Test 2");
     if rank == 0 {
         println!("PASS: Win::fence with explicit none()");
     }
@@ -94,8 +94,8 @@ fn main() {
         }
     }
 
-    world.barrier().expect("barrier after test 3 failed");
-    if rank == 0 && local_ok {
+    common::check(&world, local_ok, "test_rma_win_fence: Test 3");
+    if rank == 0 {
         println!("PASS: Win::fence with no_precede/no_succeed and put");
     }
 
@@ -138,14 +138,11 @@ fn main() {
         }
     }
 
-    world.barrier().expect("barrier after test 4 failed");
-    if rank == 0 && local_ok {
+    common::check(&world, local_ok, "test_rma_win_fence: Test 4");
+    if rank == 0 {
         println!("PASS: Win::fence rejects no_succeed open and no_precede close");
     }
 
-    common::check(&world, local_ok, "test_rma_win_fence");
-
-    world.barrier().expect("final barrier failed");
     if rank == 0 {
         println!("\n========================================");
         println!("All Win::fence tests passed! (4 tests)");

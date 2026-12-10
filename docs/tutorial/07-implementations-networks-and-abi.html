@@ -698,9 +698,9 @@ once with no data. Three consequences follow:</p>
 finds an MPI installation, compiles the C layer, <code>csrc/ferrompi.c</code>,
 with the installation’s <code>mpi.h</code>, and links the library. Rust never
 sees an MPI type: the C layer’s functions take and return fixed-width
-integers, and the C layer keeps the library’s handles in tables, which Rust
-refers to by index. Chapter 10 covers the C layer; this section covers how it
-deals with the differences above.</p>
+integers, and a library’s handle, an integer in MPICH and a pointer in Open
+MPI, crosses as an <code>int64_t</code> that holds it. Chapter 10 covers the C
+layer; this section covers how it deals with the differences above.</p>
 
 <p><strong>The wildcards.</strong> Rust passes ferrompi’s own codes, which are
 the same for every library:
@@ -820,10 +820,14 @@ reference stubs install as <code>mpicc_abi</code>:</p>
 <p>ferrompi’s CI builds every example this way against the MPI Forum’s
 <a href="https://github.com/mpi-forum/mpi-abi-stubs">stubs</a>, which declare
 the whole ABI and implement none of it. That checks that the C layer
-compiles and links against the ABI; CI does not yet run programs on a
-library that implements it
+compiles and links against the ABI. CI also runs programs on two libraries
+built with the standard ABI, MPICH 5.0.2 and Open MPI 6.0.0rc4: the unit test
+that initializes MPI, the MPI tests with <code>rma</code> and the
+<code>ffi_overhead</code> bench. It selects MPICH’s ABI build through its
+<code>mpicc_abi</code> wrapper and Open MPI’s through
+<code>MPI_PKG_CONFIG=ompi-forum-abi</code>, the name of its ABI pkg-config file
 (<a href="../ferrompi/doc/adr_0006_mpi5_abi_direction/index.html">the
-decision record</a> has the plan).</p>
+decision record</a> explains the approach).</p>
 
 <p>Some libraries shipped a draft of the ABI before the standard was final,
 such as MPICH 4.3 built with <code>-DMPI_ABI</code>, whose values for the
@@ -837,8 +841,8 @@ refuses to compile against one:</p>
 <p>Once libraries ship the standard ABI, one binary will run with every
 library that provides it, and a container will be able to use the host’s
 <code>libmpi_abi</code>. ferrompi keeps its C layer either way: the layer
-still gives Rust fixed types, keeps the handle tables, and serves the
-libraries that offer only their own ABI.</p>
+still gives Rust fixed types, passes every handle across as an
+<code>int64_t</code>, and serves the libraries that offer only their own ABI.</p>
 
 <h2 id="when-the-library-is-wrong">When the library is wrong</h2>
 
@@ -924,7 +928,7 @@ they affect.</p>
   which translates ferrompi’s fixed codes to the library’s values. That gives
   source portability, not binary portability. MPI 5.0’s standard ABI fixes
   the values for every library that provides it; ferrompi builds against it,
-  and CI does not yet run programs on it.</li>
+  and CI runs ferrompi’s tests on MPICH and Open MPI built with it.</li>
 </ul>
 
 <nav class="pager" aria-label="Chapters">

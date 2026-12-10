@@ -1,8 +1,9 @@
-//! Regression for `UserOp::new` when the op-slot table is full.
+//! Regression for `UserOp::new` when the 16 user-op slots of the Rust registry
+//! are all taken.
 //!
-//! Creates the 16 concurrent ops the table holds, checks that a seventeenth
-//! returns the table-full error, and checks that dropping one op frees a slot
-//! for a new one.
+//! Creates the 16 concurrent ops the registry holds, checks that a seventeenth
+//! returns the exhausted-slots error, and checks that dropping one op frees a
+//! slot for a new one.
 //!
 //! Run with: mpiexec -n 2 ./target/debug/examples/test_op_table_full
 // mpi-test: np=1.. valgrind
@@ -24,7 +25,7 @@ fn main() {
     let mut ops = Vec::with_capacity(OP_SLOTS);
     for _ in 0..OP_SLOTS {
         let op = UserOp::<f64>::new(add);
-        common::check(&world, op.is_ok(), "UserOp::new below the table limit");
+        common::check(&world, op.is_ok(), "UserOp::new below the slot limit");
         ops.push(op.expect("checked above"));
     }
 
@@ -38,7 +39,7 @@ fn main() {
                 ..
             })
         ),
-        "UserOp::new table-full error",
+        "UserOp::new with all 16 user-op slots taken",
     );
 
     drop(ops.pop());

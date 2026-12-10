@@ -74,11 +74,7 @@ fn main() {
         // Test 1b: sub-communicator must have size 2.
         // ====================================================================
         let sub_size = comm.size();
-        if sub_size == 2 {
-            if rank == 0 {
-                println!("PASS: Test 1b — sub-comm size = {sub_size}");
-            }
-        } else {
+        if sub_size != 2 {
             eprintln!("rank {rank}: FAIL Test 1b: sub-comm size = {sub_size}, expected 2");
             local_ok = false;
         }
@@ -89,11 +85,7 @@ fn main() {
         // Each of the 2 member ranks contributes 1.0; the sum must be 2.0.
         // ====================================================================
         match comm.allreduce_scalar(1.0f64, ReduceOp::Sum) {
-            Ok(result) if (result - 2.0f64).abs() < f64::EPSILON => {
-                if rank == 0 {
-                    println!("PASS: Test 2 — sub-comm allreduce(1.0, Sum) = {result}");
-                }
-            }
+            Ok(result) if (result - 2.0f64).abs() < f64::EPSILON => {}
             Ok(result) => {
                 eprintln!("rank {rank}: FAIL Test 2: allreduce result = {result}, expected 2.0");
                 local_ok = false;
@@ -107,14 +99,19 @@ fn main() {
         // ====================================================================
         // Test 1a (non-member): ranks 1 and 3 must receive None.
         // ====================================================================
-        if sub_comm.is_none() {
-            if rank == 1 {
-                println!("PASS: Test 1a — non-member rank {rank} received None");
-            }
-        } else {
+        if sub_comm.is_some() {
             eprintln!("rank {rank}: FAIL Test 1a: expected None for non-member rank, got Some");
             local_ok = false;
         }
+    }
+
+    common::check(&world, local_ok, "test_comm_from_group: Tests 1 and 2");
+    if rank == 0 {
+        println!("PASS: Test 1b — sub-comm size = 2");
+        println!("PASS: Test 2 — sub-comm allreduce(1.0, Sum) = 2");
+    }
+    if rank == 1 {
+        println!("PASS: Test 1a — non-member rank {rank} received None");
     }
 
     // ========================================================================
@@ -128,11 +125,7 @@ fn main() {
         .expect("split failed")
         .expect("every rank has a color");
     match half.create(&world_group) {
-        Err(Error::InvalidArgument { arg: "group", .. }) => {
-            if rank == 0 {
-                println!("PASS: Test 3 — create refuses a group with a member outside");
-            }
-        }
+        Err(Error::InvalidArgument { arg: "group", .. }) => {}
         other => {
             eprintln!(
                 "rank {rank}: FAIL Test 3: expected a refusal of the group, got {:?}",
@@ -141,6 +134,8 @@ fn main() {
             local_ok = false;
         }
     }
-
-    common::check(&world, local_ok, "test_comm_from_group");
+    common::check(&world, local_ok, "test_comm_from_group: Test 3");
+    if rank == 0 {
+        println!("PASS: Test 3 — create refuses a group with a member outside");
+    }
 }

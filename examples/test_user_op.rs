@@ -6,6 +6,8 @@
 //!   3. Drop-after-use: verifies no MPI corruption after the UserOp is dropped.
 //!   4. Non-commutative min on i32.
 //!   5. One commutative op through `reduce` and `scan`.
+//!   6. `a + b + 1000`, which no predefined op gives, through `allreduce_inplace`,
+//!      `reduce_inplace`, `exscan` and `reduce_scatter_block`.
 //!
 //! Run with: mpiexec -n 4 ./target/debug/examples/test_user_op
 // mpi-test: np=4 valgrind
@@ -13,6 +15,23 @@
 use ferrompi::{Mpi, ReduceOp, UserOp};
 
 mod common;
+
+fn mine(rank: i32) -> Vec<i64> {
+    (0..3).map(|i| (i64::from(rank) + 1) * 10 + i).collect()
+}
+
+/// The fold of `mine(r)` over `ranks` under `a + b + 1000`: their sum plus
+/// `1000 * (k - 1)` for `k` values.
+fn fold(ranks: std::ops::Range<i32>) -> Vec<i64> {
+    let k = ranks.len() as i64;
+    let mut acc = vec![1000 * (k - 1); 3];
+    for r in ranks {
+        for (a, v) in acc.iter_mut().zip(mine(r)) {
+            *a += v;
+        }
+    }
+    acc
+}
 
 fn main() {
     let mpi = Mpi::init().expect("MPI init failed");
@@ -263,6 +282,62 @@ fn main() {
                 );
             }
         }
+    }
+
+    // ========================================================================
+    // Test 6: `a + b + 1000` through four calls no other test runs with a
+    //   working user op. Folding k values gives their sum plus 1000 * (k - 1).
+    //   exscan leaves rank 0's `recv` undefined, so rank 0 is only run.
+    // ========================================================================
+    {
+        let op: UserOp<i64> = UserOp::new(|invec, inoutvec| {
+            for (x, y) in invec.iter().zip(inoutvec.iter_mut()) {
+                *y = *x + *y + 1000;
+            }
+        })
+        .expect("UserOp::new failed");
+
+        let mut verdict =
+            |name: &str, res: ferrompi::Result<()>, got: &[i64], want: &[i64]| match res {
+                Err(e) => {
+                    eprintln!("rank {rank}: FAIL Test 6: {name} failed: {e}");
+                    local_ok = false;
+                }
+                Ok(()) if got != want => {
+                    eprintln!("rank {rank}: FAIL Test 6: {name} expected {want:?}, got {got:?}");
+                    local_ok = false;
+                }
+                Ok(()) => {}
+            };
+
+        let mut data = mine(rank);
+        let res = world.allreduce_inplace(&mut data, &op);
+        verdict("allreduce_inplace", res, &data, &fold(0..size));
+
+        for root in [0, size - 1] {
+            let mut data = mine(rank);
+            let res = world.reduce_inplace(&mut data, &op, root);
+            let want = if rank == root {
+                fold(0..size)
+            } else {
+                mine(rank)
+            };
+            verdict("reduce_inplace", res, &data, &want);
+        }
+
+        let mut prefix = vec![0i64; 3];
+        let res = world.exscan(&mine(rank), &mut prefix, &op);
+        let want = if rank == 0 {
+            prefix.clone()
+        } else {
+            fold(0..rank)
+        };
+        verdict("exscan", res, &prefix, &want);
+
+        let send: Vec<i64> = (0..size).flat_map(|_| mine(rank)).collect();
+        let mut block = vec![0i64; 3];
+        let res = world.reduce_scatter_block(&send, &mut block, &op);
+        verdict("reduce_scatter_block", res, &block, &fold(0..size));
     }
 
     common::check(&world, local_ok, "test_user_op");

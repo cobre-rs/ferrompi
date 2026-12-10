@@ -1,6 +1,6 @@
 # ADR-0005: MPI_Op_create Safety Model — Closure Storage, C Trampoline, and Thread-Safety Contract
 
-**Status:** Accepted — 2026-05-17; amended 2026-09-24 and 2026-10-29
+**Status:** Accepted — 2026-05-17; amended 2026-09-24, 2026-10-29 and 2026-12-09
 **Date:** 2026-05-17
 **Deciders:** Rogerio Alves
 
@@ -57,6 +57,8 @@ DatatypeTag` that maps Rust types to C-side `FERROMPI_*` tag integers. The
 
 > **Amended 2026-10-29 — Shared op registration; info table and TAG removed.** See [Amendments](#amendments).
 
+> **Amended 2026-12-09 — The user-op registry in Rust in 0.8.0.** See [Amendments](#amendments).
+
 ---
 
 ## Decision
@@ -80,6 +82,8 @@ established in ADR-0002.
 
 > **Amended 2026-10-29 — Shared op registration; info table and TAG removed.** See [Amendments](#amendments).
 
+> **Amended 2026-12-09 — The user-op registry in Rust in 0.8.0.** See [Amendments](#amendments).
+
 **Rationale.** The slot table is the only closure-storage mechanism that
 satisfies both lifetime safety and clean deterministic reclamation. The Rust
 side boxes the closure into a `Box<dyn Fn(&[T], &mut [T])>` and stores the raw
@@ -91,6 +95,8 @@ lifetime, so the slot pointer cannot dangle before the Rust `UserOp` drops it.
 Using `atomic_int` for occupancy (as in the request table) makes
 `alloc_op`/`free_op` safe under `MPI_THREAD_MULTIPLE` concurrent creation of
 distinct user ops.
+
+> **Amended 2026-12-09 — The user-op registry in Rust in 0.8.0.** See [Amendments](#amendments).
 
 **Rejected: `Box::leak` into `'static`.** `Box::leak` converts a `Box<T>` to
 a `&'static mut T`, which is syntactically `'static` but is never reclaimed.
@@ -131,6 +137,8 @@ producing a dangling reference. Together, these three bounds are the minimum
 necessary and sufficient set: they are the same constraints imposed by
 `std::thread::spawn`.
 
+> **Amended 2026-12-09 — The user-op registry in Rust in 0.8.0.** See [Amendments](#amendments).
+
 **Ruled-out captures.** The combined bound rules out several capture patterns
 that would otherwise be syntactically valid:
 
@@ -156,6 +164,8 @@ the `Box` from the raw pointer and drops it).
 
 > **Amended 2026-09-24 — Drop after finalize and on another thread.** See [Amendments](#amendments).
 
+> **Amended 2026-12-09 — The user-op registry in Rust in 0.8.0.** See [Amendments](#amendments).
+
 **Rationale.** The invariant "MPI_Op is freed before the closure slot is
 released" is the key safety property. After `MPI_Op_free` returns, the MPI
 library guarantees it will not invoke the user function pointer again. Only
@@ -176,6 +186,8 @@ that calls either `ferrompi_op_free` (the C wrapper for `MPI_Op_free`) or
 `ferrompi_op_free_slot`. There is no public `UserOp::free()` method, and the
 handle integer is not exposed to callers, so the ordering cannot be violated
 from outside the module.
+
+> **Amended 2026-12-09 — The user-op registry in Rust in 0.8.0.** See [Amendments](#amendments).
 
 **Rejected: Drop the Box first.** Dropping the closure storage before calling
 `MPI_Op_free` is a use-after-free if any in-flight collective operation is
@@ -233,6 +245,8 @@ body, then invokes the closure. The array of function pointers
 
 > **Amended 2026-09-24 — Closure registry in Rust.** See [Amendments](#amendments).
 
+> **Amended 2026-12-09 — The user-op registry in Rust in 0.8.0.** See [Amendments](#amendments).
+
 **Rationale.** `MPI_Op_create` accepts a plain C function pointer; it provides
 no `void* user_data` argument alongside the function pointer. The only way for
 a single trampoline to locate its associated closure without a side channel is
@@ -245,6 +259,8 @@ body is four statements: load the fat pointer from `op_closure_table[N]`,
 wrap the invocation in a `catch_unwind` (see Decision 6 via the `abort_on_panic`
 C callback), reconstruct the `&[T]` and `&mut [T]` slices from `invec`,
 `inoutvec`, and `*len`, and call the Rust closure through the fat pointer.
+
+> **Amended 2026-12-09 — The user-op registry in Rust in 0.8.0.** See [Amendments](#amendments).
 
 **Rejected: Single trampoline with thread-local slot lookup.** If a single
 `ferrompi_user_op_trampoline(void*, void*, int*, MPI_Datatype*)` function were
@@ -383,6 +399,8 @@ a solver that registers new operations each iteration), this leak is
 operationally unacceptable. Rejected because it leaks memory with no
 reclamation path.
 
+> **Amended 2026-12-09 — The user-op registry in Rust in 0.8.0.** See [Amendments](#amendments).
+
 ### B: Thread-local registry for closure storage
 
 Under this approach, a `thread_local!` `HashMap<i32, Box<dyn Fn(...)>>` would
@@ -432,6 +450,8 @@ Rejected due to non-standard MPI interface dependency.
 - Decision 3's order is kept: `MPI_Op_free`, then the Rust callback that drops the
   closure, then the slot.
 
+> **Amended 2026-12-09 — The user-op registry in Rust in 0.8.0.** See [Amendments](#amendments).
+
 ### 2026-09-24 — Drop after finalize and on another thread
 
 - `Drop for UserOp` first calls the lifecycle guard.
@@ -442,12 +462,25 @@ Rejected due to non-standard MPI interface dependency.
 - Below `ThreadLevel::Serialized`, a `UserOp` dropped on a thread other than the one
   that initialised MPI aborts the process.
 
+> **Amended 2026-12-09 — The user-op registry in Rust in 0.8.0.** See [Amendments](#amendments).
+
 ### 2026-10-29 — Shared op registration; info table and TAG removed
 
 Decision 3's ordering now runs in `Drop for OpRegistration`, the registration that `UserOp` and every persistent reduction built with it share through an `Arc`. The op is freed when the last holder drops, and there is no `Drop for UserOp<T>`; the invariant of Decision 3 stands. The info table is gone, and `MpiDatatype` has no `const TAG` (ADR-0003, amended 2026-10-29).
+
+### 2026-12-09 — The user-op registry in Rust in 0.8.0
+
+ADR-0009 (`docs/adr/0009-by-value-handles.md`) records the by-value handle design.
+
+- The closures live in the Rust registry `REGISTRY` in `src/op.rs`: 16 slots, each an `AtomicPtr` that goes from null to its closure by compare-and-swap. The C layer keeps no `op_closure_table`, no occupancy array and no slot-allocation functions.
+- The 16 trampolines stay in C. Trampoline `N` calls into Rust with its slot number, and Rust runs the closure of that slot.
+- `ferrompi_op_create_user` writes the `MPI_Op` by value, and `ferrompi_op_free` only frees it. Decision 3's order stands: `MPI_Op_free` runs first, and the slot is released only after it returned success.
+- The cap of 16 user ops stays.
+
+Correction of the 2026-09-24 amendment "Drop after finalize and on another thread": `Mpi`'s drop frees no user op, and there is no sweep. A user op alive when `Mpi` drops is left to `MPI_Finalize`. Its later drop makes no MPI call and drops its closure.
 
 ---
 
 ## Status
 
-Accepted — 2026-05-17; amended 2026-09-24 and 2026-10-29.
+Accepted — 2026-05-17; amended 2026-09-24, 2026-10-29 and 2026-12-09.

@@ -132,7 +132,7 @@ need:</p>
   <tbody>
     <tr><td>Unit tests</td><td><code>cargo test --lib --features slurm,rma</code></td><td>213, or 184 without the features</td><td>one, tests on threads</td><td>never started</td></tr>
     <tr><td>The singleton</td><td><code>cargo test --lib -- --ignored</code></td><td>1</td><td>one</td><td>started once, in a world of one</td></tr>
-    <tr><td>Doctests</td><td><code>cargo test --doc --all-features</code></td><td>308, of which 58 must fail to compile</td><td>one per doctest that runs</td><td>never started</td></tr>
+    <tr><td>Doctests</td><td><code>cargo test --doc --all-features</code></td><td>322, of which 72 must fail to compile</td><td>one per doctest that runs</td><td>never started</td></tr>
     <tr><td>MPI tests</td><td><code>tests/run_mpi_tests.sh</code></td><td>122 examples: 103 tests and 19 programs</td><td>a job of <code>np</code> processes per run</td><td>started once in each process</td></tr>
     <tr><td>The tools’ own tests</td><td><code>tests/runner_selftest.sh</code>, <code>tests/build_probe.sh</code></td><td>77 runner cases, and the build script’s cases</td><td>shell</td><td>none, or a build of <code>hello_world</code></td></tr>
   </tbody>
@@ -178,9 +178,12 @@ it because MPI was never started:</p>
     /// here: a tag that passes goes on to the lifecycle guard, which refuses
     /// the call, so no MPI call is made either way.
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C layer")]
     fn create_from_group_checks_the_length_of_the_tag() {
         let mpi = stub_mpi();
-        let g = group::Group { handle: 0 };
+        let g = group::Group {
+            handle: crate::ffi::NULL_HANDLE,
+        };
         // …
         let result = mpi.create_from_group(&amp;g, &amp;"t".repeat(longest));
         assert!(
@@ -193,7 +196,12 @@ it because MPI was never started:</p>
             "a tag of {longest} bytes passes the length check"
         );
         // …
+        std::mem::forget(g);
     }</code></pre>
+
+<p>The <code>Group</code> is a stub as well. Its handle is the null handle, and the
+test forgets it, because dropping a <code>Group</code> passes through the
+lifecycle guard and calls into MPI.</p>
 
 <p>Such a test depends on a fact about its process rather than about the code
 under test: MPI must never have been started in it. Several of the unit
@@ -202,7 +210,7 @@ tests need that fact, and one test needs the opposite.</p>
 <h2 id="the-singleton">The one test that starts MPI</h2>
 
 <p>Some checks need a crate-private item and a running MPI at once, such as
-handing the C layer a group handle past the end of its table. They all go in
+handing the C layer a count above <code>INT_MAX</code>. They all go in
 one test:</p>
 
 <pre data-lang="rust" data-source="src/lib.rs"><code>    /// The one test that initializes MPI. Other tests of this binary need a
@@ -219,14 +227,20 @@ one test:</p>
         // between their calls, which is valid only in a world of one process.
         assert_eq!(world.size(), 1, "this test needs a world of one process");
         // …
-        crate::request::tests::stale_handle_is_rejected(&amp;world);
-        // …
+        #[cfg(feature = "rma")]
+        {
+            crate::window::tests::window_handles_and_put_count(&amp;world);
+            crate::window::tests::into_buffer_takes_the_window_off_the_count_once(&amp;world);
+            crate::window::tests::leak_flag_decides_whether_a_failed_call_keeps_its_count();
+            crate::request::tests::epoch_completes_pending_rput(&amp;world);
+        }
     }</code></pre>
 
 <p>The test starts MPI at <code>Multiple</code>, runs every check that needs
-it, including helpers from other modules’ test code such as
-<code>request::tests::stale_handle_is_rejected</code>, and drops the
-<code>Mpi</code> at the end, which finalizes MPI for the rest of the process.
+it, including, with the <code>rma</code> feature, helpers from other modules’
+test code such as <code>request::tests::epoch_completes_pending_rput</code>, and
+drops the <code>Mpi</code> at the end, which finalizes MPI for the rest of the
+process.
 That is why it is ignored: <code>cargo test --lib</code> skips it, and
 <code>cargo test --lib -- --ignored</code> runs it and nothing else, alone in
 its process. Started by cargo, it is a singleton, and it asserts a world of
@@ -261,13 +275,13 @@ to run the two commands apart and never pass
 <h2 id="doctests">Doctests that must not compile</h2>
 
 <p>rustdoc builds every Rust code block in the API documentation as a
-program of its own. Of the 308, 220 are marked <code>no_run</code>: they are compiled and
+program of its own. Of the 322, 220 are marked <code>no_run</code>: they are compiled and
 never run, since running one would start MPI, and most need more than one
 process. Five run, and none of them starts MPI. 25 are ignored, all in the
 design records and guides that <code>src/doc.rs</code> pulls into the
 documentation.</p>
 
-<p>The other 58 are marked <code>compile_fail</code>. Each is a program that
+<p>The other 72 are marked <code>compile_fail</code>. Each is a program that
 must not compile, because the type system is what keeps it from being unsafe.
 They test the claims of chapters 11 and 12, such as a request that cannot
 leave its scope:</p>
@@ -290,7 +304,7 @@ leave its scope:</p>
 /// ```</code></pre>
 
 <p>A <code>compile_fail</code> doctest passes on any compile error, a typo
-included, so 55 of the 58 also name the error they expect:</p>
+included, so 69 of the 72 also name the error they expect:</p>
 
 <div class="table-scroll">
 <table>
@@ -298,8 +312,8 @@ included, so 55 of the 58 also name the error they expect:</p>
   <tbody>
     <tr><td>a borrow that MPI’s use of a buffer needs, broken</td><td>E0499, E0500, E0502, E0503, E0505, E0521, E0597</td><td>31</td><td>reading a window inside the epoch that exposes it (E0503)</td></tr>
     <tr><td>a trait bound that does not hold</td><td>E0277</td><td>12</td><td>a request moved to another thread</td></tr>
-    <tr><td>a method that the type does not have</td><td>E0599</td><td>8</td><td><code>MAX_LOC</code> on a primitive type</td></tr>
-    <tr><td>a value used after it was moved</td><td>E0382</td><td>2</td><td>a matched message received twice</td></tr>
+    <tr><td>a method that the type does not have</td><td>E0599</td><td>15</td><td><code>MAX_LOC</code> on a primitive type</td></tr>
+    <tr><td>a value used after it was moved</td><td>E0382</td><td>9</td><td>a matched message received twice</td></tr>
     <tr><td>a name that is not public</td><td>E0432</td><td>1</td><td>the datatype tag the C layer dispatches on</td></tr>
     <tr><td>a type that does not match</td><td>E0308</td><td>1</td><td>a borrowed buffer lent to <code>Win::create</code></td></tr>
   </tbody>
@@ -511,15 +525,15 @@ keys, and how many of the 122 examples use each:</p>
 <table>
   <thead><tr><th>Key</th><th>Meaning</th><th>Examples</th></tr></thead>
   <tbody>
-    <tr><td><code>np=N</code></td><td>one run of <code>N</code> processes, whatever <code>MPI_NP_LIST</code> holds</td><td>86</td></tr>
-    <tr><td><code>np=N..</code></td><td>a run at each count in <code>MPI_NP_LIST</code> from <code>N</code> up, or one at <code>N</code> if there is none</td><td>36</td></tr>
-    <tr><td><code>timeout=S</code></td><td>the run’s limit in seconds, in place of <code>MPI_TEST_TIMEOUT</code>, 90 by default</td><td>5</td></tr>
+    <tr><td><code>np=N</code></td><td>one run of <code>N</code> processes, whatever <code>MPI_NP_LIST</code> holds</td><td>85</td></tr>
+    <tr><td><code>np=N..</code></td><td>a run at each count in <code>MPI_NP_LIST</code> from <code>N</code> up, or one at <code>N</code> if there is none</td><td>37</td></tr>
+    <tr><td><code>timeout=S</code></td><td>the run’s limit in seconds, in place of <code>MPI_TEST_TIMEOUT</code>, 90 by default</td><td>6</td></tr>
     <tr><td><code>skip-ok=P,…</code></td><td>the libraries on which a <code>SKIP:</code> line counts as a skip, by the start of their name, such as <code>mpich-4.2</code> or <code>openmpi-4</code></td><td>10</td></tr>
     <tr><td><code>expect=abort</code></td><td>the run must exit with an error, with the stderr literal in its output</td><td>5</td></tr>
-    <tr><td><code>expect=unfinalized</code></td><td>the run may skip <code>MPI_Finalize</code>, and exit with status 0 or 1</td><td>15</td></tr>
+    <tr><td><code>expect=unfinalized</code></td><td>the run may skip <code>MPI_Finalize</code>, and exit with status 0 or 1</td><td>13</td></tr>
     <tr><td><code>valgrind</code></td><td>run under memcheck in the valgrind mode</td><td>28</td></tr>
     <tr><td><code>release</code></td><td>run in the release mode</td><td>11</td></tr>
-    <tr><td><code>// mpi-test-stderr: TEXT</code></td><td>a second line: text the output must contain, required with <code>expect=</code></td><td>20</td></tr>
+    <tr><td><code>// mpi-test-stderr: TEXT</code></td><td>a second line: text the output must contain, required with <code>expect=</code></td><td>18</td></tr>
   </tbody>
 </table>
 </div>
@@ -790,9 +804,11 @@ laptop seldom runs:</p>
     <tr><td>Open MPI 5</td><td>the MPI tests with <code>rma</code> and the singleton, in a Debian trixie container, and <code>ulfm_pending</code> under <code>--with-ft ulfm</code>, where a receive left pending by another process’s failure must abort rather than be reported complete</td></tr>
     <tr><td>MSRV</td><td>the library, tests and examples built with Rust 1.85, the oldest version the crate supports</td></tr>
     <tr><td>MPI ABI stubs</td><td>every example compiled and linked against the MPI Forum’s stubs of the standard ABI (<a href="07-implementations-networks-and-abi.html#standard-abi">chapter 7</a>); nothing runs</td></tr>
-    <tr><td>Large count</td><td><code>large_count</code> in release: more than 2<sup>31</sup> bytes through a send, a broadcast, a reduction and a put</td></tr>
+    <tr><td>MPI ABI run time</td><td>MPICH 5.0.2 and Open MPI 6.0.0rc4, built from source with the standard ABI: the singleton, the MPI tests with <code>rma</code> at 4 processes, a check that an example links <code>libmpi_abi</code> and no other MPI library, and the <code>ffi_overhead</code> bench</td></tr>
+    <tr><td>Large count</td><td><code>large_count</code> in release: more than 2<sup>31</sup> bytes through a send, a broadcast, a reduction, the in-place nonblocking reductions, a matched receive and a put</td></tr>
     <tr><td>Coverage</td><td>the unit tests, the singleton and the MPI tests, measured by <code>cargo-llvm-cov</code></td></tr>
     <tr><td>Docs and package</td><td>the doctests on stable and on the pinned nightly, <code>cargo doc</code> with <code>-D warnings</code>, this tutorial’s check, and a check of which files the published package holds</td></tr>
+    <tr><td>Miri</td><td>the unit tests that make no call to the C layer, under Miri on the pinned nightly, once with the default aliasing model and once with tree borrows, and the test of the lifecycle state’s ordering, run alone by its exact name</td></tr>
     <tr><td>Valgrind</td><td>the 28 <code>valgrind</code> examples, each at its smallest process count, under memcheck</td></tr>
   </tbody>
 </table>
@@ -882,7 +898,7 @@ MPI_NP_LIST="2 3 4" ./tests/run_mpi_tests.sh rma</code></pre>
   <li>The one test that starts MPI is ignored and runs alone with
   <code>cargo test --lib -- --ignored</code>. Run with the other tests in one
   process, it makes them pass or fail by timing.</li>
-  <li>58 doctests must fail to compile, and 55 name their error. Stable
+  <li>72 doctests must fail to compile, and 69 name their error. Stable
   rustdoc ignores the code, so CI runs them again on a dated nightly.</li>
   <li>MPI tests are examples with a directive. <code>common::check</code>
   takes the <code>Min</code> of every process’s verdict, so every process
@@ -893,8 +909,9 @@ MPI_NP_LIST="2 3 4" ./tests/run_mpi_tests.sh rma</code></pre>
   finalize fails unless declared, and a skip counts only on the libraries the
   directive names.</li>
   <li>CI adds a second and a third library, release with fat LTO, valgrind,
-  the oldest supported Rust, the standard ABI’s stubs, large counts,
-  fault tolerance and coverage.</li>
+  Miri, the oldest supported Rust, the standard ABI’s stubs, MPICH and Open
+  MPI built with the standard ABI, large counts, fault tolerance and
+  coverage.</li>
 </ul>
 
 <nav class="pager" aria-label="Chapters">

@@ -7,8 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-10
+
+### Breaking Changes
+
+- **The deprecated `numa` feature alias is removed.** It meant `slurm` plus
+  `rma` since 0.7.0. Migration: replace `features = ["numa"]` with
+  `features = ["slurm", "rma"]`.
+- **A derived datatype is no longer held in a 64-slot table.** A
+  `CustomDatatype` owns its committed `MPI_Datatype` outright, so its
+  constructors never return `Error::ResourceExhausted`, and
+  `ResourceKind::Datatype` is removed. Migration: delete any match arm that
+  names `ResourceKind::Datatype`.
+- **Requests are no longer held in a 16,384-slot table.** A request is the
+  `MPI_Request` the library returned, passed by value, so no nonblocking or
+  persistent call returns `Error::ResourceExhausted`, and
+  `ResourceKind::Request` is removed. Migration: delete any match arm that
+  names `ResourceKind::Request`.
+- **Communicators are no longer held in a 256-slot table.** A communicator is
+  the `MPI_Comm` the library returned, passed by value, so no constructor
+  returns `Error::ResourceExhausted` for a full table, and
+  `ResourceKind::Communicator` is removed. Migration: delete any match arm that
+  names `ResourceKind::Communicator`.
+- **Groups are no longer held in a 63-slot table.** A group is the
+  `MPI_Group` the library returned, passed by value, so no group constructor
+  returns `Error::ResourceExhausted` for a full table, and
+  `ResourceKind::Group` is removed. Migration: delete any match arm that names
+  `ResourceKind::Group`.
+- **Windows are no longer held in a 256-slot table.** A window is the
+  `MPI_Win` the library returned, passed by value, so no window constructor
+  returns `Error::ResourceExhausted` for a full table, and
+  `ResourceKind::Window` is removed. Migration: delete any match arm that names
+  `ResourceKind::Window`.
+- **Dropping an empty `Group` follows the thread rule of every other `Group`.**
+  The empty group (`MPI_GROUP_EMPTY`) is still never freed, but its drop now
+  passes the lifecycle guard: below `ThreadLevel::Serialized`, dropping it on a
+  thread other than the one that called `Mpi::init` or `Mpi::init_thread`
+  aborts the process, as dropping any other `Group` does. Migration: drop it on
+  the thread that initialised MPI, or initialise at `ThreadLevel::Serialized`
+  or above.
+
 ### Added
 
+- **MPI 5 standard ABI at run time.** ferrompi builds and runs against two
+  libraries that implement the MPI 5 standard ABI: MPICH 5.0.2 configured with
+  `--enable-mpi-abi` (select it with `MPICC=<prefix>/bin/mpicc_abi`) and Open
+  MPI 6.0.0rc4 configured with `--enable-standard-abi` (select it with
+  `MPI_PKG_CONFIG=ompi-forum-abi`). CI runs the whole suite on both. The shim
+  answers four calls locally, as the standard allows, because those
+  libraries do not: `MPI_Comm_create_group` and `MPI_Comm_create_from_group`
+  by a process outside the group, and `MPI_Mprobe` and `MPI_Improbe` of
+  `MPI_PROC_NULL`. An out-of-range tag is still refused.
+  See "Building" in `docs/mpi-compatibility.md`.
+- **By-value handles design record.** `ferrompi::doc::adr_0009_by_value_handles`
+  in the API reference records why handles cross the C layer by value.
 - **Tutorial.** An HTML tutorial with diagrams, published beside the API
   reference at <https://cobre-rs.github.io/ferrompi/tutorial/>, teaches MPI
   through ferrompi programs. Its first chapter covers the MPI model: the
@@ -38,15 +90,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each lives. CI builds and runs every program in it, with the `rma` and
   `slurm` features, and checks that every excerpt of ferrompi's source in it
   still matches the file it quotes. The tenth reads the C layer: the interface
-  Rust calls, the six handle tables and how threads share them, what a full
-  table leaves behind, the values it translates and the codes it returns
-  itself, the user-operation trampolines, finalize, and a C program that calls
-  the layer without Rust. CI runs its Rust programs and checks its excerpts
-  the same way. The eleventh covers the safety model: why a request whose drop
-  waits is not enough, the scope and its invariant lifetimes, what a panic
-  does to a pending operation, the requests and windows that own their
-  buffers, the lifecycle states behind handles without a lifetime, every case
-  in which `MPI_Finalize` is skipped, and the `unsafe` left to the caller.
+  Rust calls, the table that holds the closures of user operations, how
+  threads share it, what happens when it is full, the values it translates
+  and the codes it returns itself, the user-operation trampolines, finalize,
+  and a C program that calls the layer without Rust. CI runs its Rust
+  programs and checks its excerpts the same way. The eleventh covers the
+  safety model: why a request whose drop waits is not enough, the scope and
+  its invariant lifetimes, what a panic does to a pending operation, the
+  requests and windows that own their buffers, the lifecycle states behind
+  handles without a lifetime, every case in which `MPI_Finalize` is skipped,
+  and the `unsafe` left to the caller.
   The twelfth opens the datatypes and reductions: the sealed traits behind the
   datatype tag, the address of an empty buffer, the types that match an
   operation to its buffers and the one check left to run time, how a closure
@@ -70,7 +123,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`Error::Finalized` displays "MPI has been finalized or the Mpi handle
   dropped"** instead of "MPI has been finalized": it is also returned after
-  a dropped `Mpi` skipped `MPI_Finalize`, when MPI is still initialized.
+  a dropped `Mpi` skipped `MPI_Finalize`, when MPI is still initialized. The
+  new text keeps the old one as its prefix. Migration: a prefix match on the old
+  text and `matches!(err, Error::Finalized)` need no change; a comparison with
+  the whole old string must use the new text.
+- **Dropping `Mpi` no longer frees MPI objects that are still alive.**
+  Communicators, groups, derived datatypes, user ops and inactive persistent
+  requests (point-to-point and collective) are left to `MPI_Finalize`, which
+  the MPI standard allows. A user op's closure is dropped when its last
+  `UserOp` or request is dropped, also after finalize. Active persistent
+  requests and unreceived matched messages still make `Mpi` skip
+  `MPI_Finalize`, as do, as before, a live window (`rma`) and an open `scope`
+  on the dropping thread. MPICH 4.2.3's `MPI_Finalize` frees each inactive
+  persistent request still on `MPI_COMM_WORLD` or `MPI_COMM_SELF` and prints a
+  line for each one:
+  `MPICH: freeing inactive persistent request … on communicator ….` It
+  reports no request on another communicator. Dropping the persistent requests
+  before `Mpi` avoids the line. Migration: no change is needed; where an
+  object must be freed before `MPI_Finalize`, drop it before `Mpi`.
+- **A user-op `CollectiveOp`'s `Debug` prints `OpRegistration { slot: N, .. }`**
+  instead of `OpRegistration { slot: N }`: the registration now also holds the
+  `MPI_Op`, which `Debug` leaves out. Migration: no change is needed unless a
+  test compares the `Debug` text; update the expected string.
+- **`CustomDatatype`'s `Debug` prints `extent`, `true_lb` and `true_extent`**
+  and no longer prints the handle. Migration: no change is needed unless a test
+  compares the `Debug` text; update the expected string.
+
+### Fixed
+
+- **After a failed `MPI_Init_thread`, `Mpi::init` and `Mpi::init_thread` return
+  `Error::InvalidState`** without calling MPI again. They used to call
+  `MPI_Init_thread` a second time, which MPI does not permit. Migration: no
+  change is needed; treat the first failed initialization as final.
 
 ## [0.7.0] - 2026-10-31
 
@@ -1151,7 +1235,8 @@ dependency refreshes and documentation work.
 - Comprehensive documentation
 - Initial CI/CD setup with GitHub Actions
 
-[Unreleased]: https://github.com/cobre-rs/ferrompi/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/cobre-rs/ferrompi/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/cobre-rs/ferrompi/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/cobre-rs/ferrompi/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/cobre-rs/ferrompi/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/cobre-rs/ferrompi/compare/v0.4.1...v0.5.0

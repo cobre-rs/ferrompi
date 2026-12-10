@@ -23,6 +23,12 @@
 //! `scan_init`, `exscan_init` and `reduce_scatter_block_init`, started together
 //! with one `start_all` per iteration.
 //!
+//! Part 3: `a + b + 1000`, which no predefined op gives, through
+//! `allreduce_init_inplace` and `reduce_init_inplace` (to rank 0 and to the
+//! last rank), with the op dropped right after the inits. Folding k values
+//! gives their sum plus `1000 * (k - 1)`; a non-root rank's buffer of
+//! `reduce_init_inplace` is only read.
+//!
 //! Run with: mpiexec -n 4 ./target/debug/examples/test_user_op_persistent
 // mpi-test: np=2.. valgrind skip-ok=openmpi-4
 
@@ -207,6 +213,77 @@ fn main() {
             scatter.buffer().expect("buffer") == [all; 3],
             "reduce_scatter_block_init with a user op sums every block",
         );
+    }
+
+    // ========================================================================
+    // Part 3: a + b + 1000 through the two in-place persistent reductions
+    // ========================================================================
+    let plus: UserOp<i64> = UserOp::new(|invec: &[i64], inoutvec: &mut [i64]| {
+        for (x, y) in invec.iter().zip(inoutvec.iter_mut()) {
+            *y = *x + *y + 1000;
+        }
+    })
+    .expect("UserOp::new failed");
+
+    let mine = |iter: i64| -> Vec<i64> {
+        (0..3)
+            .map(|i| i64::from(rank + 1) * 10 + i + iter)
+            .collect()
+    };
+    let folded = |iter: i64| -> Vec<i64> {
+        (0..3)
+            .map(|i| {
+                (0..size)
+                    .map(|r| i64::from(r + 1) * 10 + i + iter)
+                    .sum::<i64>()
+                    + 1000 * i64::from(size - 1)
+            })
+            .collect()
+    };
+
+    let mut all_req = world
+        .allreduce_init_inplace(mine(0), &plus)
+        .expect("allreduce_init_inplace with a user op failed");
+    let roots = [0, size - 1];
+    let mut root_reqs = roots.map(|root| {
+        world
+            .reduce_init_inplace(mine(0), &plus, root)
+            .expect("reduce_init_inplace with a user op failed")
+    });
+    drop(plus);
+
+    for iter in 0..3i64 {
+        all_req
+            .buffer_mut()
+            .expect("buffer_mut")
+            .copy_from_slice(&mine(iter));
+        all_req
+            .start()
+            .expect("allreduce_init_inplace start failed");
+        all_req.wait().expect("allreduce_init_inplace wait failed");
+        common::check(
+            &world,
+            all_req.buffer().expect("buffer") == folded(iter),
+            "allreduce_init_inplace with a user op folds every rank",
+        );
+
+        for (req, root) in root_reqs.iter_mut().zip(roots) {
+            req.buffer_mut()
+                .expect("buffer_mut")
+                .copy_from_slice(&mine(iter));
+            req.start().expect("reduce_init_inplace start failed");
+            req.wait().expect("reduce_init_inplace wait failed");
+            let want = if rank == root {
+                folded(iter)
+            } else {
+                mine(iter)
+            };
+            common::check(
+                &world,
+                req.buffer().expect("buffer") == want,
+                "reduce_init_inplace with a user op folds at the root and leaves the others' buffers",
+            );
+        }
     }
 
     if rank == 0 {

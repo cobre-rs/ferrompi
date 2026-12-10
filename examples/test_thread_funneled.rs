@@ -5,6 +5,11 @@
 //! every guarded call from a non-init thread must instead return
 //! `Err(Error::ThreadLevelViolation)` without calling MPI.
 //!
+//! It drops a world communicator on a worker thread and then reuses world on
+//! the init thread. World is never freed, so its drop makes no MPI call; a
+//! communicator other than world would abort the process in the worker, at
+//! this level.
+//!
 //! It ends with `Mpi::drop` while a worker thread is inside a nonblocking scope
 //! that holds no request: the drop must wait for that scope, then really
 //! finalize MPI, which the runner checks by the absence of the
@@ -102,6 +107,21 @@ fn main() {
         "worker's UserOp::new refused for the thread level, not for a full table",
     );
     drop(held_ops);
+
+    let dropped_world = mpi.world();
+    std::thread::spawn(move || drop(dropped_world))
+        .join()
+        .expect("world-drop worker panicked");
+    let world_again = mpi.world();
+    let sum = world_again
+        .allreduce_scalar(1i32, ReduceOp::Sum)
+        .expect("allreduce on a fresh world failed");
+    common::check(
+        &world_again,
+        sum == world_again.size(),
+        "world dropped on a worker thread, then reused",
+    );
+    println!("PASS: world dropped on a worker thread, then reused");
 
     // A wait() rejected by the thread check must leave `active` unchanged,
     // so a later wait() on the init thread still owns a live request.

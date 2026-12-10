@@ -358,15 +358,6 @@ fn win_size_and_disp_unit<T>(count: usize) -> Result<(i64, i32)> {
     Ok((size, disp_unit))
 }
 
-// Sentinel a creating shim writes to its handle out-parameter when MPI
-// created the window but zeroing or registering it failed. This MUST stay
-// in sync with `FERROMPI_WIN_LEAKED` in `csrc/ferrompi.h`.
-const FERROMPI_WIN_LEAKED: i32 = -2;
-
-// Handle of a `Win` whose table slot `Win::into_buffer` released. The shim
-// frees the slot whatever `MPI_Win_free` returned, so `Drop` must not free again.
-const WIN_FREED: i32 = -1;
-
 /// Count of live windows of any kind (`Win::create`, `Win::allocate`,
 /// `Win::allocate_shared`). `Mpi::drop` reads this through
 /// [`live_windows`] to decide whether `MPI_Finalize` is safe to call: some
@@ -412,22 +403,23 @@ fn mark_window_gone() {
 /// so the count it reads never includes a window that does not exist, and never
 /// misses one that does.
 ///
-/// `call` receives `win_handle` for the shim's out-parameter. A shim that
-/// created a window it will never free leaves [`FERROMPI_WIN_LEAKED`] there,
-/// and that window keeps its count.
+/// `call` receives `win_handle` for the shim's window out-parameter, and a
+/// leak flag, which starts at 0. A shim that created a window it will never
+/// free sets the flag to 1, and that window keeps its count.
 fn counted_window_call(
     op: &'static str,
-    win_handle: &mut i32,
-    call: impl FnOnce(*mut i32) -> c_int,
+    win_handle: &mut i64,
+    call: impl FnOnce(*mut i64, *mut i32) -> c_int,
 ) -> Result<()> {
     let _call = rt::enter().map_err(|code| Error::from_code_with_op(code, op))?;
     #[cfg(debug_assertions)]
     let flag = rt::begin_call().map_err(|code| Error::from_code_with_op(code, op))?;
     mark_window_alive();
-    let ret = call(win_handle);
+    let mut leaked: i32 = 0;
+    let ret = call(win_handle, &mut leaked);
     #[cfg(debug_assertions)]
     drop(flag);
-    if ret != 0 && *win_handle != FERROMPI_WIN_LEAKED {
+    if ret != 0 && leaked == 0 {
         mark_window_gone();
     }
     Error::check_with_op(ret, op)
@@ -1395,6 +1387,27 @@ fn check_rma_target(
 /// `compare_and_swap` is rejected on a window of floats, where
 /// [`AtomicMpiDatatype`](crate::AtomicMpiDatatype) documents it.
 ///
+/// ## The window itself
+///
+/// A window cannot be copied, and `into_buffer` takes it by value, so a window
+/// that was freed cannot be named again:
+///
+/// ```compile_fail,E0599
+/// # use ferrompi::Win;
+/// # fn f(win: Win<u64>) {
+/// let _copy = win.clone();
+/// # }
+/// ```
+///
+/// ```compile_fail,E0382
+/// # use ferrompi::Win;
+/// # fn f(win: Win<u64>) -> ferrompi::Result<()> {
+/// let _buffer = win.into_buffer()?;
+/// let _again = win.into_buffer()?;
+/// # Ok(())
+/// # }
+/// ```
+///
 /// ## What the compiler does not check
 ///
 /// - A `Win` that is forgotten leaks its buffer instead of freeing it, and so
@@ -1440,9 +1453,9 @@ fn check_rma_target(
 /// drop(win); // MPI_Win_free called here
 /// ```
 pub struct Win<T: MpiDatatype> {
-    /// The MPI window handle (index into the C-layer window table), or
-    /// [`WIN_FREED`] once `into_buffer` has called the free.
-    win_handle: i32,
+    /// The `MPI_Win` itself, widened to 64 bits, or `ffi::NULL_HANDLE` once
+    /// `into_buffer` has called the free.
+    win_handle: i64,
     /// Non-null pointer to this process's local window buffer.
     ///
     /// For `Win::create` this is the pointer `vec_buf_mut` returned for
@@ -1677,7 +1690,7 @@ impl<T: MpiDatatype> WinView<'_, T> {
         }
         // SAFETY: `index < self.len` was checked, so the element lies inside the
         // region `ptr` and `len` describe as valid for reads and writes for
-        // `'a`; the other conditions are `atomic_load`'s, see its contract.
+        // `'a`; the other conditions are `atomic_store`'s, see its contract.
         unsafe { atomic_store(self.ptr.as_ptr().add(index), value) }
     }
 
@@ -2560,9 +2573,6 @@ impl<'s, T: MpiDatatype> PassiveEpoch<'s, '_, T> {
     ///   (`arg: "target_rank"`), `target_disp` is negative, or the access does
     ///   not fit in the target rank's window; no MPI call is made.
     /// * [`Error::Finalized`] — once [`Mpi`](crate::Mpi) is being dropped.
-    /// * [`Error::ResourceExhausted`] with resource
-    ///   [`ResourceKind::Request`](crate::ResourceKind::Request) — if the
-    ///   internal request table is full.
     /// * [`Error::Mpi`] — if `MPI_Rput` fails; on MPI before 4.0 this includes
     ///   class `Count` for an `origin` of more than `i32::MAX` elements.
     ///
@@ -2633,9 +2643,6 @@ impl<'s, T: MpiDatatype> PassiveEpoch<'s, '_, T> {
     ///   (`arg: "target_rank"`), `target_disp` is negative, or the access does
     ///   not fit in the target rank's window; no MPI call is made.
     /// * [`Error::Finalized`] — once [`Mpi`](crate::Mpi) is being dropped.
-    /// * [`Error::ResourceExhausted`] with resource
-    ///   [`ResourceKind::Request`](crate::ResourceKind::Request) — if the
-    ///   internal request table is full.
     /// * [`Error::Mpi`] — if `MPI_Rget` fails; on MPI before 4.0 this includes
     ///   class `Count` for an `origin` of more than `i32::MAX` elements.
     ///
@@ -2718,9 +2725,6 @@ impl<'s, T: MpiDatatype> PassiveEpoch<'s, '_, T> {
     ///   (`arg: "target_rank"`), `target_disp` is negative, or the access does
     ///   not fit in the target rank's window; no MPI call is made.
     /// * [`Error::Finalized`] — once [`Mpi`](crate::Mpi) is being dropped.
-    /// * [`Error::ResourceExhausted`] with resource
-    ///   [`ResourceKind::Request`](crate::ResourceKind::Request) — if the
-    ///   internal request table is full.
     /// * [`Error::Mpi`] — if `MPI_Raccumulate` fails for any other reason; on
     ///   MPI before 4.0 this includes class `Count` for an `origin` of more
     ///   than `i32::MAX` elements.
@@ -2978,13 +2982,10 @@ impl<T: MpiDatatype> Win<T> {
     ///   `Error::ThreadLevelViolation`, as those variants describe): no window
     ///   is created on this rank, and the other ranks can then block creating
     ///   the window.
-    /// - The MPI call fails (`Error::Mpi` with `operation: Some("win_create")`).
-    /// - The window table is full (`Error::ResourceExhausted`; the window is
-    ///   then leaked: never freed, and counted as alive so `Mpi` skips
-    ///   `MPI_Finalize`, and the buffer is leaked with it).
-    ///
-    /// In the last case, a peer whose own call succeeded blocks in its
-    /// collective free (`MPI_Win_free`) waiting for this rank.
+    /// - The MPI call fails (`Error::Mpi` with `operation: Some("win_create")`);
+    ///   this can happen on some ranks only, and a peer whose own call returned
+    ///   a window then blocks in its collective `Drop` (`MPI_Win_free`) waiting
+    ///   for this rank.
     ///
     /// # Example
     ///
@@ -2995,14 +2996,13 @@ impl<T: MpiDatatype> Win<T> {
     /// let world = mpi.world();
     /// let win = Win::create(&world, vec![0f64; 64]).unwrap();
     /// ```
-    pub fn create(comm: &Communicator, buf: Vec<T>) -> Result<Self> {
+    pub fn create(comm: &Communicator, mut buf: Vec<T>) -> Result<Self> {
         let words = exchange_window_words(comm, window_word::<T>(buf.len()))?;
         let (size, disp_unit) = win_size_and_disp_unit::<T>(buf.len())?;
-        let mut buf = buf;
         let (base, _, _) = vec_buf_mut(&mut buf);
-        let mut win_handle: i32 = -1;
+        let mut win_handle = ffi::NULL_HANDLE;
 
-        let created = counted_window_call("win_create", &mut win_handle, |handle| {
+        counted_window_call("win_create", &mut win_handle, |handle, _leaked| {
             // SAFETY: `base` is the pointer `vec_buf_mut` returned for `buf`,
             // valid for `size` bytes (size 0 for an empty `Vec`, so MPI then
             // accesses nothing through it), and the window owns `buf` from
@@ -3011,15 +3011,7 @@ impl<T: MpiDatatype> Win<T> {
             // that skips `MPI_Win_free` forgets it. The C shim validates the
             // comm handle before calling MPI.
             unsafe { ffi::ferrompi_win_create(base, size, disp_unit, comm.handle, handle) }
-        });
-        if let Err(err) = created {
-            // A window the shim created but could not register is never
-            // freed, so the buffer it exposes must outlive the process.
-            if win_handle == FERROMPI_WIN_LEAKED {
-                std::mem::forget(buf);
-            }
-            return Err(err);
-        }
+        })?;
 
         // SAFETY: `vec_buf_mut` never returns a null pointer.
         let local_ptr = unsafe { NonNull::new_unchecked(base.cast::<T>()) };
@@ -3067,8 +3059,6 @@ impl<T: MpiDatatype> Win<T> {
     /// - The MPI call fails (`Error::Mpi` with `operation: Some("win_allocate")`);
     ///   this can happen on some ranks only, and the other ranks can then
     ///   block in the barrier after the new segment is zeroed.
-    /// - The window table is full (`Error::ResourceExhausted`; the window is
-    ///   then leaked: never freed, and counted as alive so `Mpi` skips `MPI_Finalize`).
     /// - An error occurs while zeroing the new segment (`Error::Mpi` with
     ///   `operation: Some("win_allocate")`; the window is
     ///   then leaked: never freed, and counted as alive so `Mpi` skips `MPI_Finalize`).
@@ -3076,7 +3066,7 @@ impl<T: MpiDatatype> Win<T> {
     ///   the window is then leaked: never freed, and counted as alive so `Mpi`
     ///   skips `MPI_Finalize`).
     ///
-    /// In the last three cases, a peer whose own call succeeded blocks in its
+    /// In the last two cases, a peer whose own call succeeded blocks in its
     /// collective `Drop` (`MPI_Win_free`) waiting for this rank.
     ///
     /// # Example
@@ -3092,15 +3082,22 @@ impl<T: MpiDatatype> Win<T> {
         let words = exchange_window_words(comm, window_word::<T>(local_count))?;
         let (size, disp_unit) = win_size_and_disp_unit::<T>(local_count)?;
         let mut baseptr: *mut std::ffi::c_void = std::ptr::null_mut();
-        let mut win_handle: i32 = -1;
+        let mut win_handle = ffi::NULL_HANDLE;
 
-        counted_window_call("win_allocate", &mut win_handle, |handle| {
+        counted_window_call("win_allocate", &mut win_handle, |handle, leaked| {
             // SAFETY: We pass valid out-parameter pointers to the C shim, which
             // calls MPI_Win_allocate. The C shim validates the comm handle. The
             // returned baseptr is either a valid MPI-allocated pointer or null
             // (only valid if local_count == 0).
             unsafe {
-                ffi::ferrompi_win_allocate(size, disp_unit, comm.handle, &mut baseptr, handle)
+                ffi::ferrompi_win_allocate(
+                    size,
+                    disp_unit,
+                    comm.handle,
+                    &mut baseptr,
+                    handle,
+                    leaked,
+                )
             }
         })?;
 
@@ -3176,8 +3173,6 @@ impl<T: MpiDatatype> Win<T> {
     ///   `operation: Some("win_allocate_shared")`); this can happen on some
     ///   ranks only, and the other ranks can then block in the barrier after
     ///   the new segment is zeroed.
-    /// - The window table is full (`Error::ResourceExhausted`; the window is
-    ///   then leaked: never freed, and counted as alive so `Mpi` skips `MPI_Finalize`).
     /// - An error occurs while zeroing the new segment (`Error::Mpi` with
     ///   `operation: Some("win_allocate_shared")`; the window is then leaked:
     ///   never freed, and counted as alive so `Mpi` skips `MPI_Finalize`).
@@ -3188,7 +3183,7 @@ impl<T: MpiDatatype> Win<T> {
     ///   `operation: Some("win_shared_query")`), or returns a null pointer for a
     ///   non-zero size (`Error::Internal`); the window is then leaked, as above.
     ///
-    /// In the last four cases, a peer whose own call succeeded blocks in its
+    /// In the last three cases, a peer whose own call succeeded blocks in its
     /// collective `Drop` (`MPI_Win_free`) waiting for this rank.
     ///
     /// # Example
@@ -3228,11 +3223,11 @@ impl<T: MpiDatatype> Win<T> {
         }
         let (size, disp_unit) = win_size_and_disp_unit::<T>(local_count)?;
         let mut baseptr: *mut std::ffi::c_void = std::ptr::null_mut();
-        let mut win_handle: i32 = -1;
+        let mut win_handle = ffi::NULL_HANDLE;
         let mut unified: i32 = 0;
         let mut shared = Ok(None);
 
-        counted_window_call("win_allocate_shared", &mut win_handle, |handle| {
+        counted_window_call("win_allocate_shared", &mut win_handle, |handle, leaked| {
             // SAFETY: We pass valid out-parameter pointers to the C shim, which
             // calls MPI_Win_allocate_shared and queries the window's memory
             // model. The C shim validates the comm handle. The returned baseptr
@@ -3246,6 +3241,7 @@ impl<T: MpiDatatype> Win<T> {
                     &mut baseptr,
                     handle,
                     &mut unified,
+                    leaked,
                 )
             };
             if ret == 0 && unified != 0 {
@@ -3377,14 +3373,13 @@ impl<T: MpiDatatype> Win<T> {
             }
         };
         // SAFETY: `win_handle` is the live window's handle. Only this call
-        // frees it: `WIN_FREED`, set right below, keeps `Drop` from freeing it
-        // again.
+        // frees it: `NULL_HANDLE`, set right below, keeps `Drop` from freeing
+        // it again.
         let ret = unsafe { ffi::ferrompi_win_free(self.win_handle) };
         #[cfg(debug_assertions)]
         drop(flag);
-        // The shim releases the table slot whatever MPI returned, so `Drop`
-        // must not free again.
-        self.win_handle = WIN_FREED;
+        // Whatever MPI returned, `Drop` must not free again.
+        self.win_handle = ffi::NULL_HANDLE;
         if ret == 0 {
             // Release: pairs with `live_windows`'s Acquire; this decrement
             // follows the successful free.
@@ -3605,7 +3600,7 @@ impl<T: MpiDatatype> Win<T> {
     fn run_epoch<'env, R>(
         &mut self,
         close_op: &'static str,
-        close: impl FnOnce(i32) -> c_int,
+        close: impl FnOnce(i64) -> c_int,
         access: Access,
         f: impl for<'s> FnOnce(&'s ActiveEpoch<'s, 'env, T>) -> Result<R>,
     ) -> Result<R> {
@@ -3664,10 +3659,9 @@ impl<T: MpiDatatype> Win<T> {
     /// win.wait_exposure().unwrap();
     /// ```
     pub fn post(&self, group: &Group, assert: WinPscwAssert) -> Result<()> {
-        // SAFETY: `win_handle` is a valid MPI window handle. `group.handle`
-        // returns a valid group handle from the C-layer group table.
-        // `assert.bits()` is either 0 or a combination of MPI_MODE_* constants
-        // returned by the MPI implementation.
+        // SAFETY: `win_handle` is a valid MPI window handle. `group.handle` is
+        // the MPI_Group of a live Group. `assert.bits()` is either 0 or a
+        // combination of MPI_MODE_* constants returned by the MPI implementation.
         let ret = unsafe { ffi::ferrompi_win_post(group.handle, assert.bits(), self.win_handle) };
         // A post that failed may still have opened the epoch (MPI-4.1 §9.4),
         // so the window leaks.
@@ -3704,10 +3698,6 @@ impl<T: MpiDatatype> Win<T> {
     /// - `Error::InvalidArgument` with `arg: "group"` if a member of `group` is
     ///   not a rank of the window's communicator; no MPI call opens the epoch
     ///   and `f` does not run.
-    /// - `Error::ResourceExhausted` with resource
-    ///   [`ResourceKind::Group`](crate::ResourceKind::Group) if the group table
-    ///   has no slot for the window's group, which the translation needs
-    ///   briefly (`f` does not run).
     /// - `Error::Mpi` with `operation: Some("win_get_group")`,
     ///   `Some("group_size")` or `Some("group_translate_ranks")` if translating
     ///   `group` fails (`f` does not run).
@@ -3754,9 +3744,9 @@ impl<T: MpiDatatype> Win<T> {
         f: impl for<'s> FnOnce(&'s ActiveEpoch<'s, 'env, T>) -> Result<R>,
     ) -> Result<R> {
         let access = self.group_access(group)?;
-        // SAFETY: `win_handle` is a valid MPI window handle. `group.handle`
-        // returns a valid group handle from the C-layer group table.
-        // `assert.bits()` is either 0 or a combination of MPI_MODE_* constants.
+        // SAFETY: `win_handle` is a valid MPI window handle. `group.handle` is
+        // the MPI_Group of a live Group. `assert.bits()` is either 0 or a
+        // combination of MPI_MODE_* constants.
         let ret = unsafe { ffi::ferrompi_win_start(group.handle, assert.bits(), self.win_handle) };
         Error::check_with_op(ret, "win_start")?;
         self.run_epoch(
@@ -4031,7 +4021,7 @@ impl<T: MpiDatatype> Win<T> {
         &mut self,
         wait_op: &'static str,
         close_op: &'static str,
-        close: impl FnOnce(i32) -> c_int,
+        close: impl FnOnce(i64) -> c_int,
         access: Access,
         f: impl for<'s> FnOnce(&'s PassiveEpoch<'s, 'env, T>) -> Result<R>,
     ) -> Result<R> {
@@ -4061,13 +4051,18 @@ impl<T: MpiDatatype> Win<T> {
     /// The access set of a `start` epoch to `group`: its members' ranks in this
     /// window's communicator. A member outside that communicator makes the
     /// group erroneous for `MPI_Win_start` (MPI-4.1 §12.5.2), so it is refused.
+    ///
+    /// `MPI_Win_get_group` runs outside the C layer's group lock. That is safe
+    /// because `win_group` owns the returned handle, frees it on drop and never
+    /// lets it leave this function, and because `Win` is `!Sync`. The full
+    /// argument is the comment above `GROUP_CALL` in `csrc/ferrompi.c`.
     fn group_access(&self, group: &Group) -> Result<Access> {
-        let mut win_group = -1;
+        let mut win_group = ffi::NULL_HANDLE;
         // SAFETY: `win_handle` is a valid MPI window handle, and `win_group` is
         // a valid out-parameter.
         let ret = unsafe { ffi::ferrompi_win_get_group(self.win_handle, &mut win_group) };
         Error::check_with_op(ret, "win_get_group")?;
-        // The window's group owns the slot the call allocated, and frees it.
+        // The Group owns the handle the call returned, and frees it.
         let win_group = Group { handle: win_group };
         let members: Vec<i32> = (0..group.size()?).collect();
         let mut access = vec![false; self.words.len()];
@@ -4449,7 +4444,7 @@ impl<T: MpiDatatype> Win<T> {
 /// `# Dropping` section lists the four outcomes.
 impl<T: MpiDatatype> Drop for Win<T> {
     fn drop(&mut self) {
-        if self.win_handle == WIN_FREED {
+        if self.win_handle == ffi::NULL_HANDLE {
             return;
         }
         // A peer may still write into the window until the exposure epoch
@@ -4466,7 +4461,7 @@ impl<T: MpiDatatype> Drop for Win<T> {
         // SAFETY: `win_handle` is a valid MPI window handle allocated by one of
         // the three `ferrompi_win_*` constructors. It has not been freed
         // yet because Drop is only called once and `into_buffer` sets
-        // `WIN_FREED` after its free. MPI_Win_free leaves the user buffer
+        // `NULL_HANDLE` after its free. MPI_Win_free leaves the user buffer
         // alone for Win::create and frees the MPI-allocated buffer for
         // Win::allocate and Win::allocate_shared per the MPI standard — the C
         // layer handles this distinction correctly.
@@ -4485,11 +4480,12 @@ impl<T: MpiDatatype> Drop for Win<T> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        check_fence_asserts, check_rma_target, fits_atomic, post_ran_mpi, window_word, Access,
-        Error, Win, WinFenceAssert, WinPscwAssert, WinView, WINDOW_WORD_LEN_MASK,
-        WINDOW_WORD_REJECT, WIN_FREED,
+        check_fence_asserts, check_rma_target, counted_window_call, fits_atomic, live_windows,
+        mark_window_gone, post_ran_mpi, window_word, Access, Error, Win, WinFenceAssert,
+        WinPscwAssert, WinView, WINDOW_WORD_LEN_MASK, WINDOW_WORD_REJECT,
     };
     use crate::error::{FERROMPI_ERR_FINALIZED, FERROMPI_ERR_THREAD_LEVEL};
+    use crate::ffi::NULL_HANDLE;
     use crate::persistent::vec_buf_mut;
     use crate::{MpiDatatype, ReduceOp};
     use std::cell::Cell;
@@ -4635,7 +4631,7 @@ pub(crate) mod tests {
     fn sentinel_window<T: MpiDatatype>(mut buffer: Vec<T>) -> Win<T> {
         let (p, n, _) = vec_buf_mut(&mut buffer);
         Win {
-            win_handle: WIN_FREED,
+            win_handle: NULL_HANDLE,
             // SAFETY: `vec_buf_mut` never returns a null pointer.
             local_ptr: unsafe { NonNull::new_unchecked(p.cast()) },
             local_len: n as usize,
@@ -4659,7 +4655,7 @@ pub(crate) mod tests {
         let p = p.cast::<u64>();
         assert_eq!(n, 4);
         let mut win = Win {
-            win_handle: WIN_FREED,
+            win_handle: NULL_HANDLE,
             // SAFETY: `vec_buf_mut` never returns a null pointer.
             local_ptr: unsafe { NonNull::new_unchecked(p) },
             local_len: 4,
@@ -4890,7 +4886,7 @@ pub(crate) mod tests {
     fn fetch_helpers_refuse_op_then_target_and_write_nothing() {
         fn window<T: MpiDatatype>() -> Win<T> {
             Win {
-                win_handle: WIN_FREED,
+                win_handle: NULL_HANDLE,
                 local_ptr: NonNull::dangling(),
                 local_len: 0,
                 words: Box::new([window_word::<T>(1), window_word::<T>(1)]),
@@ -5092,15 +5088,46 @@ pub(crate) mod tests {
         );
     }
 
+    /// Called by the one test that initializes MPI, because `counted_window_call`
+    /// opens its in-flight span through the lifecycle guard, which refuses every
+    /// call in a process where MPI was never initialized. The closures make no
+    /// MPI call. A call that failed keeps its window counted only when its shim
+    /// set the leak flag, which is what keeps `Mpi` from calling `MPI_Finalize`
+    /// with that window alive.
+    pub(crate) fn leak_flag_decides_whether_a_failed_call_keeps_its_count() {
+        let run = |ret: i32, leak: bool| {
+            let before = live_windows();
+            let mut handle = NULL_HANDLE;
+            let result = counted_window_call("win_allocate", &mut handle, |_, leaked| {
+                if leak {
+                    // SAFETY: `counted_window_call` passes a pointer to its own
+                    // flag, valid for this write.
+                    unsafe { *leaked = 1 };
+                }
+                ret
+            });
+            let counted = live_windows() == before + 1;
+            if counted {
+                mark_window_gone();
+            }
+            assert_eq!(live_windows(), before, "the count was not restored");
+            (result.is_ok(), counted)
+        };
+
+        assert_eq!(run(FERROMPI_ERR_FINALIZED, false), (false, false));
+        assert_eq!(run(FERROMPI_ERR_FINALIZED, true), (false, true));
+        assert_eq!(run(0, false), (true, true));
+    }
+
     /// Called by the one test that initializes MPI. Every constructor returns a
-    /// table handle, and below MPI 4.0 a put count above `INT_MAX` is refused
-    /// before MPI reads the origin buffer.
+    /// window handle other than the null handle, and below MPI 4.0 a put count
+    /// above `INT_MAX` is refused before MPI reads the origin buffer.
     pub(crate) fn window_handles_and_put_count(world: &crate::Communicator) {
         let node = world.split_shared().expect("split_shared failed");
         let shared = Win::<f64>::allocate_shared(&node, 10).expect("allocate_shared failed");
-        assert!(shared.win_handle >= 0);
+        assert_ne!(shared.win_handle, NULL_HANDLE);
         match Win::create(world, vec![0i32; 16]) {
-            Ok(created) => assert!(created.win_handle >= 0),
+            Ok(created) => assert_ne!(created.win_handle, NULL_HANDLE),
             // Open MPI 4.1 over TCP refuses MPI_Win_create.
             Err(Error::Mpi {
                 class: crate::MpiErrorClass::Win,
@@ -5109,7 +5136,7 @@ pub(crate) mod tests {
             Err(e) => panic!("Win::create failed: {e}"),
         }
         let mut win = Win::<u64>::allocate(world, 4).expect("Win::allocate failed");
-        assert!(win.win_handle >= 0);
+        assert_ne!(win.win_handle, NULL_HANDLE);
 
         let version = crate::Mpi::version().expect("Mpi::version failed");
         if !version.starts_with("MPI 3.") {
@@ -5143,5 +5170,33 @@ pub(crate) mod tests {
         })
         .expect("fence epoch failed");
         assert!(refused, "put with a 2^32+4 count was not refused");
+    }
+
+    /// Called by the one test that initializes MPI. `into_buffer` frees a live
+    /// window once: the window leaves the live count exactly once, and the
+    /// `Drop` that follows finds the null handle and frees nothing and
+    /// uncounts nothing, so a freed window value never reaches MPI again.
+    pub(crate) fn into_buffer_takes_the_window_off_the_count_once(world: &crate::Communicator) {
+        let before = live_windows();
+
+        let allocated = Win::<i32>::allocate(world, 4).expect("Win::allocate failed");
+        assert_eq!(live_windows(), before + 1);
+        assert_eq!(allocated.into_buffer().expect("into_buffer failed"), None);
+        assert_eq!(live_windows(), before, "into_buffer of an allocated window");
+
+        match Win::create(world, vec![7i32; 16]) {
+            Ok(created) => {
+                assert_eq!(live_windows(), before + 1);
+                let buffer = created.into_buffer().expect("into_buffer failed");
+                assert_eq!(buffer, Some(vec![7i32; 16]));
+                assert_eq!(live_windows(), before, "into_buffer of a created window");
+            }
+            // Open MPI 4.1 over TCP refuses MPI_Win_create.
+            Err(Error::Mpi {
+                class: crate::MpiErrorClass::Win,
+                ..
+            }) => {}
+            Err(e) => panic!("Win::create failed: {e}"),
+        }
     }
 }

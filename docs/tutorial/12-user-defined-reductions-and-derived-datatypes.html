@@ -342,15 +342,20 @@ pub(crate) fn check_op(op: Builtin, tag: DatatypeTag) -&gt; Result&lt;()&gt; {
 }</code></pre>
 
 <p><code>CollectiveOp::code</code> runs the check and turns the operation
-into the code the C layer’s <code>get_op</code> maps to an
-<code>MPI_Op</code>. A user-defined operation needs no check, since its type
-was matched at compile time:</p>
+into the two arguments every reduction shim takes: a code, which the C layer’s
+<code>get_op</code> maps to an <code>MPI_Op</code>, and a handle for the
+<code>MPI_Op</code> of a user-defined operation. A predefined operation sends
+its code and the null handle. A user-defined operation needs no check, since
+its type was matched at compile time, and sends the code
+<code>FERROMPI_OP_USER</code> with its own <code>MPI_Op</code>:</p>
 
 <pre data-lang="rust" data-source="src/op.rs"><code>impl&lt;T&gt; CollectiveOp&lt;'_, T&gt; {
-    pub(crate) fn code(&amp;self, tag: DatatypeTag) -&gt; Result&lt;i32&gt; {
+    pub(crate) fn code(&amp;self, tag: DatatypeTag) -&gt; Result&lt;(i32, i64)&gt; {
         match self.op {
-            CollectiveRepr::Builtin(op) =&gt; check_op(op, tag).map(|()| op.code()),
-            CollectiveRepr::User(registration) =&gt; Ok(registration.code()),
+            CollectiveRepr::Builtin(op) =&gt; {
+                check_op(op, tag).map(|()| (op.code(), ffi::NULL_HANDLE))
+            }
+            CollectiveRepr::User(registration) =&gt; Ok((ffi::FERROMPI_OP_USER, registration.op)),
         }
     }</code></pre>
 
@@ -363,15 +368,13 @@ MPI:</p>
         recv: &amp;mut [T],
         op: impl Into&lt;CollectiveOp&lt;'a, T&gt;&gt;,
     ) -&gt; Result&lt;()&gt; {
-        let op = op.into().code(tag_of::&lt;T&gt;())?;
+        let (op, user_op) = op.into().code(tag_of::&lt;T&gt;())?;
         check_same_len("recv", send.len(), recv.len())?;
         let (sp, n, dt) = buf(send);
         let (rp, _, _) = buf_mut(recv);
         // SAFETY: send.len() == recv.len() is verified above; the two slices cannot alias
         // (&amp;[T] vs &amp;mut [T]).
-        let ret = unsafe { ffi::ferrompi_allreduce(sp, rp, n, dt, op, self.handle) };
-        Error::check_with_op(ret, "allreduce")
-    }</code></pre>
+        let ret = unsafe { ffi::ferrompi_allreduce(sp, rp, n, dt, op, user_op, self.handle) };</code></pre>
 
 <p>The check reads nothing but the operation and <code>T</code>, which every
 process of a correct program passes alike. So every process refuses, and none
@@ -434,17 +437,18 @@ indexes:</p>
 /// `invec`/`inoutvec` pointers and element count.
 type ByteClosure = Box&lt;dyn Fn(*const c_void, *mut c_void, usize) + Send + Sync + 'static&gt;;
 
-/// Per-slot registry of thin pointers to boxed closures.
+/// Per-slot registry of thin pointers to boxed closures; the only owner of the
+/// user-op slots.
 ///
 /// Each slot holds `Box::into_raw(Box::new(byte_closure))` — a thin
 /// `*mut ByteClosure` — or null.  Protocol:
-/// - `create_in_free_slot` publishes a slot with `Ordering::Release` before
-///   calling `MPI_Op_create`.
+/// - `claim_slot` publishes a closure to a null slot by compare-exchange with
+///   `Ordering::Release` before `MPI_Op_create` is called for it.
 /// - `rust_user_op_invoke` (the trampoline) loads a slot with
 ///   `Ordering::Acquire`.
-/// - `ferrompi_op_drop_closure` swaps a slot to null only after
-///   `MPI_Op_free` returns, so no trampoline call can observe a freed
-///   closure.
+/// - `release_slot` swaps a slot to null only after `MPI_Op_free` returned,
+///   or when MPI is finalizing or finalized, or when `MPI_Op_create` failed,
+///   so no trampoline call can observe a freed closure.
 static REGISTRY: [AtomicPtr&lt;ByteClosure&gt;; MAX_OPS] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_OPS];</code></pre>
 
@@ -458,76 +462,79 @@ three functions below keep. This is how an operation is created:</p>
     where
         F: Fn(&amp;[T], &amp;mut [T]) + Send + Sync + 'static,
     {
-        // The guard admits the call before it takes a slot, and its token
-        // covers the claim, the create and any rollback. `Mpi::init` resets
-        // the op table before `MPI_Init_thread`, and the guard orders every
-        // call it admits after `MPI_Init_thread`, so no claim meets that
-        // reset. `Mpi::drop` frees the ops left in the table only when no
-        // admitted call is in progress, so it never meets a slot claimed for
-        // an op not yet created.
+        // The guard admits the call before it claims a slot, so a refused
+        // constructor takes none, and its token covers the claim, the create
+        // and any rollback.
         let _call = rt::enter().map_err(|code| Error::from_code_with_op(code, "op_create"))?;
         #[cfg(debug_assertions)]
         let _flag = rt::begin_call().map_err(|code| Error::from_code_with_op(code, "op_create"))?;
-        let slot = create_in_free_slot(typed_adapter::&lt;T, F&gt;(f), commute)?;
+        let (slot, op) = create_in_free_slot(typed_adapter::&lt;T, F&gt;(f), commute)?;
         Ok(UserOp {
-            registration: Arc::new(OpRegistration { slot }),
+            registration: Arc::new(OpRegistration { slot, op }),
             _marker: PhantomData,
         })
     }</code></pre>
 
-<pre data-lang="rust" data-source="src/op.rs"><code>fn create_in_free_slot(closure: ByteClosure, commute: i32) -&gt; Result&lt;i32&gt; {
-    let mut slot: i32 = -1;
-    // SAFETY: slot is a local out-parameter written by ferrompi_op_alloc_slot
-    // before this function reads it below (guarded by the `ret != 0` check).
-    let ret = unsafe { ffi::ferrompi_op_alloc_slot(&amp;mut slot) };
+<pre data-lang="rust" data-source="src/op.rs"><code>fn create_in_free_slot(closure: ByteClosure, commute: i32) -&gt; Result&lt;(i32, i64)&gt; {
+    let slot = claim_slot(closure)?;
+    let mut op = ffi::NULL_HANDLE;
+    // SAFETY: op is a local out-parameter that ferrompi_op_create_user writes
+    // on success; slot was claimed above, so it is in range `0..MAX_OPS`; the
+    // caller holds the in-flight token this unguarded MPI call needs.
+    let ret = unsafe { ffi::ferrompi_op_create_user(slot, commute, &amp;mut op) };
     if ret != 0 {
+        // SAFETY: MPI_Op_create failed, so no MPI_Op exists for the slot and
+        // no trampoline call for it can be in flight.
+        unsafe { release_slot(slot) };
         return Err(Error::from_code_with_op(ret, "op_create"));
     }
-    let idx = slot as usize;
-    debug_assert!(idx &lt; MAX_OPS, "slot out of range");
+    Ok((slot, op))
+}</code></pre>
 
-    // Publish the boxed closure to the registry.  A thin
-    // `*mut ByteClosure` — no fat-pointer decomposition needed.  This
-    // Release store, paired with the trampoline's Acquire load of the
-    // same atomic, synchronizes-with that load directly (no external
-    // happens-before edge required).
+<p>The claim is <code>claim_slot</code>:</p>
+
+<pre data-lang="rust" data-source="src/op.rs"><code>fn claim_slot(closure: ByteClosure) -&gt; Result&lt;i32&gt; {
     let ptr: *mut ByteClosure = Box::into_raw(Box::new(closure));
-    REGISTRY[idx].store(ptr, Ordering::Release);
-
-    let mut handle: i32 = -1;
-    // SAFETY: handle is a local out-parameter written by
-    // ferrompi_op_create_user before this function reads it below; slot is
-    // the value ferrompi_op_alloc_slot returned above; the caller holds the
-    // in-flight token this unguarded MPI call needs.
-    let ret = unsafe { ffi::ferrompi_op_create_user(slot, commute, &amp;mut handle) };
-    if ret != 0 {
-        // …
-        unsafe { ferrompi_op_drop_closure(slot) };
-        // …
-        unsafe { ffi::ferrompi_op_free_slot_only(slot) };
-        return Err(Error::from_code_with_op(ret, "op_create"));
+    for (slot, entry) in REGISTRY.iter().enumerate() {
+        if entry
+            .compare_exchange(
+                std::ptr::null_mut(),
+                ptr,
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            return Ok(slot as i32);
+        }
     }
-    debug_assert_eq!(handle, slot);
-    Ok(slot)
+    // SAFETY: ptr was just produced by Box::into_raw and no slot took it, so
+    // nothing else can reach it.
+    drop(unsafe { Box::from_raw(ptr) });
+    Err(Error::ResourceExhausted {
+        resource: ResourceKind::Operation,
+    })
 }</code></pre>
 
 <ol>
-  <li><code>ferrompi_op_alloc_slot</code> claims a free slot of the C layer’s
-  operation table, with the compare-and-swap of
-  <a href="10-the-c-shim.html#threads">chapter 10</a>.</li>
-  <li>The closure is boxed and stored in <code>REGISTRY[slot]</code> with
+  <li><code>claim_slot</code> boxes the closure and claims the lowest free slot
+  of <code>REGISTRY</code> with the compare-and-swap of
+  <a href="10-the-c-shim.html#threads">chapter 10</a>, storing the pointer with
   <code>Release</code>, before any <code>MPI_Op</code> exists that could make
-  MPI call it.</li>
+  MPI call it. With no free slot it drops the closure and returns
+  <code>ResourceExhausted</code>.</li>
   <li><code>ferrompi_op_create_user</code> calls <code>MPI_Op_create</code>
-  with the slot’s trampoline, and keeps the <code>MPI_Op</code> in the
-  slot.</li>
-  <li>If that fails, the closure is dropped and the slot given back without
-  <code>MPI_Op_free</code>, since no operation was made.</li>
+  with the slot’s trampoline, and writes the <code>MPI_Op</code> into
+  <code>op</code>; the registration then holds the slot and the
+  <code>MPI_Op</code>.</li>
+  <li>If that fails, <code>release_slot</code> takes the closure out and drops
+  it, without <code>MPI_Op_free</code>, since no operation was made.</li>
 </ol>
 
-<p>The guard taken in <code>new_impl</code> covers the four steps, so
-<code>Mpi</code>’s drop, which frees the operations left in the table, never
-meets one half made.</p>
+<p>The guard in <code>new_impl</code> is taken before the claim, so a
+constructor it refuses has taken no slot, and its token covers the claim, the
+create and the rollback, so <code>Mpi</code>’s drop waits for an operation half
+made instead of finalizing between its two steps.</p>
 
 <p>The closure in the registry is not yours. <code>typed_adapter</code> wraps
 yours in one that takes MPI’s untyped pointers:</p>
@@ -572,7 +579,7 @@ pointers point at <code>T</code>s, because the only way to give a
 buffers’.</p>
 
 <figure>
-  <div class="canvas"><svg viewBox="0 0 940 376" role="img" aria-label="The path of a reduction with a user operation in slot N, across three lanes: Rust, the C layer and the MPI library. The call goes down on the left: allreduce turns the operation into the code 64 + N and calls ferrompi_allreduce; get_op maps the code to op_table[N], the MPI_Op that UserOp::new created; and MPI_Allreduce runs. The callback comes up on the right: to combine two buffers, MPI calls ferrompi_user_op_trampoline_N with invec, inoutvec, a pointer to the length and a pointer to the datatype; the trampoline ignores the datatype and calls rust_user_op_invoke with N, the two pointers and the length; that function loads REGISTRY[N] with Acquire and calls the closure stored there, the typed adapter, which makes two slices of T and calls your function." style="min-width: 46rem">
+  <div class="canvas"><svg viewBox="0 0 940 376" role="img" aria-label="The path of a reduction with a user operation in slot N, across three lanes: Rust, the C layer and the MPI library. The call goes down on the left: allreduce turns the operation into the code 64 and the MPI_Op that UserOp::new created, and calls ferrompi_allreduce with both; reduction_op takes the MPI_Op, because the code is 64; and MPI_Allreduce runs with it. That MPI_Op was made with the trampoline of slot N. The callback comes up on the right: to combine two buffers, MPI calls ferrompi_user_op_trampoline_N with invec, inoutvec, a pointer to the length and a pointer to the datatype; the trampoline ignores the datatype and calls rust_user_op_invoke with N, the two pointers and the length; that function loads REGISTRY[N] with Acquire and calls the closure stored there, the typed adapter, which makes two slices of T and calls your function." style="min-width: 46rem">
   <defs>
     <marker id="op-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M0 0L10 5L0 10z" class="f-accent"/>
@@ -589,17 +596,17 @@ buffers’.</p>
   <text x="32" y="280" class="t-head">the MPI library</text>
   <rect x="80" y="46" width="300" height="38" rx="4" class="f-accent-soft s-accent" stroke-width="1.5"/>
   <text x="230" y="69" text-anchor="middle" class="t-mono">allreduce(&amp;send, &amp;mut recv, &amp;op)</text>
-  <text x="242" y="104" class="t-small f-muted">op.code(tag): 64 + N</text>
+  <text x="242" y="104" class="t-small f-muted">op.code(tag): (64, the MPI_Op)</text>
   <rect x="80" y="170" width="300" height="38" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
-  <text x="230" y="193" text-anchor="middle" class="t-mono">get_op(64 + N)</text>
-  <text x="242" y="228" class="t-small f-muted">op_table[N], made by UserOp::new</text>
+  <text x="230" y="193" text-anchor="middle" class="t-mono">reduction_op(64, op)</text>
+  <text x="242" y="228" class="t-small f-muted">the MPI_Op, made by UserOp::new</text>
   <rect x="80" y="294" width="820" height="38" rx="4" class="f-steel-soft s-steel" stroke-width="1.5"/>
   <text x="230" y="318" text-anchor="middle" class="t-mono">MPI_Allreduce</text>
   <text x="560" y="352" text-anchor="middle" class="t-small f-muted">combines two buffers at a time by calling the op’s function</text>
   <line x1="230" y1="84" x2="230" y2="166" class="s-accent" stroke-width="1.5" marker-end="url(#op-arrow)"/>
-  <text x="242" y="156" class="t-small">ferrompi_allreduce(…, 64 + N, …)</text>
+  <text x="242" y="156" class="t-small">ferrompi_allreduce(…, 64, op, …)</text>
   <line x1="230" y1="208" x2="230" y2="290" class="s-accent" stroke-width="1.5" marker-end="url(#op-arrow)"/>
-  <text x="242" y="280" class="t-small">op_table[N]</text>
+  <text x="242" y="280" class="t-small">the MPI_Op, made with trampoline N</text>
   <rect x="420" y="170" width="240" height="38" rx="4" class="f-copper-soft s-copper" stroke-width="1.5"/>
   <text x="540" y="193" text-anchor="middle" class="t-mono">ferrompi_user_op_trampoline_N</text>
   <text x="552" y="228" class="t-small f-muted">one per slot; (void)dt</text>
@@ -620,10 +627,10 @@ buffers’.</p>
   <line x1="788" y1="65" x2="808" y2="65" class="s-accent" stroke-width="1.5" marker-end="url(#op-arrow)"/>
 </svg></div>
   <figcaption>A reduction with the user-defined operation in slot N. The call
-  goes down on the left, carrying the code 64 + N, which the C layer maps to
-  the <code>MPI_Op</code> in slot N. MPI calls back up on the right, through
-  the trampoline that knows N, into the closure stored in
-  <code>REGISTRY[N]</code>.</figcaption>
+  goes down on the left, carrying the code 64 and the <code>MPI_Op</code>,
+  which the C layer passes to MPI. MPI calls back up on the right, through the
+  trampoline that the <code>MPI_Op</code> was made with, the one that knows N,
+  into the closure stored in <code>REGISTRY[N]</code>.</figcaption>
 </figure>
 
 <h2 id="when-mpi-calls">When MPI calls it</h2>
@@ -638,16 +645,16 @@ pub unsafe extern "C" fn rust_user_op_invoke(
     let ptr = REGISTRY[slot as usize].load(Ordering::Acquire);
     if ptr.is_null() {
         // A null slot here is an invariant violation: the publish-before-
-        // create / drop-after-free protocol on REGISTRY guarantees a live
+        // create / release-after-free protocol on REGISTRY guarantees a live
         // closure for every slot MPI can still invoke.  Treat it the same as
         // the panic path below — abort rather than deref a null pointer.
         std::process::abort();
     }
-    // SAFETY: ptr is non-null, published by `create_in_free_slot` with `Ordering::Release`
+    // SAFETY: ptr is non-null, published by `claim_slot` with `Ordering::Release`
     // before `MPI_Op_create`, and this `Ordering::Acquire` load of the same
-    // atomic synchronizes-with that store.  `ferrompi_op_drop_closure` nulls
-    // the slot only after `MPI_Op_free` returns, so no drop can race with
-    // this borrow.
+    // atomic synchronizes-with that store.  `release_slot` nulls the slot only
+    // after `MPI_Op_free` returned, or once MPI is finalizing or finalized and
+    // the op's last holder is gone, so no drop can race with this borrow.
     let closure: &amp;ByteClosure = unsafe { &amp;*ptr };
 
     // Wrap the closure call in catch_unwind (ADR-0005 Decision 6).
@@ -663,8 +670,8 @@ pub unsafe extern "C" fn rust_user_op_invoke(
     }
 }</code></pre>
 
-<p>The <code>Acquire</code> load pairs with the <code>Release</code> store in
-<code>create_in_free_slot</code>, so whichever thread MPI calls from sees the
+<p>The <code>Acquire</code> load pairs with the <code>Release</code> exchange in
+<code>claim_slot</code>, so whichever thread MPI calls from sees the
 closure fully built. The protocol leaves no way for the entry to be null; if
 it were, the function aborts rather than follow it. The datatype MPI passed is
 not read: the trampoline discards it with <code>(void)dt</code>, and the
@@ -681,14 +688,18 @@ places where a panic aborts.</p>
 <p>The count is an <code>int</code>: ferrompi makes its operations with the
 classic <code>MPI_Op_create</code>, whose function takes an <code>int</code>
 length. Given a larger count, MPICH narrows it into that <code>int</code>
-rather than split the reduction, so the C layer refuses a user-defined
-operation over more than <code>INT_MAX</code> elements, on every MPI
-version:</p>
+rather than split the reduction, so the C layer’s reduction shims refuse a
+user-defined operation over more than <code>INT_MAX</code> elements, on every
+MPI version, in the function that picks the operation:</p>
 
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>// A user op is a classic MPI_User_function with an int length; MPICH narrows a
-// larger count into it without splitting the reduction, so a user op above
-// INT_MAX elements is refused on every MPI version, never sent to a _c call.
-static int is_user_op(int32_t op) { return op &gt;= FERROMPI_OP_USER_BASE; }</code></pre>
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>// The op of a reduction shim: user_op, the MPI_Op of a live user op, when op is
+// FERROMPI_OP_USER, otherwise the predefined op get_op names.  A user op is a
+// classic MPI_User_function with an int length; MPICH narrows a larger count
+// into it without splitting the reduction, so the shims refuse a user op above
+// INT_MAX elements on every MPI version, never sending it to a _c call.
+static MPI_Op reduction_op(int32_t op, int64_t user_op) {
+    return op == FERROMPI_OP_USER ? op_in(user_op) : get_op(op);
+}</code></pre>
 
 <p>MPI calls the function from inside any MPI call that makes progress on the
 reduction: the reduction itself, the wait or test of a nonblocking one, or
@@ -724,24 +735,25 @@ saw the entry.</p>
     _marker: PhantomData&lt;T&gt;,
 }
 
-/// One live `MPI_Op` slot and its closure; freed when the last holder drops.
-#[derive(Debug)]
+/// One live `MPI_Op` and the slot of its closure; freed when the last holder
+/// drops.
 pub(crate) struct OpRegistration {
     pub(crate) slot: i32,
+    pub(crate) op: i64,
 }
 
-/// Op codes at or above this name the user op in slot `code - USER_OP_CODE_BASE`;
-/// smaller codes are the predefined ops `get_op` switches on. Mirrors
-/// `FERROMPI_OP_USER_BASE` in csrc/ferrompi.h; keep in sync.
-pub(crate) const USER_OP_CODE_BASE: i32 = 64;
-
-impl OpRegistration {
-    pub(crate) fn code(&amp;self) -&gt; i32 {
-        USER_OP_CODE_BASE + self.slot
+impl std::fmt::Debug for OpRegistration {
+    fn fmt(&amp;self, f: &amp;mut std::fmt::Formatter&lt;'_&gt;) -&gt; std::fmt::Result {
+        f.debug_struct("OpRegistration")
+            .field("slot", &amp;self.slot)
+            .finish_non_exhaustive()
     }
 }</code></pre>
 
-<p>A <code>UserOp</code> is its slot, shared through an <code>Arc</code>. A
+<p>A <code>UserOp</code> is its slot and its <code>MPI_Op</code>, shared through
+an <code>Arc</code>. The <code>Debug</code> of the registration is written by
+hand and prints only the slot, because the <code>MPI_Op</code> is a raw handle
+that a derived <code>Debug</code> would print too. A
 blocking or nonblocking reduction borrows it, and that borrow is the
 <code>'a</code> of <code>CollectiveOp&lt;'a, T&gt;</code>.
 <code>iallreduce</code> takes a <code>CollectiveOp&lt;'s, T&gt;</code>, so a
@@ -758,7 +770,7 @@ request:</p>
         op: impl Into&lt;CollectiveOp&lt;'a, T&gt;&gt;,
     ) -&gt; Result&lt;PersistentRequest&lt;T&gt;&gt; {
         let op = op.into();
-        let code = op.code(tag_of::&lt;T&gt;())?;
+        let (code, user_op) = op.code(tag_of::&lt;T&gt;())?;
         check_same_len("recv", send.len(), recv.len())?;
         // …
         Error::check_with_op(ret, "allreduce_init")?;
@@ -772,52 +784,70 @@ request:</p>
 
 <pre data-lang="rust" data-source="src/op.rs"><code>impl Drop for OpRegistration {
     fn drop(&amp;mut self) {
+        use std::io::Write;
+
         let Some(_call) = rt::drop_guard("UserOp") else {
+            // SAFETY: MPI is finalizing or finalized, so the last holder of
+            // this op is gone with no pending operation that could use it,
+            // and none can start. No MPI call is made.
+            unsafe { release_slot(self.slot) };
             return;
         };
         // Drop ordering (ADR-0005 Decision 3):
         //   1. ferrompi_op_free → MPI_Op_free (MPI will not invoke the
         //      trampoline after this returns, because no pending operation
         //      references the op: the last OpRegistration holder is gone).
-        //   2. ferrompi_op_free → ferrompi_op_drop_closure (Rust callback,
-        //      drops the Box).
-        //   3. ferrompi_op_free → free_op_slot (reclaims the C-side slot).
+        //   2. release_slot drops the closure and frees the slot, only after
+        //      step 1 returned success: on failure MPI may still hold the op,
+        //      so the slot and its closure stay.
         //
-        // The slot is valid for the lifetime of this registration; it is freed
-        // exactly once here.
-        let ret = unsafe {
-            // SAFETY: self.slot was allocated by create_in_free_slot and has
-            // not been freed.  Drop is called exactly once.
-            ffi::ferrompi_op_free(self.slot)
-        };
-        // Log but do not panic in Drop.
+        // SAFETY: self.op was created by create_in_free_slot and has not been
+        // freed. Drop is called exactly once.
+        let ret = unsafe { ffi::ferrompi_op_free(self.op) };
         if ret != 0 {
-            eprintln!("ferrompi: freeing a user op: ferrompi_op_free returned error code {ret}");
+            // Log but do not panic in Drop.
+            let _ = writeln!(
+                std::io::stderr(),
+                "ferrompi: freeing a user op: MPI_Op_free returned error code {ret}"
+            );
+            return;
         }
+        // SAFETY: MPI_Op_free returned success, so MPI will not invoke the
+        // trampoline of this slot again, and no other holder of the op is left.
+        unsafe { release_slot(self.slot) };
     }
 }</code></pre>
 
-<p><code>ferrompi_op_free</code>, quoted in
-<a href="10-the-c-shim.html#trampolines">chapter 10</a>, runs the steps in
-that order. The closure is dropped only after <code>MPI_Op_free</code> has
-returned, and by then no pending operation uses the op, since its last holder
-is gone. If <code>MPI_Op_free</code> fails, both the closure and the slot
-stay: MPI may still hold the op, and a slot given back could be claimed for a
-new operation, whose closure the old op’s trampoline would then call.
-Operations still alive when <code>Mpi</code> drops are freed through the same
-function, by a sweep in <code>ferrompi_finalize</code>:</p>
+<p>The drop runs the steps in that order. <code>ferrompi_op_free</code>, quoted
+in <a href="10-the-c-shim.html#trampolines">chapter 10</a>, frees only the
+<code>MPI_Op</code>; the closure is dropped by <code>release_slot</code> only
+after <code>MPI_Op_free</code> has returned, and by then no pending operation
+uses the op, since its last holder is gone. If <code>MPI_Op_free</code> fails,
+both the closure and the slot stay: MPI may still hold the op, and a slot given
+back could be claimed for a new operation, whose closure the old op’s
+trampoline would then call. The drop reports the failure on standard error and
+does not panic.</p>
 
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>    // Free every live user op: frees the MPI op and drops the Rust closure
-    // through the same path as OpRegistration's Drop; a failed MPI_Op_free keeps both.
-    for (int i = 0; i &lt; MAX_OPS; i++) {
-        if (atomic_load_explicit(&amp;op_used[i], memory_order_acquire)) {
-            ferrompi_op_free(i);
-        }
-    }</code></pre>
+<p>The first thing the drop does is ask the guard. Once finalizing has begun the
+guard refuses every MPI call in a drop, so the registration only releases the
+slot and drops the closure: no MPI call is left to make, no pending operation
+can use the op, and none can start. ferrompi’s finalize frees nothing of the sort
+(<a href="10-the-c-shim.html#finalize">chapter 10</a>), so an
+operation still alive when <code>Mpi</code> drops keeps its closure until its
+last holder goes, and that drop makes no MPI call:</p>
+
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_finalize(void) {
+    // The shim frees nothing: an object still alive is left to MPI_Finalize,
+    // and the standard does not require MPI_Finalize to free it
+    // (MPI-4.1 section 11.2.2, "Finalizing MPI").
+    return MPI_Finalize();
+}</code></pre>
 
 <p>When <code>MPI_Finalize</code> is skipped
-(<a href="11-the-safety-model.html#no-lifetimes">chapter 11</a>), the sweep
-does not run, and the closures stay until the process exits. The program below
+(<a href="11-the-safety-model.html#no-lifetimes">chapter 11</a>), the guard
+still refuses MPI calls in a drop, and an operation’s drop ends the same way:
+the closure goes and the <code>MPI_Op</code> stays with MPI until the process
+exits. The program below
 makes an operation, gives it to a persistent reduction, and drops it. The
 request keeps it alive, and holds one of the sixteen slots until it goes:</p>
 
@@ -877,7 +907,7 @@ rank 1: after the request was dropped, one more: true</code></pre>
 <p>Each round adds 1 and 2, the two contributions, by calling
 <code>sum</code> after the <code>UserOp</code> was gone. The seventeenth
 operation is refused with <code>Error::ResourceExhausted</code> before any
-MPI call, because the C layer finds no free slot
+MPI call, because the table in Rust has no free slot
 (<a href="10-the-c-shim.html#table-full">chapter 10</a>).</p>
 
 <p>ADR 0005 weighed other ways to keep a closure. <code>Box::leak</code> would
@@ -893,14 +923,14 @@ and set the limit of sixteen operations alive at once.</p>
 <h2 id="derived-inside">Derived datatypes inside</h2>
 
 <p><a href="04-datatypes-and-reductions.html#derived-datatypes">Chapter 4</a>
-built derived datatypes. A <code>CustomDatatype</code> is an index into the C
-layer’s datatype table, which has 64 slots, and three numbers asked of MPI
-when the type is committed:</p>
+built derived datatypes. A <code>CustomDatatype</code> is the committed
+<code>MPI_Datatype</code> itself, copied into an <code>i64</code>
+(<a href="10-the-c-shim.html#by-value">chapter 10</a>), and three numbers asked
+of MPI when the type is committed:</p>
 
-<pre data-lang="rust" data-source="src/datatype_builder.rs"><code>#[derive(Debug)]
-pub struct CustomDatatype {
-    /// Index into the C-side `datatype_table`.
-    pub(crate) handle: i32,
+<pre data-lang="rust" data-source="src/datatype_builder.rs"><code>pub struct CustomDatatype {
+    /// The committed `MPI_Datatype`, copied into an `i64` by the C layer.
+    pub(crate) handle: i64,
     /// `MPI_Type_get_extent` extent, in bytes, recorded at commit.
     extent: i64,
     /// `MPI_Type_get_true_extent` true lower bound, in bytes, recorded at commit.
@@ -910,7 +940,7 @@ pub struct CustomDatatype {
 }</code></pre>
 
 <p>Each constructor calls a C function that builds the type, commits it, and
-stores it in a free slot. <code>create_struct</code> translates each field’s
+returns it by value. <code>create_struct</code> translates each field’s
 tag with the same <code>get_datatype</code> as every other call, so a field is
 always a primitive type:</p>
 
@@ -918,7 +948,7 @@ always a primitive type:</p>
                                 const int32_t* blocklengths,
                                 const int64_t* displacements,
                                 const int32_t* basetype_tags,
-                                int32_t* newtype_handle) {
+                                int64_t* newtype) {
     /* Reject an empty field list before the stack arrays are filled. */
     if (count &lt;= 0) return MPI_ERR_ARG;
     MPI_Aint stack_disp[32];
@@ -947,21 +977,16 @@ always a primitive type:</p>
         MPI_Type_free(&amp;new_t);
         return ret;
     }
-    *newtype_handle = alloc_datatype(new_t);
-    if (*newtype_handle &lt; 0) {
-        MPI_Type_free(&amp;new_t);
-        return FERROMPI_ERR_DATATYPES_FULL;
-    }
+    *newtype = datatype_to_i64(new_t);
     return MPI_SUCCESS;
 }</code></pre>
 
-<p>Up to 32 fields go in arrays on the stack, more in arrays it allocates. If
-the table is full, the committed type is freed, and the call returns
-<code>FERROMPI_ERR_DATATYPES_FULL</code>, which Rust reports as
-<code>Error::ResourceExhausted</code>. Then <code>from_committed</code> asks
-MPI for the bounds:</p>
+<p>Up to 32 fields go in arrays on the stack, more in arrays it allocates. The
+datatype is written to <code>newtype</code> only when it has been built and
+committed; a type that fails to commit is freed first. Then
+<code>from_committed</code> asks MPI for the bounds:</p>
 
-<pre data-lang="rust" data-source="src/datatype_builder.rs"><code>    fn from_committed(handle: i32) -&gt; Result&lt;Self&gt; {
+<pre data-lang="rust" data-source="src/datatype_builder.rs"><code>    fn from_committed(handle: i64) -&gt; Result&lt;Self&gt; {
         let mut dt = CustomDatatype {
             handle,
             extent: 0,
@@ -982,10 +1007,9 @@ MPI for the bounds:</p>
         Ok(dt)
     }</code></pre>
 
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_type_get_extents(int32_t type_handle, int64_t* extent,
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_type_get_extents(int64_t type, int64_t* extent,
                               int64_t* true_lb, int64_t* true_extent) {
-    MPI_Datatype dt = get_datatype_committed(type_handle);
-    if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
+    MPI_Datatype dt = datatype_from_i64(type);
     MPI_Aint lb, ext;
     int ret = MPI_Type_get_extent(dt, &amp;lb, &amp;ext);
     if (ret != MPI_SUCCESS) return ret;
@@ -1230,23 +1254,18 @@ field would break the promise: a byte that arrives as 2 is not a
 <code>bool</code>.</p>
 
 <p>A <code>CustomDatatype</code> has no <code>Clone</code>, since two values
-would free one slot twice. Its drop frees the type through the lifecycle
-guard, and the C function clears the slot even when
-<code>MPI_Type_free</code> fails:</p>
+would free one datatype twice. Its drop frees the type once, through the
+lifecycle guard, and the C function hands the handle to
+<code>MPI_Type_free</code>:</p>
 
-<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_type_free(int32_t type_handle) {
-    if (type_handle &lt; 0 || type_handle &gt;= MAX_DATATYPES) return MPI_ERR_ARG;
-    if (!atomic_load_explicit(&amp;datatype_used[type_handle],
-                              memory_order_acquire)) return MPI_SUCCESS;  /* already freed */
-    int ret = MPI_Type_free(&amp;datatype_table[type_handle]);
-    free_datatype_slot(type_handle);  /* clears slot regardless of MPI_Type_free outcome */
-    return ret;
+<pre data-lang="c" data-source="csrc/ferrompi.c"><code>int ferrompi_type_free(int64_t type) {
+    MPI_Datatype dt = datatype_from_i64(type);
+    return MPI_Type_free(&amp;dt);
 }</code></pre>
 
-<p>An operation’s free does the opposite, and the difference is the callback.
-MPI never calls into Rust through a datatype, so a datatype slot given back
-too early cannot lead MPI to Rust state that is gone. An operation’s slot
-can.</p>
+<p>An operation’s free is more careful, and the difference is the callback.
+MPI never calls into Rust through a datatype, so a datatype freed too early
+cannot lead MPI to Rust state that is gone. An operation’s slot can.</p>
 
 <h2 id="exercises">Exercises</h2>
 
@@ -1263,8 +1282,8 @@ can.</p>
   why?</li>
   <li>In the slots program, replace <code>drop(request)</code> with
   <code>std::mem::forget(request)</code>. What does the last line print?
-  Which code frees the first operation’s <code>MPI_Op</code> then, and
-  when?</li>
+  Does any ferrompi code free the first operation’s <code>MPI_Op</code>
+  then, and when?</li>
   <li>Write a <code>UserOp&lt;f64&gt;</code> whose closure panics when an
   element of <code>a</code> is negative, and reduce <code>[-1.0]</code> on
   rank 1 and <code>[1.0]</code> on rank 0 with it. What does standard error
@@ -1275,9 +1294,9 @@ can.</p>
   <code>#[repr(C, packed)]</code>, with and without <code>resized</code>.
   What is <code>size_of::&lt;Sample&gt;()</code> then, and what does each
   version print?</li>
-  <li>Read <code>ferrompi_op_free</code> and <code>ferrompi_type_free</code>
-  in <code>csrc/ferrompi.c</code>. For each, write down what stays in the
-  table when MPI’s free fails, and why.</li>
+  <li>Read <code>ferrompi_type_free</code> in <code>csrc/ferrompi.c</code>
+  and the drop of <code>OpRegistration</code> in <code>src/op.rs</code>. For
+  each, write down what is kept when MPI’s free fails, and why.</li>
 </ol>
 
 <h2 id="summary">Summary</h2>
@@ -1307,7 +1326,9 @@ can.</p>
   <li>An operation is freed when its last holder drops, the
   <code>UserOp</code> or a persistent request made with it:
   <code>MPI_Op_free</code> first, then the closure, then the slot. A failed
-  <code>MPI_Op_free</code> keeps both the closure and the slot.</li>
+  <code>MPI_Op_free</code> keeps both the closure and the slot. ferrompi’s finalize
+  frees none of them, and the drop of an operation that outlives <code>Mpi</code>
+  makes no MPI call.</li>
   <li>A <code>_custom</code> call checks that the datatype’s extent equals
   <code>size_of::&lt;T&gt;()</code> and that its data lies within one
   <code>T</code>, and requires <code>T: PlainData</code>, so MPI writes only

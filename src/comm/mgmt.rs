@@ -64,8 +64,7 @@ impl Communicator {
     ///
     /// # Errors
     ///
-    /// Returns an error if the underlying `MPI_Comm_group` call fails or if
-    /// the C-side group table is full.
+    /// Returns an error if the underlying `MPI_Comm_group` call fails.
     ///
     /// # Example
     ///
@@ -78,7 +77,7 @@ impl Communicator {
     /// assert_eq!(g.size().unwrap(), world.size());
     /// ```
     pub fn group(&self) -> Result<Group> {
-        let mut group_handle: i32 = 0;
+        let mut group_handle: i64 = ffi::NULL_HANDLE;
         // SAFETY: self.handle is owned by this Communicator; group_handle is an exclusive output.
         let ret = unsafe { ffi::ferrompi_comm_group(self.handle, &mut group_handle) };
         Error::check_with_op(ret, "comm_group")?;
@@ -89,22 +88,12 @@ impl Communicator {
 
     /// Duplicate this communicator.
     pub fn duplicate(&self) -> Result<Self> {
-        let mut new_handle: i32 = 0;
-        // SAFETY: self.handle is owned by this Communicator; new_handle is an exclusive output.
-        let ret = unsafe { ffi::ferrompi_comm_dup(self.handle, &mut new_handle) };
+        let mut new_comm = ffi::FerrompiComm::default();
+        // SAFETY: self.handle is owned by this Communicator; new_comm is an exclusive output.
+        let ret = unsafe { ffi::ferrompi_comm_dup(self.handle, &mut new_comm) };
         Error::check_with_op(ret, "comm_dup")?;
-        Self::from_handle(new_handle)
-    }
-
-    /// Convert a communicator-handle result into `Option<Self>`, treating a
-    /// negative handle as `MPI_COMM_NULL` (used by split, split_type, create,
-    /// create_group and `Mpi::create_from_group`).
-    pub(crate) fn from_optional_handle(new_handle: i32) -> Result<Option<Self>> {
-        if new_handle < 0 {
-            Ok(None)
-        } else {
-            Self::from_handle(new_handle).map(Some)
-        }
+        Self::from_info(new_comm)
+            .ok_or_else(|| Error::Internal("comm_dup returned null communicator".into()))
     }
 
     /// Split this communicator into sub-communicators based on color and key.
@@ -147,11 +136,12 @@ impl Communicator {
                 })
             }
         };
-        let mut new_handle: i32 = 0;
-        // SAFETY: self.handle is owned by this Communicator; remaining arguments are scalars.
-        let ret = unsafe { ffi::ferrompi_comm_split(self.handle, color, key, &mut new_handle) };
+        let mut new_comm = ffi::FerrompiComm::default();
+        // SAFETY: self.handle is owned by this Communicator; new_comm is an exclusive output
+        // and the remaining arguments are scalars.
+        let ret = unsafe { ffi::ferrompi_comm_split(self.handle, color, key, &mut new_comm) };
         Error::check_with_op(ret, "comm_split")?;
-        Self::from_optional_handle(new_handle)
+        Ok(Self::from_info(new_comm))
     }
 
     /// Split this communicator by type.
@@ -174,13 +164,14 @@ impl Communicator {
     /// }
     /// ```
     pub fn split_type(&self, split_type: SplitType, key: i32) -> Result<Option<Communicator>> {
-        let mut new_handle: i32 = 0;
-        // SAFETY: self.handle is owned by this Communicator; remaining arguments are scalars.
+        let mut new_comm = ffi::FerrompiComm::default();
+        // SAFETY: self.handle is owned by this Communicator; new_comm is an exclusive output
+        // and the remaining arguments are scalars.
         let ret = unsafe {
-            ffi::ferrompi_comm_split_type(self.handle, split_type as i32, key, &mut new_handle)
+            ffi::ferrompi_comm_split_type(self.handle, split_type as i32, key, &mut new_comm)
         };
         Error::check_with_op(ret, "comm_split_type")?;
-        Self::from_optional_handle(new_handle)
+        Ok(Self::from_info(new_comm))
     }
 
     /// Create a communicator containing only processes that share memory.
@@ -232,9 +223,7 @@ impl Communicator {
     /// such a group, whether it is a member of it or not. The check is local
     /// and precedes the creating call, as described under "Argument
     /// validation" on [`Communicator`]: ranks that already entered the
-    /// collective are not told and may block. Returns
-    /// [`Error::ResourceExhausted`](crate::Error::ResourceExhausted) if the
-    /// communicator table is full.
+    /// collective are not told and may block.
     ///
     /// # Example
     ///
@@ -250,12 +239,12 @@ impl Communicator {
     /// }
     /// ```
     pub fn create(&self, group: &Group) -> Result<Option<Communicator>> {
-        let mut new_handle: i32 = -1;
+        let mut new_comm = ffi::FerrompiComm::default();
         // SAFETY: self.handle is owned by this Communicator; group.handle is owned by the Group
-        // argument and remains valid for the duration of this call.
-        let ret = unsafe { ffi::ferrompi_comm_create(self.handle, group.handle, &mut new_handle) };
+        // argument and remains valid for the duration of this call; new_comm is an exclusive output.
+        let ret = unsafe { ffi::ferrompi_comm_create(self.handle, group.handle, &mut new_comm) };
         Error::check_with_op(ret, "comm_create")?;
-        Self::from_optional_handle(new_handle)
+        Ok(Self::from_info(new_comm))
     }
 
     /// Create a sub-communicator from a group, collectively over the members
@@ -286,9 +275,7 @@ impl Communicator {
     /// `group` has a member that is not in `self`, to a member of `group` and
     /// to any other caller alike; [`Error::Mpi`] with class
     /// [`MpiErrorClass::Tag`](crate::MpiErrorClass::Tag) if `tag` is negative
-    /// or above the library's tag limit; or
-    /// [`Error::ResourceExhausted`](crate::Error::ResourceExhausted) if the
-    /// communicator table is full.
+    /// or above the library's tag limit.
     ///
     /// # Example
     ///
@@ -305,14 +292,14 @@ impl Communicator {
     /// }
     /// ```
     pub fn create_group(&self, group: &Group, tag: i32) -> Result<Option<Communicator>> {
-        let mut new_handle: i32 = -1;
+        let mut new_comm = ffi::FerrompiComm::default();
         // SAFETY: self.handle is owned by this Communicator; group.handle is owned by the Group
-        // argument and remains valid for the duration of this call.
+        // argument and remains valid for the duration of this call; new_comm is an exclusive output.
         let ret = unsafe {
-            ffi::ferrompi_comm_create_group(self.handle, group.handle, tag, &mut new_handle)
+            ffi::ferrompi_comm_create_group(self.handle, group.handle, tag, &mut new_comm)
         };
         Error::check_with_op(ret, "comm_create_group")?;
-        Self::from_optional_handle(new_handle)
+        Ok(Self::from_info(new_comm))
     }
 
     /// Abort MPI execution across all processes in this communicator.

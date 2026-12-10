@@ -72,7 +72,7 @@ jobs:
           done
 
       - name: Verify package
-        run: cargo package --locked
+        run: cargo package --locked --all-features
 
       - name: Dry-run publish
         run: cargo publish --dry-run --locked
@@ -97,15 +97,13 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Setup MPICH
-        uses: ./.github/actions/setup-mpich
-
       - name: Authenticate with crates.io
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish to crates.io
-        run: cargo publish --locked
+        # This job holds id-token: write, so no build script runs here; verify-and-test verified the package.
+        run: cargo publish --no-verify --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 

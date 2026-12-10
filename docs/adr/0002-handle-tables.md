@@ -1,5 +1,7 @@
 # ADR-0002: Handle-Table Concurrency Strategy (Request Table)
 
+> **Superseded 2026-12-09 by ADR-0009** (`docs/adr/0009-by-value-handles.md`): 0.8.0 holds every MPI handle by value and keeps no handle table. See [Amendments](#amendments).
+
 ## Context
 
 ferrompi's C wrapper layer in `csrc/ferrompi.c` maintains four fixed-size static
@@ -436,6 +438,10 @@ memcheck, which finds memory errors, not data races.
 
 0.7.0 removed the info table. The wrapper now includes `<pthread.h>` for one mutex, `group_mutex`, held around the MPI group calls that can write a shared group object; it is taken only when MPI granted `MPI_THREAD_SERIALIZED` or `MPI_THREAD_MULTIPLE`. The request table's lock-free design stands: no request path takes the mutex.
 
+### 2026-12-09 — Superseded by ADR-0009
+
+0.8.0 removed every handle table: a handle now crosses the FFI by value and the C layer keeps no table. The atomic slot claim survives only in the Rust user-op registry (`REGISTRY` in `src/op.rs`). ADR-0009 (`docs/adr/0009-by-value-handles.md`) records the design.
+
 ## Status
 
-Accepted — 2026-04-24; amended 2026-06-18, 2026-09-24 and 2026-10-29.
+Accepted — 2026-04-24; amended 2026-06-18, 2026-09-24 and 2026-10-29; superseded by ADR-0009 on 2026-12-09.

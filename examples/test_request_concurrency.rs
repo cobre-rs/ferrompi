@@ -1,20 +1,20 @@
-//! Integration test for request-table concurrency under MPI_THREAD_MULTIPLE.
+//! Integration test for concurrent nonblocking requests under MPI_THREAD_MULTIPLE.
 //!
 //! Spawns 4 std::thread workers per MPI rank; each thread runs 100 iterations
-//! of isend + irecv + wait, exercising concurrent alloc_request / free_request
-//! calls against the C11-atomic request table implemented in csrc/ferrompi.c.
+//! of isend + irecv + wait, posting and completing requests concurrently.
+//! Each request is a value held by its own worker, in that worker's scope, so
+//! the threads share no request state.
 //!
 //! With 2 MPI ranks and 4 threads each, this generates 400 concurrent
-//! alloc_request calls per rank, which is sufficient to race without
-//! the C11 CAS fix and to confirm no slot is double-claimed with it.
+//! isend + irecv pairs per rank and confirms that every one completes.
 //!
-//! Run with: mpiexec -n 2 ./target/debug/examples/test_request_table_concurrency
+//! Run with: mpiexec -n 2 ./target/debug/examples/test_request_concurrency
 //!
 //! Optional TSan run (not CI-gated: libmpi internals trigger false positives):
 //!   RUSTFLAGS="-Zsanitizer=thread" CFLAGS="-fsanitize=thread" \
 //!   cargo +nightly build --target x86_64-unknown-linux-gnu --examples && \
 //!   mpiexec -n 2 \
-//!     ./target/x86_64-unknown-linux-gnu/debug/examples/test_request_table_concurrency
+//!     ./target/x86_64-unknown-linux-gnu/debug/examples/test_request_concurrency
 //! Expected result: no TSan diagnostics from ferrompi C code; any reports
 //! from libmpi internals (allreduce, progress engine) are known benign.
 // mpi-test: np=2
@@ -50,7 +50,7 @@ fn main() {
 
     assert!(
         size >= 2,
-        "test_request_table_concurrency requires at least 2 MPI ranks, got {size}"
+        "test_request_concurrency requires at least 2 MPI ranks, got {size}"
     );
 
     // partner: rank 0 communicates with rank 1; all other pairs mirror this pattern.
@@ -140,6 +140,6 @@ fn main() {
     common::check(
         &world,
         !any_error.load(Ordering::Acquire),
-        "test_request_table_concurrency",
+        "test_request_concurrency",
     );
 }

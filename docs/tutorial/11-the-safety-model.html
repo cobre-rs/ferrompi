@@ -384,15 +384,19 @@ exchange</a> does.</p>
 <pre data-lang="rust" data-source="src/scope.rs"><code>pub(crate) struct Registry {
     /// Written by `register` and read only for a set bit of `used`.
     inline: [Cell&lt;MaybeUninit&lt;i64&gt;&gt;; INLINE],
+    /// Written by `recv_request`, read only for a set bit of `used` whose
+    /// request is a receive.
+    recv_type: [Cell&lt;MaybeUninit&lt;i64&gt;&gt;; INLINE],
     /// Bit `i` set: `inline[i]` is live.
     used: Cell&lt;u64&gt;,
-    /// `-1` marks a free entry.
-    spill: RefCell&lt;Vec&lt;i64&gt;&gt;,
+    /// Handle and receive datatype; the null handle marks a free entry.
+    spill: RefCell&lt;Vec&lt;(i64, i64)&gt;&gt;,
 }</code></pre>
 
 <p>It keeps up to 64 handles inline, one bit of <code>used</code> per slot,
-and spills to a <code>Vec</code> past that, so a scope with few requests
-allocates nothing. Registering a handle takes the lowest free bit:</p>
+and beside each the datatype of a receive, which the completion call needs. It
+spills to a <code>Vec</code> past that, so a scope with few requests allocates
+nothing. Registering a handle takes the lowest free bit:</p>
 
 <pre data-lang="rust" data-source="src/scope.rs"><code>    fn register(&amp;self, handle: i64) -&gt; u32 {
         let used = self.used.get();
@@ -403,13 +407,16 @@ allocates nothing. Registering a handle takes the lowest free bit:</p>
             return slot;
         }
         let mut spill = self.spill.borrow_mut();
-        let index = match spill.iter().position(|&amp;entry| entry == -1) {
+        let index = match spill
+            .iter()
+            .position(|&amp;(entry, _)| entry == ffi::NULL_HANDLE)
+        {
             Some(index) =&gt; {
-                spill[index] = handle;
+                spill[index] = (handle, ffi::NULL_HANDLE);
                 index
             }
             None =&gt; {
-                spill.push(handle);
+                spill.push((handle, ffi::NULL_HANDLE));
                 spill.len() - 1
             }
         };
@@ -602,6 +609,9 @@ instead:</p>
 
 <pre data-lang="rust" data-source="src/persistent.rs"><code>pub struct PersistentRequest&lt;T&gt; {
     handle: i64,
+    /// The datatype of a `recv_init` request's receive, the null handle for
+    /// every other request.
+    recv_type: i64,
     token: Option&lt;rt::HandleToken&gt;,
     send: Vec&lt;T&gt;,
     buffer: Vec&lt;T&gt;,
@@ -835,7 +845,7 @@ after <code>Mpi</code> is gone, so every call checks at run time, in the guard
 guard reads one state per process:</p>
 
 <figure>
-  <div class="canvas"><svg viewBox="0 0 900 236" role="img" aria-label="The lifecycle state that every guarded call reads. Uninit, before init. Initializing, while Mpi::init_thread runs, when only that thread may call MPI. Active at the granted level, when calls are admitted by the thread level. Finalizing, from the start of Mpi’s drop, when new calls are refused and only calls that complete a pending request or close an open epoch are admitted. Finalized, once MPI_Finalize is about to run, when every call is refused. From Finalizing, if a scope is open on the dropping thread, a persistent request is active, a matched message is unreceived or a window is alive, MPI_Finalize is skipped with a warning on standard error and the state stays Finalizing for the rest of the process." style="min-width: 46rem">
+  <div class="canvas"><svg viewBox="0 0 900 236" role="img" aria-label="The lifecycle state that every guarded call reads. Uninit, before init. Initializing, while Mpi::init_thread runs, when only that thread may call MPI. InitFailed, reached from Initializing when MPI_Init_thread fails, when every call is refused as in Uninit and a second init returns Error::InvalidState. Active at the granted level, when calls are admitted by the thread level. Finalizing, from the start of Mpi’s drop, when new calls are refused and only calls that complete a pending request or close an open epoch are admitted. Finalized, once MPI_Finalize is about to run, when every call is refused. From Finalizing, if a scope is open on the dropping thread, a persistent request is active, a matched message is unreceived or a window is alive, MPI_Finalize is skipped with a warning on standard error and the state stays Finalizing for the rest of the process." style="min-width: 46rem">
   <defs>
     <marker id="life-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M0 0L10 5L0 10z" class="f-accent"/>
@@ -850,6 +860,11 @@ guard reads one state per process:</p>
   <rect x="204" y="70" width="132" height="40" rx="4" class="f-code s-muted" stroke-width="1.5"/>
   <text x="270" y="94" text-anchor="middle" class="t-mono">Initializing</text>
   <text x="270" y="132" text-anchor="middle" class="t-small f-muted">init thread only</text>
+  <line x1="326" y1="114" x2="326" y2="164" class="s-accent" stroke-width="1.5" marker-end="url(#life-arrow)"/>
+  <text x="334" y="146" text-anchor="start" class="t-small">init fails</text>
+  <rect x="204" y="168" width="132" height="40" rx="4" class="f-code s-muted" stroke-width="1.5"/>
+  <text x="270" y="192" text-anchor="middle" class="t-mono">InitFailed</text>
+  <text x="270" y="226" text-anchor="middle" class="t-small f-muted">every call refused</text>
   <line x1="340" y1="90" x2="378" y2="90" class="s-accent" stroke-width="1.5" marker-end="url(#life-arrow)"/>
   <text x="359" y="46" text-anchor="middle" class="t-small">init</text>
   <text x="359" y="60" text-anchor="middle" class="t-small">returns</text>
@@ -878,7 +893,9 @@ guard reads one state per process:</p>
   <figcaption>The states in <code>src/rt.rs</code>. Every guarded call reads
   the state. <code>Mpi</code>’s drop moves it from <code>Active</code> to
   <code>Finalizing</code>, and on to <code>Finalized</code> only when nothing
-  that makes <code>MPI_Finalize</code> unsafe is left.</figcaption>
+  that makes <code>MPI_Finalize</code> unsafe is left. A failed
+  <code>MPI_Init_thread</code> moves it from <code>Initializing</code> to
+  <code>InitFailed</code>, which nothing leaves.</figcaption>
 </figure>
 
 <div class="table-scroll">
@@ -887,6 +904,7 @@ guard reads one state per process:</p>
   <tbody>
     <tr><td><code>Uninit</code></td><td>refused: “MPI is not initialized”</td><td>refused</td><td>no handle exists yet</td></tr>
     <tr><td><code>Initializing</code></td><td>refused on every thread but the one running init</td><td>the same</td><td>no handle exists yet</td></tr>
+    <tr><td><code>InitFailed</code></td><td>refused as in <code>Uninit</code>; a second init returns <code>Error::InvalidState</code></td><td>refused</td><td>no handle exists</td></tr>
     <tr><td><code>Active(level)</code></td><td>at <code>Single</code> and <code>Funneled</code>, only on the init thread; at <code>Serialized</code> and <code>Multiple</code>, on any thread, counted in flight</td><td>the same</td><td>below <code>Serialized</code>, abort on a wrong thread; at or above it, counted</td></tr>
     <tr><td><code>Finalizing</code></td><td>refused: <code>Error::Finalized</code></td><td>admitted, so what is pending can end</td><td>no MPI call</td></tr>
     <tr><td><code>Finalized</code></td><td>refused</td><td>refused</td><td>no MPI call</td></tr>
@@ -901,7 +919,8 @@ the middle of a call, or inside a scope with requests pending: it refuses
 anything new, admits the calls that finish what is pending, and waits for
 them. The externs the guard leaves out are those with nothing to check: the
 init call itself, the lifecycle and version queries, the error-message lookup,
-the op-table bookkeeping that makes no MPI call, and the calls made only from a
+the call that creates a user operation’s <code>MPI_Op</code>, which runs under a
+token its caller already holds, and the calls made only from a
 drop, which have a guard of their own because a drop cannot return an
 error:</p>
 
@@ -922,12 +941,17 @@ error:</p>
 }</code></pre>
 
 <p>Once finalizing has begun it returns <code>None</code> and the drop makes
-no MPI call; the C layer’s finalize has freed, or will free, what is left in
-its tables (<a href="10-the-c-shim.html#finalize">chapter 10</a>). Below
+no MPI call. ferrompi’s finalize frees nothing that is left, though
+<code>MPI_Finalize</code> may free it
+(<a href="10-the-c-shim.html#finalize">chapter 10</a>). A user operation’s drop,
+later, only gives back its slot and drops its closure. Below
 <code>Serialized</code> a drop on the wrong thread can neither call MPI nor
 return an error, so it aborts with
 <code>ferrompi: Communicator dropped on thread …</code>, naming the type and
-the thread. <code>examples/test_drop_wrong_thread.rs</code> checks it.</p>
+the thread. <code>examples/test_drop_wrong_thread.rs</code> checks it. The
+world communicator is the exception: its drop makes no MPI call, so it is
+allowed on any thread, and <code>examples/test_thread_funneled.rs</code> drops
+one on a worker thread.</p>
 
 <h3 id="tokens">What Mpi’s drop waits for</h3>
 
@@ -999,8 +1023,9 @@ finalize. Then
 </div>
 
 <p>Those are all the cases in which <code>MPI_Finalize</code> is skipped. A
-communicator, group or datatype still alive is not one of them: the C layer’s
-finalize frees it, and its own drop later makes no MPI call. Each skip writes
+communicator, a group, a datatype or a user operation still alive is not one of
+them: finalize leaves it, and its own drop makes no MPI call. Each skip
+writes
 one line, in a single write so that lines from several ranks cannot
 interleave, and the state stays <code>Finalizing</code> until the process
 exits. Together these give the run-time half of the model: a handle that
@@ -1019,12 +1044,13 @@ The <code>unsafe impl</code> on <code>Communicator</code> carries the
 argument:</p>
 
 <pre data-lang="rust" data-source="src/comm/mod.rs"><code>pub struct Communicator {
-    pub(crate) handle: i32,
+    pub(crate) handle: i64,
     pub(crate) rank: i32,
     pub(crate) size: i32,
 }
 
-// SAFETY: Communicator handles are integer indices into a C-side table.
+// SAFETY: A Communicator holds its MPI_Comm by value, widened to an i64, and
+// the rank and size read when it was made.
 // Every MPI call goes through the lifecycle guard (`rt::enter`): below
 // `ThreadLevel::Serialized` (Single or Funneled), it rejects a call from any
 // thread other than the one that called `Mpi::init`/`init_thread`, with
@@ -1033,20 +1059,15 @@ argument:</p>
 // process on a wrong-thread drop below `Serialized`. At `Serialized`, the
 // caller must serialize its own calls (debug builds detect two overlapping
 // calls). At `Multiple`, calls from any thread may run concurrently.
-//
-// The C layer's handle tables claim slots lock-free: five with a C11
-// atomic compare-exchange, the request table with an atomic bitmap
-// (`fetch_or`), so there are no data races under MPI_THREAD_MULTIPLE.
-// See docs/adr/0002-handle-tables.md for the full rationale and design.
 unsafe impl Send for Communicator {}
 // SAFETY: &amp;Communicator exposes only reads of immutable fields and FFI calls
 // gated by the same lifecycle guard described above, so its thread safety
 // follows the requested `ThreadLevel` the same way.
 unsafe impl Sync for Communicator {}</code></pre>
 
-<p>The fields are three <code>i32</code>, so the compiler would derive both
-traits anyway. The <code>unsafe impl</code> is there to state the argument,
-which rests on the guard and on the C tables, not on the fields.
+<p>The fields are an <code>i64</code> and two <code>i32</code>, so the compiler
+would derive both traits anyway. The <code>unsafe impl</code> is there to state
+the argument, which rests on the guard, not on the fields.
 <code>Group</code> and <code>CustomDatatype</code> carry the same pair.
 <code>Mpi</code> is the exception:</p>
 

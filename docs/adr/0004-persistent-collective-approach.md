@@ -1,6 +1,6 @@
 # ADR-0004: PersistentRequest Lifecycle and Buffer-Lifetime Invariants
 
-**Status:** Accepted — 2026-05-17; amended 2026-09-24; buffer-safety model superseded by ADR-0007 (`docs/adr/0007-buffer-safety-and-handle-lifetimes.md`, 2026-10-29)
+**Status:** Accepted — 2026-05-17; amended 2026-09-24 and 2026-12-09; buffer-safety model superseded by ADR-0007 (`docs/adr/0007-buffer-safety-and-handle-lifetimes.md`, 2026-10-29)
 **Date:** 2026-05-17
 **Deciders:** Rogerio Alves
 
@@ -146,6 +146,8 @@ Every `*_init` constructor allocates a request slot, stores the `MPI_Request` in
 The buffer pointer captured by MPI lives in the C side of the `request_table`; Rust
 holds only the opaque integer index.
 
+> **Amended 2026-12-09 — Persistent requests by value and finalize in 0.8.0.** See [Amendments](#amendments).
+
 `start()` checks `self.active`, returns `Err(Error::Internal(...))` if already active,
 then calls `ferrompi_start(self.handle)` and sets `self.active = true`. `wait()` calls
 `ferrompi_wait(self.handle)` and sets `self.active = false`. `Drop` checks `self.active`
@@ -169,6 +171,8 @@ the request.
   same unparameterized type, keeping the API surface uniform.
 - The handle-indirection design reuses the existing `request_table` infrastructure
   established in ADR-0002 and already exercised by the nonblocking collective layer.
+
+> **Amended 2026-12-09 — Persistent requests by value and finalize in 0.8.0.** See [Amendments](#amendments).
 
 **Cons:**
 
@@ -285,6 +289,8 @@ a generic lifetime parameter into the return type would require updating all cal
 across the codebase and would complicate the handle-table design that already exists for
 nonblocking requests.
 
+> **Amended 2026-12-09 — Persistent requests by value and finalize in 0.8.0.** See [Amendments](#amendments).
+
 ---
 
 ## Decision
@@ -378,12 +384,16 @@ two-step sequence ensures that:
 2. The `MPI_Request` slot in the C-side `request_table` is always returned by
    `MPI_Request_free` before the slot is freed, preventing a slot leak.
 
+> **Amended 2026-12-09 — Persistent requests by value and finalize in 0.8.0.** See [Amendments](#amendments).
+
 The `ferrompi_wait` call in `Drop` ignores its return value (errors during drop are
 not propagatable). This is an accepted trade-off: if `MPI_Wait` fails inside `Drop`, the
 `MPI_Request_free` still runs, ensuring the slot is released. The failure is effectively
 swallowed, which is consistent with Rust's convention that `Drop` must not panic.
 
 > **Amended 2026-09-24 — Drop after finalize and on another thread.** See [Amendments](#amendments).
+
+> **Amended 2026-12-09 — Persistent requests by value and finalize in 0.8.0.** See [Amendments](#amendments).
 
 ### Drop behavior for nonblocking `Request`
 
@@ -406,6 +416,8 @@ The rationale for blocking over alternatives:
   ignoring the cancel request. A cancel-then-wait sequence would not reliably prevent the
   peer from receiving unexpected data, and the error path handling becomes more complex
   (see `src/request.rs` for the cancel comment).
+
+> **Amended 2026-12-09 — Persistent requests by value and finalize in 0.8.0.** See [Amendments](#amendments).
 
 The future evolution path: a `MPI_Cancel`-then-`MPI_Wait`-with-timeout approach is being
 considered to make `Drop` non-blocking on error paths. This is out of scope for v0.4.1
@@ -523,6 +535,8 @@ ADR is superseded in 0.7.0 by a new ADR on buffer ownership.
   since it can neither call MPI there nor return an error.
 - The cancel-with-timeout change considered for 0.5 was not made: `Drop` still waits.
 
+> **Amended 2026-12-09 — Persistent requests by value and finalize in 0.8.0.** See [Amendments](#amendments).
+
 ### 2026-09-24 — Constructor set and MPI version gates
 
 - There are ten persistent collective constructors; the persistent barrier constructor
@@ -556,11 +570,21 @@ ADR-0007 records. The `*_init` / `start` /
 
 `Communicator::barrier_init` was added in 0.7.0.
 
+### 2026-12-09 — Persistent requests by value and finalize in 0.8.0
+
+ADR-0009 (`docs/adr/0009-by-value-handles.md`) records the by-value handle design. The `*_init` / `start` / `wait` design of this ADR stands.
+
+- A `PersistentRequest` holds its `MPI_Request` by value, as the 64-bit handle the `*_init` constructor receives from the C layer, with `-1` as the null value. The C layer has no `request_table` and no request slot. After every wait and test it writes the handle back, so a request that MPI nulled or freed holds `-1`, and `Drop` frees nothing for it.
+- Finalize frees nothing. `ferrompi_finalize` is `MPI_Finalize` and nothing else. An inactive persistent request alive when `Mpi` drops is left to `MPI_Finalize`. An active one, through its token, still makes `Mpi` skip `MPI_Finalize`.
+- The table-capacity argument for blocking in `Request`'s drop no longer applies: a skipped wait leaves no slot occupied and exhausts no table, because there is none.
+
+Correction of the 2026-09-24 amendment "Drop after finalize and on another thread": its bullet "Before `MPI_Finalize`, `Mpi`'s drop frees every inactive persistent request" is false from 0.8.0. `Mpi`'s drop frees no persistent request.
+
 ---
 
 ## Status
 
-Accepted — 2026-05-17; amended 2026-09-24, 2026-09-29, 2026-09-30, 2026-10-29. The implementation lives in `src/persistent.rs` (the `PersistentRequest`
+Accepted — 2026-05-17; amended 2026-09-24, 2026-09-29, 2026-09-30, 2026-10-29, 2026-12-09. The implementation lives in `src/persistent.rs` (the `PersistentRequest`
 type and its `Drop` impl) and `src/comm/persistent.rs` (the persistent collective `*_init` methods on `Communicator`;
 the persistent point-to-point constructors are in `src/comm/p2p.rs` and the persistent v-collective ones in
 `src/comm/v_collective.rs`).

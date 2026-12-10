@@ -72,7 +72,7 @@ impl StructField {
     }
 }
 
-/// A committed derived MPI datatype backed by the C-side `datatype_table`.
+/// A committed derived MPI datatype.
 ///
 /// `CustomDatatype` wraps an `MPI_Datatype` that has been created and committed
 /// via one of the constructor methods. The underlying MPI handle is freed
@@ -102,19 +102,34 @@ impl StructField {
 /// # No `Clone`
 ///
 /// Cloning is intentionally not supported: each `CustomDatatype` owns its
-/// handle slot, and cloning would risk a double-free when both copies are
-/// dropped. If you need to share a datatype, keep a single owned instance and
-/// pass it by reference.
+/// committed datatype, and cloning would risk a double-free when both copies
+/// are dropped. If you need to share a datatype, keep a single owned instance
+/// and pass it by reference.
+///
+/// ```compile_fail,E0599
+/// # fn f(datatype: ferrompi::CustomDatatype) {
+/// let _copy = datatype.clone();
+/// # }
+/// ```
+///
+/// A dropped datatype cannot be used again:
+///
+/// ```compile_fail,E0382
+/// # fn f(datatype: ferrompi::CustomDatatype) -> ferrompi::Result<()> {
+/// drop(datatype);
+/// let _resized = datatype.resized(0, 16)?;
+/// # Ok(())
+/// # }
+/// ```
 ///
 /// # Thread Safety
 ///
-/// `CustomDatatype` is `Send + Sync` — the handle is an integer index into a
-/// C-side table that is not mutated concurrently (the same threading contract
-/// as [`Communicator`](crate::Communicator)).
-#[derive(Debug)]
+/// `CustomDatatype` is `Send + Sync` — the handle is a value that is never
+/// mutated after construction (the same threading contract as
+/// [`Communicator`](crate::Communicator)).
 pub struct CustomDatatype {
-    /// Index into the C-side `datatype_table`.
-    pub(crate) handle: i32,
+    /// The committed `MPI_Datatype`, copied into an `i64` by the C layer.
+    pub(crate) handle: i64,
     /// `MPI_Type_get_extent` extent, in bytes, recorded at commit.
     extent: i64,
     /// `MPI_Type_get_true_extent` true lower bound, in bytes, recorded at commit.
@@ -123,16 +138,28 @@ pub struct CustomDatatype {
     true_extent: i64,
 }
 
-// SAFETY: CustomDatatype handles are integer indices into a C-side table.
-// Every MPI call on a CustomDatatype goes through the lifecycle guard
-// (`rt::enter`, and `rt::drop_guard` in Drop), which enforces the requested
-// ThreadLevel as described on Communicator's Send impl in src/comm/mod.rs.
-// The table slot is only mutated (freed) in Drop, which consumes the value.
+// SAFETY: a CustomDatatype owns the datatype its handle names, and the handle
+// is never mutated after construction. Every MPI call on a CustomDatatype goes
+// through the lifecycle guard (`rt::enter`, and `rt::drop_guard` in Drop),
+// which enforces the requested ThreadLevel as described on Communicator's Send
+// impl in src/comm/mod.rs. The datatype is only freed in Drop, which consumes
+// the value.
 unsafe impl Send for CustomDatatype {}
 // SAFETY: &CustomDatatype exposes only reads of the immutable handle field
 // and FFI calls gated by the same lifecycle guard, so its thread safety
 // follows the requested ThreadLevel as Communicator's does.
 unsafe impl Sync for CustomDatatype {}
+
+/// Prints the layout and not the handle, which is the MPI library's own value.
+impl std::fmt::Debug for CustomDatatype {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomDatatype")
+            .field("extent", &self.extent)
+            .field("true_lb", &self.true_lb)
+            .field("true_extent", &self.true_extent)
+            .finish_non_exhaustive()
+    }
+}
 
 impl CustomDatatype {
     /// Create a contiguous block of `count` elements of the base type `T`.
@@ -144,16 +171,13 @@ impl CustomDatatype {
     ///
     /// * `T` — the element type to replicate; see
     ///   [Base types](CustomDatatype#base-types).
-    /// * `count` — number of elements; must be positive. MPI returns
-    ///   `MPI_ERR_COUNT` (or `MPI_ERR_ARG` on some implementations) for
-    ///   non-positive values.
+    /// * `count` — number of elements. Zero gives an empty datatype; a negative
+    ///   `count` is erroneous and returns an error.
     ///
     /// # Errors
     ///
     /// - [`Error::Mpi`] with class [`MpiErrorClass::Count`](crate::MpiErrorClass::Count)
-    ///   or [`MpiErrorClass::Arg`](crate::MpiErrorClass::Arg) — `count` is non-positive.
-    /// - [`Error::ResourceExhausted`] with `resource: ResourceKind::Datatype`
-    ///   — the internal datatype table is full (max 64 concurrent custom datatypes).
+    ///   or [`MpiErrorClass::Arg`](crate::MpiErrorClass::Arg) — `count` is negative.
     /// - [`Error::InvalidState`] — MPI is not initialized: no
     ///   [`Mpi::init`](crate::Mpi::init) or
     ///   [`Mpi::init_thread`](crate::Mpi::init_thread) call has returned yet.
@@ -168,7 +192,7 @@ impl CustomDatatype {
     /// let dt = CustomDatatype::contiguous::<f64>(10).unwrap();
     /// ```
     pub fn contiguous<T: MpiDatatype>(count: i32) -> Result<Self> {
-        let mut handle: i32 = -1;
+        let mut handle: i64 = 0;
         // SAFETY: all arguments are scalar integers; no pointer or lifetime invariant at stake.
         let ret =
             unsafe { ffi::ferrompi_type_contiguous(count, tag_of::<T>() as i32, &mut handle) };
@@ -187,8 +211,8 @@ impl CustomDatatype {
     ///
     /// * `T` — the element type of each block; see
     ///   [Base types](CustomDatatype#base-types).
-    /// * `count` — number of blocks. MPI returns `MPI_ERR_COUNT` (or
-    ///   `MPI_ERR_ARG` on some implementations) for zero or negative values.
+    /// * `count` — number of blocks. Zero gives an empty datatype; a negative
+    ///   `count` is erroneous and returns an error.
     /// * `blocklength` — number of base elements per block. Zero is accepted by
     ///   MPI and produces an empty-block type.
     /// * `stride` — number of base elements between the start of consecutive
@@ -198,9 +222,7 @@ impl CustomDatatype {
     ///
     /// - [`Error::Mpi`] with class [`MpiErrorClass::Count`](crate::MpiErrorClass::Count)
     ///   or [`MpiErrorClass::Arg`](crate::MpiErrorClass::Arg) — `count` is
-    ///   zero or negative.
-    /// - [`Error::ResourceExhausted`] with `resource: ResourceKind::Datatype`
-    ///   — the internal datatype table is full (max 64 concurrent custom datatypes).
+    ///   negative.
     /// - [`Error::InvalidState`] — MPI is not initialized: no
     ///   [`Mpi::init`](crate::Mpi::init) or
     ///   [`Mpi::init_thread`](crate::Mpi::init_thread) call has returned yet.
@@ -218,7 +240,7 @@ impl CustomDatatype {
     /// let dt = CustomDatatype::vector::<f64>(3, 2, 5).unwrap();
     /// ```
     pub fn vector<T: MpiDatatype>(count: i32, blocklength: i32, stride: i32) -> Result<Self> {
-        let mut handle: i32 = -1;
+        let mut handle: i64 = 0;
         // SAFETY: all arguments are scalar integers; no pointer or lifetime invariant at stake.
         let ret = unsafe {
             ffi::ferrompi_type_vector(
@@ -250,8 +272,6 @@ impl CustomDatatype {
     ///
     /// - [`Error::Mpi`] with class [`MpiErrorClass::Arg`](crate::MpiErrorClass::Arg)
     ///   — `fields` is empty.
-    /// - [`Error::ResourceExhausted`] with `resource: ResourceKind::Datatype`
-    ///   — the internal datatype table is full (max 64 concurrent custom datatypes).
     /// - [`Error::InvalidState`] — MPI is not initialized: no
     ///   [`Mpi::init`](crate::Mpi::init) or
     ///   [`Mpi::init_thread`](crate::Mpi::init_thread) call has returned yet.
@@ -271,15 +291,10 @@ impl CustomDatatype {
     /// ]).unwrap();
     /// ```
     pub fn create_struct(fields: &[StructField]) -> Result<Self> {
-        let mut blocklengths: Vec<i32> = Vec::with_capacity(fields.len());
-        let mut displacements: Vec<i64> = Vec::with_capacity(fields.len());
-        let mut basetype_tags: Vec<i32> = Vec::with_capacity(fields.len());
-        for f in fields {
-            blocklengths.push(f.blocklength);
-            displacements.push(f.displacement);
-            basetype_tags.push(f.basetype as i32);
-        }
-        let mut h: i32 = -1;
+        let blocklengths: Vec<i32> = fields.iter().map(|f| f.blocklength).collect();
+        let displacements: Vec<i64> = fields.iter().map(|f| f.displacement).collect();
+        let basetype_tags: Vec<i32> = fields.iter().map(|f| f.basetype as i32).collect();
+        let mut h: i64 = 0;
         // SAFETY: the three Vec pointers are valid for fields.len() elements each and live
         // for the duration of this call; there is no aliasing between the output pointer and
         // the input slices.
@@ -307,8 +322,10 @@ impl CustomDatatype {
     /// # Arguments
     ///
     /// * `lb` — new lower bound in bytes. Typically `0`.
-    /// * `extent` — total byte extent between consecutive elements of an array.
-    ///   MPI returns `MPI_ERR_ARG` for negative values.
+    /// * `extent` — byte distance between consecutive elements of an array. A
+    ///   negative `extent` is accepted by the MPI libraries ferrompi is tested on
+    ///   (MPICH 4.2 and 5.0, Open MPI 4.1, 5.0 and 6.0.0rc4); no promise is made
+    ///   for other libraries.
     ///
     /// # Common Use Case
     ///
@@ -319,11 +336,7 @@ impl CustomDatatype {
     ///
     /// # Errors
     ///
-    /// - [`Error::Mpi`] with class [`MpiErrorClass::Arg`](crate::MpiErrorClass::Arg)
-    ///   — `extent` is negative (implementation-defined; some MPI stacks may
-    ///   return a different class).
-    /// - [`Error::ResourceExhausted`] with `resource: ResourceKind::Datatype`
-    ///   — the internal datatype table is full (max 64 concurrent custom datatypes).
+    /// - [`Error::Mpi`] — MPI rejects the arguments.
     ///
     /// # Example
     ///
@@ -341,7 +354,7 @@ impl CustomDatatype {
     /// let r = s.resized(0, 16).unwrap();
     /// ```
     pub fn resized(&self, lb: i64, extent: i64) -> Result<Self> {
-        let mut h: i32 = -1;
+        let mut h: i64 = 0;
         // SAFETY: self.handle is owned and committed; lb and extent are scalar integers.
         let ret = unsafe { ffi::ferrompi_type_create_resized(self.handle, lb, extent, &mut h) };
         Error::check_with_op(ret, "type_create_resized")?;
@@ -353,7 +366,7 @@ impl CustomDatatype {
     ///
     /// On failure, the zero-extent value built first is dropped, freeing
     /// `handle` through [`Drop`].
-    fn from_committed(handle: i32) -> Result<Self> {
+    fn from_committed(handle: i64) -> Result<Self> {
         let mut dt = CustomDatatype {
             handle,
             extent: 0,
@@ -398,18 +411,16 @@ impl CustomDatatype {
 
 impl Drop for CustomDatatype {
     fn drop(&mut self) {
-        if self.handle >= 0 {
-            let Some(_call) = rt::drop_guard("CustomDatatype") else {
-                return;
-            };
-            // SAFETY: handle is a valid index allocated by one of the
-            // CustomDatatype constructors. We only free non-negative handles and do
-            // not use the handle after this point. The return value is intentionally
-            // ignored: Drop must not panic, and an MPI error during type free is
-            // non-recoverable at this point.
-            unsafe {
-                ffi::ferrompi_type_free(self.handle);
-            }
+        let Some(_call) = rt::drop_guard("CustomDatatype") else {
+            return;
+        };
+        // SAFETY: handle was committed by one of the CustomDatatype
+        // constructors, CustomDatatype is neither Clone nor Copy, and Drop runs
+        // once, so the datatype is freed exactly once and not used after this
+        // point. The return value is intentionally ignored: Drop must not panic,
+        // and an MPI error during type free is non-recoverable at this point.
+        unsafe {
+            ffi::ferrompi_type_free(self.handle);
         }
     }
 }
@@ -418,9 +429,11 @@ impl Drop for CustomDatatype {
 mod tests {
     use super::CustomDatatype;
     use crate::error::Error;
+    use std::mem::ManuallyDrop;
 
     /// `check_layout` boundaries against a 16-byte `#[repr(C)]` type, using
-    /// inert (`handle: -1`) `CustomDatatype` values that need no MPI runtime.
+    /// inert (`handle: -1`) `CustomDatatype` values that need no MPI runtime
+    /// and are never dropped, so none reaches the C layer.
     #[test]
     fn check_layout_boundaries() {
         #[repr(C)]
@@ -431,11 +444,13 @@ mod tests {
         }
         assert_eq!(std::mem::size_of::<Sample>(), 16);
 
-        let dt = |extent: i64, true_lb: i64, true_extent: i64| CustomDatatype {
-            handle: -1,
-            extent,
-            true_lb,
-            true_extent,
+        let dt = |extent: i64, true_lb: i64, true_extent: i64| {
+            ManuallyDrop::new(CustomDatatype {
+                handle: -1,
+                extent,
+                true_lb,
+                true_extent,
+            })
         };
 
         assert!(dt(16, 0, 12).check_layout::<Sample>().is_ok());
@@ -468,5 +483,19 @@ mod tests {
                 "true_lb {true_lb}, true_extent {true_extent}: got {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn debug_prints_the_layout_and_no_handle() {
+        let dt = ManuallyDrop::new(CustomDatatype {
+            handle: 305_419_896,
+            extent: 16,
+            true_lb: 0,
+            true_extent: 12,
+        });
+        assert_eq!(
+            format!("{:?}", *dt),
+            "CustomDatatype { extent: 16, true_lb: 0, true_extent: 12, .. }"
+        );
     }
 }

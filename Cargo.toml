@@ -1,6 +1,6 @@
 [package]
 name = "ferrompi"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.85"
 links = "ferrompi"
@@ -159,14 +159,6 @@ name = "test_rma_zeroed"
 required-features = ["rma"]
 
 [[example]]
-name = "test_window_table_full"
-required-features = ["rma"]
-
-[[example]]
-name = "test_win_create_table_full"
-required-features = ["rma"]
-
-[[example]]
 name = "large_count"
 required-features = ["rma"]
 
@@ -210,5 +202,3 @@ default = []
 rma = []
 # SLURM job-topology helpers: the slurm module and SlurmInfo
 slurm = []
-# Deprecated alias for the 0.6 meaning, `slurm` plus `rma`; removed in 0.8.0
-numa = ["slurm", "rma"]

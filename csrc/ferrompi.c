@@ -9,7 +9,6 @@
 
 #include <string.h>
 #include <stdlib.h>
-#include <stdatomic.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -22,29 +21,108 @@
 // platforms, and MPI does not write through these IN arguments.
 
 /* ============================================================
- * Internal State and Handle Management
+ * Handles Passed by Value
  * ============================================================ */
 
-// Communicator table size, COMM_WORLD included: it holds slot 0, so at most
-// MAX_COMMS - 1 other communicators can exist at once
-#define MAX_COMMS 256
+// A handle that crosses to Rust by value (a matched message, a committed
+// derived datatype, a request, a communicator, a group, a window, a user op)
+// travels in an int64_t: an integer handle in MPICH, a pointer in Open MPI and
+// in the MPI 5.0 ABI. The int64_t is zero-filled before the handle is copied
+// in, and the _Static_assert stops the build against a library whose handle is
+// larger.
+#define FERROMPI_BY_VALUE(T, name)                                        \
+    _Static_assert(sizeof(T) <= sizeof(int64_t),                          \
+                   #T " must fit in the int64_t that carries it");        \
+    static inline int64_t name##_to_i64(T h) {                            \
+        int64_t v = 0;                                                    \
+        memcpy(&v, &h, sizeof h);                                         \
+        return v;                                                         \
+    }                                                                     \
+    static inline T name##_from_i64(int64_t v) {                          \
+        T h;                                                              \
+        memcpy(&h, &v, sizeof h);                                         \
+        return h;                                                         \
+    }
 
-// Maximum number of concurrent requests
-#define MAX_REQUESTS 16384
+FERROMPI_BY_VALUE(MPI_Message, message)
+FERROMPI_BY_VALUE(MPI_Datatype, datatype)
+FERROMPI_BY_VALUE(MPI_Request, request)
+FERROMPI_BY_VALUE(MPI_Comm, comm)
+FERROMPI_BY_VALUE(MPI_Group, group)
+FERROMPI_BY_VALUE(MPI_Win, win)
+FERROMPI_BY_VALUE(MPI_Op, op)
 
-// The request table tracks occupancy with a bitmap of 64-bit words (one bit
-// per slot) rather than a dense array of one atomic_int per slot: allocation
-// skips 64 taken slots per scanned word via a hardware find-first-zero
-// rather than probing each slot. MAX_REQUESTS must stay a multiple of 64 so
-// every word is full.
-//
-// Measured: every thread starts its scan at the same hint word and
-// read-modify-writes the same 64-bit word, so the bitmap concentrates
-// contention on one cache line, and a single-thread alloc+free pair costs
-// about 3x the dense per-slot table it replaced.
-#define REQUEST_BITS_WORDS (MAX_REQUESTS / 64)
-_Static_assert(MAX_REQUESTS % 64 == 0,
-               "MAX_REQUESTS must be a multiple of 64 for the occupancy bitmap");
+// MPI_REQUEST_NULL crosses as FERROMPI_HANDLE_NULL, the one null handle of the
+// FFI. A posting shim never returns it: only completion write-back does.
+static inline MPI_Request request_in(int64_t v) {
+    return v == FERROMPI_HANDLE_NULL ? MPI_REQUEST_NULL : request_from_i64(v);
+}
+
+static inline int64_t request_out(MPI_Request r) {
+    return r == MPI_REQUEST_NULL ? FERROMPI_HANDLE_NULL : request_to_i64(r);
+}
+
+// The receive datatype a completion shim is given: FERROMPI_HANDLE_NULL for a
+// request that is not a receive.
+static inline MPI_Datatype recv_type_in(int64_t v) {
+    return v == FERROMPI_HANDLE_NULL ? MPI_DATATYPE_NULL : datatype_from_i64(v);
+}
+
+// MPI_COMM_NULL crosses as FERROMPI_HANDLE_NULL. A constructor writes it into
+// the ferrompi_comm_info of a process that is in no new communicator; Rust
+// never passes it back.
+static inline MPI_Comm comm_in(int64_t v) {
+    return v == FERROMPI_HANDLE_NULL ? MPI_COMM_NULL : comm_from_i64(v);
+}
+
+static inline int64_t comm_out(MPI_Comm c) {
+    return c == MPI_COMM_NULL ? FERROMPI_HANDLE_NULL : comm_to_i64(c);
+}
+
+// MPI_GROUP_NULL crosses as FERROMPI_HANDLE_NULL. MPI_GROUP_EMPTY, the
+// predefined empty group, crosses as its own value, like any other group.
+// A Group never holds the null value, and a shim given it answers by its own
+// rule: comm_create, comm_create_group, union, intersection, difference,
+// range_incl, range_excl, compare and translate_ranks return MPI_ERR_ARG, and
+// so does comm_create_from_group where the library has
+// MPI_Comm_create_from_group (without it, the stub returns
+// FERROMPI_ERR_NOT_SUPPORTED for every input); win_post and win_start return
+// MPI_ERR_GROUP, incl, excl, size and rank leave it to MPI, and free returns
+// MPI_SUCCESS.
+static inline MPI_Group group_in(int64_t v) {
+    return v == FERROMPI_HANDLE_NULL ? MPI_GROUP_NULL : group_from_i64(v);
+}
+
+static inline int64_t group_out(MPI_Group g) {
+    return g == MPI_GROUP_NULL ? FERROMPI_HANDLE_NULL : group_to_i64(g);
+}
+
+// MPI_WIN_NULL crosses as FERROMPI_HANDLE_NULL. No creating shim writes it. A
+// window shim given it returns MPI_ERR_WIN before any MPI call, except
+// ferrompi_win_free, which returns MPI_SUCCESS.
+static inline MPI_Win win_in(int64_t v) {
+    return v == FERROMPI_HANDLE_NULL ? MPI_WIN_NULL : win_from_i64(v);
+}
+
+static inline int64_t win_out(MPI_Win w) {
+    return w == MPI_WIN_NULL ? FERROMPI_HANDLE_NULL : win_to_i64(w);
+}
+
+// MPI_OP_NULL crosses as FERROMPI_HANDLE_NULL. ferrompi_op_create_user never
+// writes it. ferrompi_op_free given it returns MPI_SUCCESS before any MPI call.
+// A reduction shim given it as the user op leaves the refusal to MPI, which
+// reports class Op, as it does for MPI_OP_NULL passed to any reduction call.
+static inline MPI_Op op_in(int64_t v) {
+    return v == FERROMPI_HANDLE_NULL ? MPI_OP_NULL : op_from_i64(v);
+}
+
+static inline int64_t op_out(MPI_Op o) {
+    return o == MPI_OP_NULL ? FERROMPI_HANDLE_NULL : op_to_i64(o);
+}
+
+/* ============================================================
+ * Internal State and Translation Helpers
+ * ============================================================ */
 
 // Element count at or below which the batch wait/test/start helpers
 // (ferrompi_waitall/startall/waitany/waitsome/testany/testsome) use an
@@ -65,88 +143,6 @@ _Static_assert(MAX_REQUESTS % 64 == 0,
 #define FERROMPI_HAVE_MPI4_COLLECTIVES 1
 #endif
 
-// Maximum number of concurrent MPI_Group objects
-#define MAX_GROUPS 64
-
-// Maximum number of concurrent custom (derived) MPI_Datatype objects
-#define MAX_DATATYPES 64
-
-// Maximum number of concurrent RMA windows
-#define MAX_WINDOWS 256
-
-// Communicator table (index 0 is always COMM_WORLD)
-// comm_used uses C11 atomics to eliminate data races under MPI_THREAD_MULTIPLE.
-// alloc_comm uses a CAS loop (skipping slot 0, which is permanently MPI_COMM_WORLD);
-// ferrompi_comm_free uses atomic_store (release); get_comm uses atomic_load (acquire)
-// for slots other than 0.  Mirrors the win_used/alloc_win pattern.  See
-// docs/adr/0002-handle-tables.md for the full rationale.
-static MPI_Comm comm_table[MAX_COMMS];
-static atomic_int comm_used[MAX_COMMS];  // 1 if slot is in use
-static atomic_int next_comm_hint;
-
-// Request table
-// Occupancy is a bitmap of 64-bit words (request_bits): bit b of word w marks
-// slot w*64+b as in use.  A request handle is (generation << 32) | slot: the
-// per-slot generation in request_gen is bumped by free_request each time a
-// slot is freed, so a handle left over from a slot's prior occupant fails the
-// generation check in request_slot instead of aliasing whatever now occupies
-// the reused slot.  alloc_request claims a free bit with an acq_rel fetch_or,
-// free_request clears it with a release fetch_and, and request_slot tests it
-// with an acquire load.  next_request_hint is an advisory *word* index
-// (0..REQUEST_BITS_WORDS-1) so scans start near the last success.  See
-// docs/adr/0002-handle-tables.md for the full rationale.
-static MPI_Request request_table[MAX_REQUESTS];
-static _Atomic(uint64_t) request_bits[REQUEST_BITS_WORDS];  // bit set => slot in use
-// Per-slot generation counter, masked to 31 bits so (generation << 32) | slot
-// never sets the sign bit of the int64_t handle. Initialised by
-// init_tables; bumped only by free_request, before its release fetch_and.
-// Read by alloc_request (to mint the next handle) and request_slot (to
-// validate one).
-static _Atomic(uint32_t) request_gen[MAX_REQUESTS];
-#define REQUEST_GEN_MASK 0x7fffffffu
-static atomic_int next_request_hint;  // advisory start word for the next scan
-
-// Per-slot request-kind/activity state, written only by the owning thread
-// (as request_table itself is): REQUEST_PERSISTENT marks a slot registered
-// by a persistent initiator; REQUEST_ACTIVE marks a persistent request
-// active from a successful MPI_Start, or from being passed to
-// MPI_Startall (whatever that call returns, since a partial failure can
-// leave some of them already started), until MPI reports it complete. A
-// registered nonblocking (non-persistent) request is always active and
-// carries no REQUEST_ACTIVE bit of its own. Plain bytes, not atomics:
-// distinct slots are distinct objects, and ferrompi_finalize — the one
-// reader outside the owning thread's own calls — relies on the caller
-// having ordered every other thread's request calls before Mpi is
-// dropped (joined or equivalent); it does not itself order against them.
-static uint8_t request_state[MAX_REQUESTS];
-#define REQUEST_PERSISTENT 1
-#define REQUEST_ACTIVE     2
-
-// Per-slot receive datatype, a column of the request table like
-// request_state: the datatype a receive was posted with, MPI_DATATYPE_NULL
-// for every other request (send, collective, RMA). It is the request's kind,
-// recorded at creation: only a receive has a source, tag and count to
-// report. A persistent receive records it at recv_init, and it is kept across
-// starts until the slot is freed. Read before free_request releases the slot.
-static MPI_Datatype request_dtype[MAX_REQUESTS];
-
-// Window table
-// win_used uses C11 atomics to eliminate data races under MPI_THREAD_MULTIPLE.
-// alloc_win uses a CAS loop; free_win uses atomic_store (release); readers use
-// atomic_load (acquire).  Mirrors the comm_used/alloc_comm pattern.  (Unlike
-// the request table, the small fixed tables — windows, comms, datatypes, ops,
-// groups — keep the dense per-slot used-flag scan.)
-static MPI_Win win_table[MAX_WINDOWS];
-static atomic_int win_used[MAX_WINDOWS];  // 1 if slot is in use
-static atomic_int next_win_hint;
-
-// Group table. Handle 0 stands for MPI_GROUP_EMPTY and has no slot of its
-// own to free; no slot holds MPI_GROUP_EMPTY (store_group).
-// group_used uses C11 atomics for the same reason as win_used above.
-static MPI_Group group_table[MAX_GROUPS];
-static atomic_int group_used[MAX_GROUPS];  // 1 if slot is in use
-static atomic_int next_group_hint;
-
 // Serialises the MPI group calls that can write an object two threads share.
 // MPICH 4.2 builds a group's ordered member list on first use, inside
 // MPI_Group_compare, MPI_Group_difference, MPI_Group_intersection,
@@ -164,6 +160,26 @@ static atomic_int next_group_hint;
 // MPI_THREAD_SERIALIZED or MPI_THREAD_MULTIPLE: below that the Rust guard
 // admits one thread. group_calls_overlap is written once, by
 // ferrompi_init_thread, before a second thread can hold a handle.
+//
+// MPI_Win_get_group, MPI_Win_post and MPI_Win_complete run outside the lock
+// as well, and MPICH 4.2 writes a group lazily inside each: MPI_Win_get_group
+// builds the window communicator's group on first use, and post and complete
+// build the member list of that group when its ranks are not in order. That
+// is safe because no other thread reaches the group they write:
+//  - In MPICH the window's communicator is a private duplicate, so no other
+//    handle names its group. Open MPI shares the parent communicator's group
+//    object with the window and its osc dup. It writes that object only
+//    through atomic refcounts and an idempotent CAS that resolves proc
+//    entries, so no lock is needed.
+//  - The group handle MPI_Win_get_group returns is not a copy. MPICH and
+//    Open MPI both return another reference to the window's own group
+//    object. The handle never leaves Win::group_access, which frees it, so
+//    no user thread can run a group call through it.
+//  - Win is !Sync, so two threads never use one window at once. Being !Send
+//    alone would not be enough.
+// MPI_Win_complete blocks, so it cannot take the lock. Any accessor that hands
+// a window's group to a caller must return a copy made under GROUP_CALL,
+// never the group MPI_Win_get_group returns.
 static pthread_mutex_t group_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int group_calls_overlap;
 
@@ -174,279 +190,9 @@ static int group_calls_overlap;
         if (group_calls_overlap) pthread_mutex_unlock(&group_mutex); \
     } while (0)
 
-// Custom (derived) datatype table
-// datatype_used uses C11 atomics for the same reason as win_used above.
-static MPI_Datatype datatype_table[MAX_DATATYPES];
-static atomic_int datatype_used[MAX_DATATYPES];  // 1 if slot is in use
-static atomic_int next_datatype_hint;
-
-// Maximum number of concurrent user-defined MPI_Op objects
+// Number of user-op trampolines, hence of concurrent user-defined MPI_Op
+// objects. src/op.rs mirrors it as MAX_OPS and owns which of the slots is taken.
 #define MAX_OPS 16
-
-// User-defined op table.  _Atomic(MPI_Op) provides happens-before ordering for
-// the MPI_Op payload across the four access sites:
-//   - WRITER ferrompi_op_create_user:
-//       atomic_store_explicit(release) after MPI_Op_create.
-//   - WRITER free_op_slot:
-//       atomic_store_explicit(release) of MPI_OP_NULL.
-//   - WRITER ferrompi_op_free (also called per-slot by the ferrompi_finalize
-//     sweep):
-//       stages through a local; loads (acquire), invokes MPI_Op_free
-//       on the local, stores (release) the result back.
-//   - READER get_op, for a user op code:
-//       atomic_load_explicit(acquire) before the MPI call.
-// The acquire/release pairing guarantees that any thread observing
-// op_used[h] == 1 (via the existing op_used acquire protocol) and then
-// loading op_table[h] sees either the valid post-create MPI_Op or
-// MPI_OP_NULL (post-free), never a torn value.
-static _Atomic(MPI_Op) op_table[MAX_OPS];
-static atomic_int op_used[MAX_OPS];  // 1 if slot is in use
-static atomic_int next_op_hint;
-
-// Initialization guard.  CAS-based: the first call performs the loops below;
-// a later one, which can follow only a failed MPI_Init_thread, returns.
-// Memory-ordering rationale, for a process that calls MPI_Init_thread once,
-// as MPI requires: these stores need no order of their own, whatever value
-// they write.  Mpi::init and Mpi::drop run on the thread that makes these
-// stores; any other access from the Rust side is a call the lifecycle guard
-// admitted, a call under its token, or the Drop of an object such a call
-// made, and the guard admits a call on another thread only once Mpi::init
-// has stored the lifecycle state with release ordering, after
-// MPI_Init_thread returned.  So no other thread touches a table before these
-// stores, and every later access is ordered after them.
-static atomic_int tables_initialized;
-
-static void init_tables(void) {
-    int expected = 0;
-    if (!atomic_compare_exchange_strong_explicit(
-            &tables_initialized, &expected, 1,
-            memory_order_acq_rel, memory_order_acquire)) {
-        return;  /* another thread already initialized */
-    }
-
-    // Note: MPI_COMM_WORLD must be set AFTER MPI_Init is called
-    // comm_table[0] will be set in ferrompi_init_thread; comm_used[0] is
-    // set to 1 there as well, immediately after MPI_COMM_WORLD is assigned.
-    for (int i = 0; i < MAX_COMMS; i++) {
-        comm_table[i] = MPI_COMM_NULL;
-        atomic_init(&comm_used[i], 0);
-    }
-    atomic_init(&next_comm_hint, 1);  // Start scanning from slot 1 (slot 0 is COMM_WORLD)
-    for (int i = 0; i < MAX_REQUESTS; i++) {
-        request_table[i] = MPI_REQUEST_NULL;
-        atomic_init(&request_gen[i], (uint32_t)0);
-    }
-    for (int w = 0; w < REQUEST_BITS_WORDS; w++) {
-        atomic_init(&request_bits[w], (uint64_t)0);
-    }
-    atomic_init(&next_request_hint, 0);
-    for (int i = 0; i < MAX_WINDOWS; i++) {
-        win_table[i] = MPI_WIN_NULL;
-        atomic_init(&win_used[i], 0);
-    }
-    atomic_init(&next_win_hint, 0);
-    for (int i = 0; i < MAX_GROUPS; i++) {
-        group_table[i] = MPI_GROUP_NULL;
-        atomic_init(&group_used[i], 0);
-    }
-    atomic_init(&next_group_hint, 0);
-    for (int i = 0; i < MAX_DATATYPES; i++) {
-        datatype_table[i] = MPI_DATATYPE_NULL;
-        atomic_init(&datatype_used[i], 0);
-    }
-    atomic_init(&next_datatype_hint, 0);
-    for (int i = 0; i < MAX_OPS; i++) {
-        atomic_init(&op_table[i], MPI_OP_NULL);
-        atomic_init(&op_used[i], 0);
-    }
-    atomic_init(&next_op_hint, 0);
-    /* No trailing tables_initialized = 1; — the CAS above already set it. */
-}
-
-// Get MPI_Comm from handle (thread-safe: acquire load pairs with the release
-// store in ferrompi_comm_free).  Slot 0 (MPI_COMM_WORLD) is always valid
-// post-init and does not require a comm_used check.
-static MPI_Comm get_comm(int32_t handle) {
-    if (handle < 0 || handle >= MAX_COMMS) {
-        return MPI_COMM_NULL;
-    }
-    if (handle != 0 &&
-            !atomic_load_explicit(&comm_used[handle], memory_order_acquire)) {
-        return MPI_COMM_NULL;
-    }
-    return comm_table[handle];
-}
-
-// Allocate a communicator handle (thread-safe via C11 CAS, mirrors alloc_win).
-// Slot 0 is permanently MPI_COMM_WORLD; we skip it explicitly so the CAS can
-// never claim it.  The hint is advisory: an inaccurate hint only lengthens the
-// scan, never produces an incorrect result.  acq_rel on the CAS prevents
-// reordering of the slot-claim with later operations on the same thread.
-//
-// The subsequent comm_table[idx] write is sequenced AFTER the CAS's release,
-// not before — so a thread reading comm_table[idx] after acquire-loading
-// comm_used[idx] only synchronizes-with the CAS store of `1`, not the table
-// payload write.  Under this implementation, callers must ensure
-// happens-before is established between the allocation site and any
-// cross-thread read of the handle, via an external synchronization
-// mechanism (Mutex unlock/lock, channel send/recv, Arc clone+drop, etc.).
-// MPI itself requires the user to coordinate communicator usage between
-// threads under MPI_THREAD_MULTIPLE, so this is a strictly weaker
-// constraint than the MPI standard already imposes.
-//
-// On TSO architectures (x86, x86_64), every plain store has implicit
-// release semantics, so the gap is invisible.  On weakly-ordered
-// architectures (ARM64, POWER), the gap is observable in principle but
-// is closed by the external synchronization that MPI usage already
-// requires.  A fully-paired pattern (write table first, then release-
-// store comm_used) is used in ferrompi_comm_free for the deallocation
-// side; allocation could be migrated to that pattern in a future
-// revision to remove the contract-via-MPI-usage dependency.  See the
-// `free` paths in this file for the canonical paired pattern.
-static int32_t alloc_comm(MPI_Comm comm) {
-    int hint = atomic_load_explicit(&next_comm_hint, memory_order_relaxed);
-    for (int i = 0; i < MAX_COMMS; i++) {
-        int idx = (hint + i) % MAX_COMMS;
-        if (idx == 0) continue;  // slot 0 is MPI_COMM_WORLD; never reuse
-        int expected = 0;
-        if (atomic_compare_exchange_strong_explicit(
-                &comm_used[idx], &expected, 1,
-                memory_order_acq_rel, memory_order_relaxed)) {
-            comm_table[idx] = comm;
-            atomic_store_explicit(&next_comm_hint,
-                (idx + 1) % MAX_COMMS, memory_order_relaxed);
-            return (int32_t)idx;
-        }
-    }
-    return -1;  // No space
-}
-
-// Allocate a request handle (thread-safe, lock-free via the C11 occupancy
-// bitmap).  Scans words from the advisory hint; within a non-full word it
-// finds the lowest free slot with a hardware count-trailing-zeros and claims
-// it with an acq_rel fetch_or.  fetch_or is idempotent, so a lost race (the
-// returned word already had our chosen bit set) simply means another thread
-// took that slot — we pick the next free bit and retry, never corrupting
-// occupancy.  The hint is advisory: a stale hint only lengthens the scan.
-//
-// As in the prior CAS design, the subsequent request_table[idx] write is
-// sequenced AFTER the claiming fetch_or, not ordered before it by the acq_rel
-// release.  Handles are used same-thread (caller writes the handle, then later
-// reads it via get_request_ptr); a cross-thread handle transfer must establish
-// its own happens-before via the transfer mechanism (channel, Arc, etc.).
-// Within that same-thread/transfer-aware contract the implementation is
-// correct on x86, ARM64, and POWER.  See docs/adr/0002-handle-tables.md.
-static int64_t alloc_request(MPI_Request req, int persistent) {
-    unsigned hint = (unsigned)atomic_load_explicit(&next_request_hint,
-                                                    memory_order_relaxed);
-    for (int w = 0; w < REQUEST_BITS_WORDS; w++) {
-        unsigned widx = (hint + (unsigned)w) % REQUEST_BITS_WORDS;
-        uint64_t cur = atomic_load_explicit(&request_bits[widx],
-                                            memory_order_relaxed);
-        while (cur != UINT64_MAX) {
-            int bit = __builtin_ctzll(~cur);  // lowest free slot in this word
-            uint64_t mask = (uint64_t)1 << bit;
-            uint64_t old = atomic_fetch_or_explicit(&request_bits[widx], mask,
-                                                    memory_order_acq_rel);
-            if ((old & mask) == 0) {
-                int64_t idx = (int64_t)widx * 64 + bit;
-                request_table[idx] = req;
-                request_state[idx] = persistent ? REQUEST_PERSISTENT : 0;
-                request_dtype[idx] = MPI_DATATYPE_NULL;
-                // Relaxed: sequenced after the acq_rel fetch_or above, whose
-                // acquire component already synchronizes-with the release
-                // fetch_and of whichever free_request last vacated this slot,
-                // so this read observes that free's generation bump without
-                // needing its own ordering.
-                uint32_t gen = atomic_load_explicit(&request_gen[idx],
-                                                    memory_order_relaxed);
-                atomic_store_explicit(&next_request_hint, (int)widx,
-                                      memory_order_relaxed);
-                return ((int64_t)gen << 32) | idx;
-            }
-            cur = old;  // lost the race for that bit; retry the next free one
-        }
-    }
-    return -1;  /* No space */
-}
-
-// Resolve a handle to its slot index (thread-safe: the acquire load of the
-// occupancy bit pairs with the release fetch_and in free_request, so this
-// holds for any handle whose free happens-before this lookup, whether on the
-// same thread or transferred to it — see alloc_request). Returns -1 for a
-// handle that is negative, out of range, names a currently-free slot, or
-// carries a generation that does not match the slot's current occupant (a
-// stale handle from before the slot was last freed and reused).
-static int64_t request_slot(int64_t handle) {
-    if (handle < 0) {
-        return -1;
-    }
-    uint64_t slot = (uint64_t)handle & 0xffffffffu;
-    if (slot >= (uint64_t)MAX_REQUESTS) {
-        return -1;
-    }
-    unsigned widx = (unsigned)(slot / 64);
-    uint64_t mask = (uint64_t)1 << (slot % 64);
-    if ((atomic_load_explicit(&request_bits[widx], memory_order_acquire)
-            & mask) == 0) {
-        return -1;
-    }
-    // Relaxed: sequenced after the acquire load above, whose happens-before
-    // already covers this read (see request_gen's declaration comment).
-    uint32_t gen = atomic_load_explicit(&request_gen[slot], memory_order_relaxed);
-    if (gen != (uint32_t)((uint64_t)handle >> 32)) {
-        return -1;
-    }
-    return (int64_t)slot;
-}
-
-// Get MPI_Request pointer from handle. Thin wrapper over request_slot's
-// generation-checked lookup.
-static MPI_Request* get_request_ptr(int64_t handle) {
-    int64_t slot = request_slot(handle);
-    if (slot < 0) {
-        return NULL;
-    }
-    return &request_table[slot];
-}
-
-// Free a request handle (thread-safe: the plain store to request_table and
-// the generation bump both happen-before the release fetch_and that clears
-// the occupancy bit, pairing with the acquire load in request_slot so any
-// subsequent acquirer observes the null value and the bumped generation).
-static void free_request(int64_t handle) {
-    int64_t slot = request_slot(handle);
-    if (slot < 0) {
-        return;
-    }
-    request_table[slot] = MPI_REQUEST_NULL;
-    // Relaxed: sequenced-before the release fetch_and below, whose release
-    // covers every write (atomic or not) sequenced before it in this thread,
-    // same as the plain request_table store above — no stronger order needed.
-    uint32_t gen = atomic_load_explicit(&request_gen[slot], memory_order_relaxed);
-    atomic_store_explicit(&request_gen[slot], (gen + 1) & REQUEST_GEN_MASK,
-                          memory_order_relaxed);
-    unsigned widx = (unsigned)(slot / 64);
-    uint64_t mask = (uint64_t)1 << (slot % 64);
-    atomic_fetch_and_explicit(&request_bits[widx], ~mask,
-                              memory_order_release);
-}
-
-// Clear a persistent request's REQUEST_ACTIVE bit on completion. A stale
-// or already-freed handle resolves to no slot, so this is a no-op.
-static void mark_inactive(int64_t handle) {
-    int64_t slot = request_slot(handle);
-    if (slot < 0) {
-        return;
-    }
-    request_state[slot] &= (uint8_t)~REQUEST_ACTIVE;
-}
-
-// Record the datatype a receive was posted with. handle is the one
-// alloc_request just returned, so it names a live slot: the low 32 bits.
-static void set_recv_dtype(int64_t handle, MPI_Datatype dt) {
-    request_dtype[(uint64_t)handle & 0xffffffffu] = dt;
-}
 
 #if defined(MPIX_ERR_PROC_FAILED_PENDING)
 #define FERROMPI_PROC_FAILED_PENDING MPIX_ERR_PROC_FAILED_PENDING
@@ -474,206 +220,11 @@ static void abort_if_pending_after_failure(int err) {
 #endif
 }
 
-/* Tear down an ACTIVE MPI request that could not be registered in the request
- * table (table full).  This is the failure path of every nonblocking initiator
- * (MPI_Isend/Irecv, the nonblocking collectives, and the RMA R-variants
- * Rput/Rget/Raccumulate): MPI has already started the operation against the
- * user buffer, but there is no free slot to hand a handle back to Rust.
- *
- * MPI_Request_free must NOT be used here: per MPI-3 §3.7.3 it does not cancel
- * an active operation, so the transfer would continue against the user buffer
- * after the Rust wrapper returns Err and releases the buffer borrow — a
- * use-after-free / data race.  MPI_Cancel is also unusable as a general teardown
- * here: it is erroneous for nonblocking collectives (MPI-3 §5.12) and is not
- * defined for RMA request handles, so it cannot be applied uniformly across
- * every active-request call site.
- *
- * MPI_Wait is the one teardown that is valid for every active request kind: it
- * drives the operation to local completion, after which MPI no longer touches
- * the buffer, so it is safe for the caller to drop or reuse it once the wrapper
- * returns the error.  Waiting here matches the crate's existing Drop-waits
- * philosophy (ADR-0004): blocking on completion is preferred over leaving an
- * operation in flight against a buffer the borrow checker believes is free.
- * This path is only reached at request-table saturation, an exceptional case.
- * Under a fault-tolerant MPI that wait can fail with PROC_FAILED_PENDING and
- * leave a wildcard receive pending; like every completion call, this path
- * then ends the process instead of returning while MPI owns the buffer.
- *
- * NOTE: persistent (*_init) initiators do NOT use this helper.  MPI_*_init
- * produces an INACTIVE request with no transfer in flight, for which
- * MPI_Request_free is the correct release; those sites are intentionally left
- * calling MPI_Request_free. */
-static void complete_unregistered_request(MPI_Request* req) {
-    abort_if_pending_after_failure(MPI_Wait(req, MPI_STATUS_IGNORE));
-}
-
-// Allocate a window handle (thread-safe via C11 CAS).
-// The hint is advisory: an inaccurate hint only lengthens the scan, never
-// produces an incorrect result.  acq_rel on the CAS prevents reordering of the
-// slot-claim with later operations on the same thread.
-static int32_t alloc_win(MPI_Win win) {
-    int hint = atomic_load_explicit(&next_win_hint, memory_order_relaxed);
-    for (int i = 0; i < MAX_WINDOWS; i++) {
-        int idx = (hint + i) % MAX_WINDOWS;
-        int expected = 0;
-        if (atomic_compare_exchange_strong_explicit(
-                &win_used[idx], &expected, 1,
-                memory_order_acq_rel, memory_order_relaxed)) {
-            win_table[idx] = win;
-            atomic_store_explicit(&next_win_hint,
-                (idx + 1) % MAX_WINDOWS, memory_order_relaxed);
-            return (int32_t)idx;
-        }
-    }
-    return -1;  // No space
-}
-
-// Get MPI_Win from handle (thread-safe: acquire load pairs with the release
-// store in free_win).
-static MPI_Win get_win(int32_t handle) {
-    if (handle < 0 || handle >= MAX_WINDOWS ||
-            !atomic_load_explicit(&win_used[handle], memory_order_acquire)) {
-        return MPI_WIN_NULL;
-    }
-    return win_table[handle];
-}
-
-// Get MPI_Win pointer from handle (for operations that modify the win).
-// Thread-safe via the same acquire/release protocol as get_win.
-static MPI_Win* get_win_ptr(int32_t handle) {
-    if (handle < 0 || handle >= MAX_WINDOWS ||
-            !atomic_load_explicit(&win_used[handle], memory_order_acquire)) {
-        return NULL;
-    }
-    return &win_table[handle];
-}
-
-// Free a window handle (thread-safe: plain store to win_table happens-before
-// the release store to win_used, pairing with the acquire load in get_win).
-static void free_win(int32_t handle) {
-    if (handle >= 0 && handle < MAX_WINDOWS) {
-        win_table[handle] = MPI_WIN_NULL;
-        atomic_store_explicit(&win_used[handle], 0, memory_order_release);
-    }
-}
-
-// Allocate a group handle (thread-safe via C11 CAS, mirrors alloc_win).
-// Handle 0 stands for MPI_GROUP_EMPTY and has no slot (see store_group); the
-// index below is always in 1..MAX_GROUPS-1, so it is never returned. The scan
-// starts after the slot taken last (the hint) and wraps from MAX_GROUPS-1 to 1.
-static int32_t alloc_group(MPI_Group group) {
-    int hint = atomic_load_explicit(&next_group_hint, memory_order_relaxed);
-    for (int i = 0; i < MAX_GROUPS - 1; i++) {
-        int idx = (hint + i) % (MAX_GROUPS - 1) + 1;  // slots 1..MAX_GROUPS-1
-        int expected = 0;
-        if (atomic_compare_exchange_strong_explicit(
-                &group_used[idx], &expected, 1,
-                memory_order_acq_rel, memory_order_relaxed)) {
-            group_table[idx] = group;
-            atomic_store_explicit(&next_group_hint,
-                idx % (MAX_GROUPS - 1), memory_order_relaxed);
-            return (int32_t)idx;
-        }
-    }
-    return -1;  // No space
-}
-
-/* Get MPI_Group from handle (thread-safe: acquire load).
- *
- * Sentinel contract (depended on by all callers in this file):
- *   handle == 0                → MPI_GROUP_EMPTY (the reserved handle)
- *   handle out of range        → MPI_GROUP_NULL  (invalid handle error)
- *   handle in range, unused    → MPI_GROUP_NULL  (handle was freed)
- *   handle in range, used      → group_table[handle]
- *
- * The MPI_GROUP_NULL sentinel pairs with the
- *   `if (g == MPI_GROUP_NULL) return MPI_ERR_ARG;`
- * guards at ferrompi_comm_create, ferrompi_comm_create_group,
- * ferrompi_comm_create_from_group, and the group-operation shims.
- * Callers without that guard (group_incl, group_excl, group_size,
- * group_rank) correctly defer to MPI's own MPI_ERR_GROUP for invalid
- * handles. */
-static MPI_Group get_group(int32_t handle) {
-    if (handle == 0) {
-        return MPI_GROUP_EMPTY;
-    }
-    if (handle < 0 || handle >= MAX_GROUPS) {
-        return MPI_GROUP_NULL;
-    }
-    if (!atomic_load_explicit(&group_used[handle], memory_order_acquire)) {
-        return MPI_GROUP_NULL;
-    }
-    return group_table[handle];
-}
-
-/* Hand a group that MPI returned to Rust: handle 0 for MPI_GROUP_EMPTY, a
- * predefined object that the user must not free (MPI-4.1 2.5.1), otherwise a
- * table slot. With the table full, frees the group and returns
- * FERROMPI_ERR_GROUPS_FULL. */
-static int store_group(MPI_Group group, int32_t* out_h) {
-    if (group == MPI_GROUP_EMPTY) {
-        *out_h = 0;
-        return MPI_SUCCESS;
-    }
-    *out_h = alloc_group(group);
-    if (*out_h < 0) {
-        MPI_Group_free(&group);
-        return FERROMPI_ERR_GROUPS_FULL;
-    }
-    return MPI_SUCCESS;
-}
-
-// Free a group handle (thread-safe: release store; does NOT call MPI_Group_free).
-static void free_group(int32_t handle) {
-    if (handle > 0 && handle < MAX_GROUPS) {
-        group_table[handle] = MPI_GROUP_NULL;
-        atomic_store_explicit(&group_used[handle], 0, memory_order_release);
-    }
-}
-
-// Allocate a custom datatype handle (thread-safe via C11 CAS, mirrors alloc_win).
-static int32_t alloc_datatype(MPI_Datatype dtype) {
-    int hint = atomic_load_explicit(&next_datatype_hint, memory_order_relaxed);
-    for (int i = 0; i < MAX_DATATYPES; i++) {
-        int idx = (hint + i) % MAX_DATATYPES;
-        int expected = 0;
-        if (atomic_compare_exchange_strong_explicit(
-                &datatype_used[idx], &expected, 1,
-                memory_order_acq_rel, memory_order_relaxed)) {
-            datatype_table[idx] = dtype;
-            atomic_store_explicit(&next_datatype_hint,
-                (idx + 1) % MAX_DATATYPES, memory_order_relaxed);
-            return (int32_t)idx;
-        }
-    }
-    return -1;  // No space
-}
-
-// Get a committed MPI_Datatype from a custom-datatype handle (thread-safe: acquire load).
-// Named get_datatype_committed to avoid collision with the predefined-tag
-// helper get_datatype(int32_t tag) defined below.
-static MPI_Datatype get_datatype_committed(int32_t handle) {
-    if (handle < 0 || handle >= MAX_DATATYPES ||
-            !atomic_load_explicit(&datatype_used[handle], memory_order_acquire)) {
-        return MPI_DATATYPE_NULL;
-    }
-    return datatype_table[handle];
-}
-
-// Free a custom datatype handle slot (thread-safe: release store;
-// does NOT call MPI_Type_free; callers do that).
-static void free_datatype_slot(int32_t handle) {
-    if (handle >= 0 && handle < MAX_DATATYPES) {
-        datatype_table[handle] = MPI_DATATYPE_NULL;
-        atomic_store_explicit(&datatype_used[handle], 0, memory_order_release);
-    }
-}
-
-// Map operation code to MPI_Op.  A code in [FERROMPI_OP_USER_BASE,
-// FERROMPI_OP_USER_BASE + MAX_OPS) names the user op in that slot.  A slot
-// that holds MPI_OP_NULL yields MPI_OP_NULL, which MPI reports as class Op;
-// Rust cannot reach this, since a borrowed UserOp keeps its slot live for
-// the call.
+// Map a predefined operation code to MPI_Op.  Any other code, FERROMPI_OP_USER
+// included, yields MPI_OP_NULL.  Each of the four one-sided accumulate shims
+// tests for MPI_OP_NULL and returns MPI_ERR_OP itself, before any MPI call:
+// MPI does not refuse a user op there, the shims do (MPI-4.1 section 12.3.4
+// allows only predefined ops).
 static MPI_Op get_op(int32_t op) {
     switch (op) {
         case 0: return MPI_SUM;
@@ -690,19 +241,18 @@ static MPI_Op get_op(int32_t op) {
         case 11: return MPI_MINLOC;
         case 12: return MPI_REPLACE;
         case 13: return MPI_NO_OP;
-        default:
-            if (op >= FERROMPI_OP_USER_BASE && op < FERROMPI_OP_USER_BASE + MAX_OPS) {
-                return atomic_load_explicit(&op_table[op - FERROMPI_OP_USER_BASE],
-                                            memory_order_acquire);
-            }
-            return MPI_OP_NULL;
+        default: return MPI_OP_NULL;
     }
 }
 
-// A user op is a classic MPI_User_function with an int length; MPICH narrows a
-// larger count into it without splitting the reduction, so a user op above
-// INT_MAX elements is refused on every MPI version, never sent to a _c call.
-static int is_user_op(int32_t op) { return op >= FERROMPI_OP_USER_BASE; }
+// The op of a reduction shim: user_op, the MPI_Op of a live user op, when op is
+// FERROMPI_OP_USER, otherwise the predefined op get_op names.  A user op is a
+// classic MPI_User_function with an int length; MPICH narrows a larger count
+// into it without splitting the reduction, so the shims refuse a user op above
+// INT_MAX elements on every MPI version, never sending it to a _c call.
+static MPI_Op reduction_op(int32_t op, int64_t user_op) {
+    return op == FERROMPI_OP_USER ? op_in(user_op) : get_op(op);
+}
 
 // MPI_LONG_INT / MPI_LONG_DOUBLE_INT are exposed only where their C layout is
 // verified against the Rust LongInt / LongDoubleInt structs.
@@ -751,7 +301,9 @@ static MPI_Datatype get_datatype(int32_t tag) {
  * creates or adopts an MPI_Comm before handing it to Rust, and also on
  * MPI_COMM_SELF at init, since MPI 4 delivers errors that are not
  * associated with any object (e.g. group construction) through
- * MPI_COMM_SELF's handler. */
+ * MPI_COMM_SELF's handler. MPICH 4.2 falls back to MPI_COMM_WORLD's handler
+ * while MPI_COMM_SELF's is unset, and Open MPI 5 uses MPI_COMM_WORLD's unless
+ * its mpi_compat_mpi3 parameter is false; both hide a missing install here. */
 static int install_errors_return(MPI_Comm comm) {
     return MPI_Comm_set_errhandler(comm, MPI_ERRORS_RETURN);
 }
@@ -779,7 +331,6 @@ static void install_errors_return_win(MPI_Win win) {
  * ============================================================ */
 
 int ferrompi_init_thread(int required, int* provided) {
-    init_tables();
     int mpi_required;
     switch (required) {
         case 0: mpi_required = MPI_THREAD_SINGLE; break;
@@ -789,14 +340,16 @@ int ferrompi_init_thread(int required, int* provided) {
         default: mpi_required = MPI_THREAD_SINGLE; break;
     }
     
-    int mpi_provided;
+    int mpi_provided = MPI_THREAD_SINGLE;
     int ret = MPI_Init_thread(NULL, NULL, mpi_required, &mpi_provided);
     
-    // Initialize COMM_WORLD after MPI_Init and install the error handler
+    // Install the error handler on COMM_WORLD and COMM_SELF after MPI_Init
     if (ret == MPI_SUCCESS) {
         group_calls_overlap = mpi_provided >= MPI_THREAD_SERIALIZED;
-        comm_table[0] = MPI_COMM_WORLD;
-        atomic_store_explicit(&comm_used[0], 1, memory_order_release);
+        /* ferrompi_comm_world installs the handler on MPI_COMM_WORLD again,
+         * and Mpi::init_thread calls it before any other MPI call, so this
+         * first install decides only the failure mode: if it fails, the
+         * process aborts instead of returning an error to Rust. */
         int eh_ret = install_errors_return(MPI_COMM_WORLD);
         if (eh_ret == MPI_SUCCESS) {
             eh_ret = install_errors_return(MPI_COMM_SELF);
@@ -813,7 +366,7 @@ int ferrompi_init_thread(int required, int* provided) {
         }
     }
 
-    if (provided) {
+    if (provided && ret == MPI_SUCCESS) {
         switch (mpi_provided) {
             case MPI_THREAD_SINGLE: *provided = 0; break;
             case MPI_THREAD_FUNNELED: *provided = 1; break;
@@ -827,70 +380,9 @@ int ferrompi_init_thread(int required, int* provided) {
 }
 
 int ferrompi_finalize(void) {
-    // Clean up requests first (they may reference communicators).
-    // Acquire/release here is defensive: MPI_Finalize is called after all
-    // concurrent MPI operations are complete, but the consistent access
-    // pattern avoids spurious TSan warnings in the finalizer check.
-    //
-    // Only an inactive persistent request is freed here. This table does not
-    // distinguish point-to-point from collective requests, and freeing a
-    // nonblocking-collective request or an active persistent collective is
-    // erroneous (Open MPI returns MPI_ERR_REQUEST). No other request can be
-    // pending when this runs, because the Rust side never finalizes with one
-    // (MPI-4.1 11.2.2): a scope completes its requests before it returns, a
-    // passive epoch before it unlocks, an epoch still open when Mpi drops keeps
-    // its window alive, which skips MPI_Finalize, and an active persistent
-    // request skips it through its token.
-    for (int i = 0; i < MAX_REQUESTS; i++) {
-        unsigned widx = (unsigned)(i / 64);
-        uint64_t mask = (uint64_t)1 << (i % 64);
-        if ((atomic_load_explicit(&request_bits[widx], memory_order_acquire) & mask) &&
-                request_table[i] != MPI_REQUEST_NULL &&
-                request_state[i] == REQUEST_PERSISTENT) {
-            MPI_Request_free(&request_table[i]);
-        }
-    }
-    for (int w = 0; w < REQUEST_BITS_WORDS; w++) {
-        atomic_store_explicit(&request_bits[w], (uint64_t)0, memory_order_release);
-    }
-
-    // Free every live user op: frees the MPI op and drops the Rust closure
-    // through the same path as OpRegistration's Drop; a failed MPI_Op_free keeps both.
-    for (int i = 0; i < MAX_OPS; i++) {
-        if (atomic_load_explicit(&op_used[i], memory_order_acquire)) {
-            ferrompi_op_free(i);
-        }
-    }
-
-    // Clean up any remaining group objects (slot 0 is never allocated)
-    for (int i = 1; i < MAX_GROUPS; i++) {
-        if (atomic_load_explicit(&group_used[i], memory_order_acquire)) {
-            MPI_Group_free(&group_table[i]);
-        }
-        atomic_store_explicit(&group_used[i], 0, memory_order_release);
-    }
-
-    // Clean up any remaining custom datatypes
-    for (int i = 0; i < MAX_DATATYPES; i++) {
-        if (atomic_load_explicit(&datatype_used[i], memory_order_acquire) &&
-                datatype_table[i] != MPI_DATATYPE_NULL) {
-            MPI_Type_free(&datatype_table[i]);
-        }
-        atomic_store_explicit(&datatype_used[i], 0, memory_order_release);
-    }
-
-    // No window slot is occupied here: Mpi skips MPI_Finalize while any window
-    // is alive, and every occupied slot belongs to a window still counted.
-
-    // Clean up any remaining communicators (skip slot 0, which is MPI_COMM_WORLD)
-    for (int i = 1; i < MAX_COMMS; i++) {
-        if (atomic_load_explicit(&comm_used[i], memory_order_acquire)) {
-            MPI_Comm_free(&comm_table[i]);
-            comm_table[i] = MPI_COMM_NULL;
-            atomic_store_explicit(&comm_used[i], 0, memory_order_release);
-        }
-    }
-    
+    // The shim frees nothing: an object still alive is left to MPI_Finalize,
+    // and the standard does not require MPI_Finalize to free it
+    // (MPI-4.1 section 11.2.2, "Finalizing MPI").
     return MPI_Finalize();
 }
 
@@ -906,78 +398,62 @@ int ferrompi_finalized(int* flag) {
  * Communicator Operations
  * ============================================================ */
 
-int ferrompi_comm_rank(int32_t comm_handle, int32_t* rank) {
-    MPI_Comm comm = get_comm(comm_handle);
-    int r;
-    int ret = MPI_Comm_rank(comm, &r);
-    *rank = (int32_t)r;
-    return ret;
-}
-
-int ferrompi_comm_size(int32_t comm_handle, int32_t* size) {
-    MPI_Comm comm = get_comm(comm_handle);
-    int s;
-    int ret = MPI_Comm_size(comm, &s);
-    *size = (int32_t)s;
-    return ret;
-}
-
-/* Hand a communicator that MPI returned to Rust: -1 for MPI_COMM_NULL (this
- * process is not in it), otherwise a table slot, after MPI_ERRORS_RETURN is
- * installed on it. When that cannot be installed, or the table is full, the
- * error is returned without freeing the communicator: MPI created it on every
- * rank that belongs to it, MPI_Comm_free is collective over those ranks, and
- * freeing it on this rank alone can hang or mismatch collectives. It stays
- * allocated until MPI_Finalize. A full table leaves -1 in *out_h; a failed
- * install leaves *out_h alone. */
-static int store_comm(MPI_Comm comm, int32_t* out_h) {
+/* Write the ferrompi_comm_info of a communicator that MPI returned to Rust: the
+ * null handle with rank and size 0 for MPI_COMM_NULL (this process is in no
+ * such communicator), otherwise the handle, rank and size, after
+ * MPI_ERRORS_RETURN is installed on it. When that cannot be installed, or the
+ * rank or size cannot be read, the error is returned, *out is left alone and
+ * the communicator is leaked on this rank: MPI created it on every rank that
+ * belongs to it, MPI_Comm_free is collective over those ranks, and freeing it
+ * on this rank alone can hang or mismatch collectives. */
+static int store_comm(MPI_Comm comm, ferrompi_comm_info* out) {
     if (comm == MPI_COMM_NULL) {
-        *out_h = -1;
+        out->handle = FERROMPI_HANDLE_NULL;
+        out->rank = 0;
+        out->size = 0;
         return MPI_SUCCESS;
     }
-    int eh_ret = install_errors_return(comm);
-    if (eh_ret != MPI_SUCCESS) return eh_ret;
-    *out_h = alloc_comm(comm);
-    if (*out_h < 0) return FERROMPI_ERR_COMMS_FULL;
+    int ret = install_errors_return(comm);
+    if (ret != MPI_SUCCESS) return ret;
+    int rank, size;
+    ret = MPI_Comm_rank(comm, &rank);
+    if (ret != MPI_SUCCESS) return ret;
+    ret = MPI_Comm_size(comm, &size);
+    if (ret != MPI_SUCCESS) return ret;
+    out->handle = comm_out(comm);
+    out->rank = (int32_t)rank;
+    out->size = (int32_t)size;
     return MPI_SUCCESS;
 }
 
-int ferrompi_comm_dup(int32_t comm_handle, int32_t* newcomm_handle) {
-    MPI_Comm comm = get_comm(comm_handle);
-    MPI_Comm newcomm;
-    int ret = MPI_Comm_dup(comm, &newcomm);
+int ferrompi_comm_world(ferrompi_comm_info* out) {
+    return store_comm(MPI_COMM_WORLD, out);
+}
+
+int ferrompi_comm_dup(int64_t comm_handle, ferrompi_comm_info* newcomm) {
+    MPI_Comm comm = comm_in(comm_handle);
+    MPI_Comm new_comm;
+    int ret = MPI_Comm_dup(comm, &new_comm);
     if (ret != MPI_SUCCESS) return ret;
-    return store_comm(newcomm, newcomm_handle);
+    return store_comm(new_comm, newcomm);
 }
 
-int ferrompi_comm_free(int32_t comm_handle) {
-    if (comm_handle == 0) {
-        return MPI_ERR_COMM;  // Cannot free COMM_WORLD
-    }
-    if (comm_handle < 0 || comm_handle >= MAX_COMMS) {
-        return MPI_ERR_COMM;
-    }
-    if (!atomic_load_explicit(&comm_used[comm_handle], memory_order_acquire)) {
-        return MPI_SUCCESS;  // Already freed
-    }
-    MPI_Comm comm = comm_table[comm_handle];
-    int ret = MPI_Comm_free(&comm);
-    comm_table[comm_handle] = MPI_COMM_NULL;
-    atomic_store_explicit(&comm_used[comm_handle], 0, memory_order_release);
-    return ret;
+int ferrompi_comm_free(int64_t comm_handle) {
+    MPI_Comm comm = comm_in(comm_handle);
+    return MPI_Comm_free(&comm);
 }
 
-int ferrompi_comm_split(int32_t comm_handle, int32_t color, int32_t key, int32_t* newcomm_handle) {
-    MPI_Comm comm = get_comm(comm_handle);
+int ferrompi_comm_split(int64_t comm_handle, int32_t color, int32_t key, ferrompi_comm_info* newcomm) {
+    MPI_Comm comm = comm_in(comm_handle);
     int mpi_color = (color == -1) ? MPI_UNDEFINED : color;
-    MPI_Comm newcomm;
-    int ret = MPI_Comm_split(comm, mpi_color, key, &newcomm);
+    MPI_Comm new_comm;
+    int ret = MPI_Comm_split(comm, mpi_color, key, &new_comm);
     if (ret != MPI_SUCCESS) return ret;
-    return store_comm(newcomm, newcomm_handle);
+    return store_comm(new_comm, newcomm);
 }
 
-int ferrompi_comm_split_type(int32_t comm_handle, int32_t split_type, int32_t key, int32_t* newcomm_handle) {
-    MPI_Comm comm = get_comm(comm_handle);
+int ferrompi_comm_split_type(int64_t comm_handle, int32_t split_type, int32_t key, ferrompi_comm_info* newcomm) {
+    MPI_Comm comm = comm_in(comm_handle);
     int mpi_split_type;
     switch (split_type) {
         case FERROMPI_COMM_TYPE_SHARED:
@@ -986,10 +462,10 @@ int ferrompi_comm_split_type(int32_t comm_handle, int32_t split_type, int32_t ke
         default:
             return MPI_ERR_ARG;
     }
-    MPI_Comm newcomm;
-    int ret = MPI_Comm_split_type(comm, mpi_split_type, key, MPI_INFO_NULL, &newcomm);
+    MPI_Comm new_comm;
+    int ret = MPI_Comm_split_type(comm, mpi_split_type, key, MPI_INFO_NULL, &new_comm);
     if (ret != MPI_SUCCESS) return ret;
-    return store_comm(newcomm, newcomm_handle);
+    return store_comm(new_comm, newcomm);
 }
 
 /* MPI_SUCCESS if every member of `group` is in `comm`, FERROMPI_ERR_GROUP_NOT_IN_COMM
@@ -1019,33 +495,58 @@ static int check_group_in_comm(MPI_Comm comm, MPI_Group group) {
     return outside_size == 0 ? MPI_SUCCESS : FERROMPI_ERR_GROUP_NOT_IN_COMM;
 }
 
-int ferrompi_comm_create(int32_t comm_h,
-                         int32_t group_h,
-                         int32_t* out_h) {
-    MPI_Comm parent = get_comm(comm_h);
-    MPI_Group g = get_group(group_h);
+int ferrompi_comm_create(int64_t comm_h,
+                         int64_t group_h,
+                         ferrompi_comm_info* out) {
+    MPI_Comm parent = comm_in(comm_h);
+    MPI_Group g = group_in(group_h);
     if (parent == MPI_COMM_NULL || g == MPI_GROUP_NULL) return MPI_ERR_ARG;
     int in_ret = check_group_in_comm(parent, g);
     if (in_ret != MPI_SUCCESS) return in_ret;
-    MPI_Comm new_comm;
+    MPI_Comm new_comm = MPI_COMM_NULL;
     int ret = MPI_Comm_create(parent, g, &new_comm);
     if (ret != MPI_SUCCESS) return ret;
-    return store_comm(new_comm, out_h);
+    return store_comm(new_comm, out);
 }
 
-int ferrompi_comm_create_group(int32_t comm_h,
-                               int32_t group_h,
+/* MPI_ERR_TAG for a tag below 0 or above the MPI_TAG_UB attribute, which has the
+ * same value on every process of MPI_COMM_WORLD (MPI-4.1 9.1.2, p.443). MPI
+ * makes this check on a member's MPI_Comm_create_group and before it answers
+ * MPI_PROC_NULL, so the calls that the shim answers itself make it too. */
+static int check_tag_bound(int32_t tag) {
+    int* tag_ub;
+    int found;
+    int ret = MPI_Comm_get_attr(MPI_COMM_WORLD, MPI_TAG_UB, &tag_ub, &found);
+    if (ret != MPI_SUCCESS) return ret;
+    if (!found) return MPI_ERR_INTERN;
+    return (tag < 0 || tag > *tag_ub) ? MPI_ERR_TAG : MPI_SUCCESS;
+}
+
+int ferrompi_comm_create_group(int64_t comm_h,
+                               int64_t group_h,
                                int32_t tag,
-                               int32_t* out_h) {
-    MPI_Comm parent = get_comm(comm_h);
-    MPI_Group g = get_group(group_h);
+                               ferrompi_comm_info* out) {
+    MPI_Comm parent = comm_in(comm_h);
+    MPI_Group g = group_in(group_h);
     if (parent == MPI_COMM_NULL || g == MPI_GROUP_NULL) return MPI_ERR_ARG;
     int in_ret = check_group_in_comm(parent, g);
     if (in_ret != MPI_SUCCESS) return in_ret;
-    MPI_Comm new_comm;
+    int group_rank;
+    int rank_ret = MPI_Group_rank(g, &group_rank);
+    if (rank_ret != MPI_SUCCESS) return rank_ret;
+    if (group_rank == MPI_UNDEFINED) {
+        /* MPI-4.1 7.4.2, p.328: for a process outside group the call is local
+         * and returns MPI_COMM_NULL. It is answered here without calling MPI,
+         * which also avoids MPI defects on that path (MPICH 5.0.x; Open MPI
+         * 6.0.0rc4). The tag is checked as MPI checks it for a member. */
+        int tag_ret = check_tag_bound(tag);
+        if (tag_ret != MPI_SUCCESS) return tag_ret;
+        return store_comm(MPI_COMM_NULL, out);
+    }
+    MPI_Comm new_comm = MPI_COMM_NULL;
     int ret = MPI_Comm_create_group(parent, g, tag, &new_comm);
     if (ret != MPI_SUCCESS) return ret;
-    return store_comm(new_comm, out_h);
+    return store_comm(new_comm, out);
 }
 
 #ifdef FERROMPI_HAVE_MPI4_COLLECTIVES
@@ -1067,27 +568,31 @@ static int order_group_for_world(MPI_Group group) {
 }
 #endif
 
-int ferrompi_comm_create_from_group(int32_t group_h,
+int ferrompi_comm_create_from_group(int64_t group_h,
                                     const char* stringtag,
-                                    int32_t* out_h) {
+                                    ferrompi_comm_info* out) {
 #ifdef FERROMPI_HAVE_MPI4_COLLECTIVES
-    MPI_Group g = get_group(group_h);
+    MPI_Group g = group_in(group_h);
     if (g == MPI_GROUP_NULL) return MPI_ERR_ARG;
+    int group_rank;
+    int rank_ret = MPI_Group_rank(g, &group_rank);
+    if (rank_ret != MPI_SUCCESS) return rank_ret;
+    if (group_rank == MPI_UNDEFINED) {
+        /* MPI-4.1 7.4.2, p.328 and p.339: for a process outside group, and for
+         * MPI_GROUP_EMPTY, the call is local and returns MPI_COMM_NULL. It is
+         * answered here without calling MPI, which also avoids MPI defects on
+         * that path (MPICH 5.0.x; Open MPI 6.0.0rc4). */
+        return store_comm(MPI_COMM_NULL, out);
+    }
     int order_ret = order_group_for_world(g);
     if (order_ret != MPI_SUCCESS) return order_ret;
-    MPI_Comm new_comm;
+    MPI_Comm new_comm = MPI_COMM_NULL;
     int ret = MPI_Comm_create_from_group(g, stringtag, MPI_INFO_NULL,
                                          MPI_ERRORS_RETURN, &new_comm);
     if (ret != MPI_SUCCESS) return ret;
-    if (new_comm == MPI_COMM_NULL) {
-        *out_h = -1;  /* Empty group, or caller is not in the group */
-        return MPI_SUCCESS;
-    }
-    *out_h = alloc_comm(new_comm);
-    if (*out_h < 0) return FERROMPI_ERR_COMMS_FULL;
-    return MPI_SUCCESS;
+    return store_comm(new_comm, out);
 #else
-    (void)group_h; (void)stringtag; (void)out_h;
+    (void)group_h; (void)stringtag; (void)out;
     return FERROMPI_ERR_NOT_SUPPORTED;  /* needs MPI 4.0, or Open MPI 5 */
 #endif
 }
@@ -1104,8 +609,8 @@ int64_t ferrompi_max_stringtag_len(void) {
  * Synchronization
  * ============================================================ */
 
-int ferrompi_barrier(int32_t comm_handle) {
-    MPI_Comm comm = get_comm(comm_handle);
+int ferrompi_barrier(int64_t comm_handle) {
+    MPI_Comm comm = comm_in(comm_handle);
     return MPI_Barrier(comm);
 }
 
@@ -1150,10 +655,10 @@ static int fill_status(const MPI_Status* st, MPI_Datatype dt, ferrompi_status* o
 }
 
 // Fills the status a completed single-request call reports. dt is the
-// request's request_dtype. A request without a datatype (send, collective,
-// RMA) leaves source, tag and count undefined (MPI-4.1 3.7.3, 6.12), so st is
-// not read; neither does a cancelled receive (3.8.4), which is why
-// MPI_Test_cancelled is evaluated before any other field. Both report the
+// datatype the request's receive was posted with. A request without one (send,
+// collective, RMA) leaves source, tag and count undefined (MPI-4.1 3.7.3,
+// 6.12), so st is not read; neither does a cancelled receive (3.8.4), which is
+// why MPI_Test_cancelled is evaluated before any other field. Both report the
 // empty status. MPI_ERROR is never read here: MPI sets it only when a
 // multi-request call returns MPI_ERR_IN_STATUS (3.2.5, 3.7.5), and
 // ferrompi_waitsome and ferrompi_testsome read it themselves. A completed
@@ -1212,9 +717,9 @@ static int dest_to_mpi(int32_t d) {
 }
 
 static int send_typed(const void* buf, int64_t count, MPI_Datatype dt,
-                       int32_t dest, int32_t tag, int32_t comm_handle) {
+                       int32_t dest, int32_t tag, int64_t comm_handle) {
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     int mpi_dest = dest_to_mpi(dest);
     if (count > INT_MAX) {
 #if MPI_VERSION >= 4
@@ -1227,10 +732,10 @@ static int send_typed(const void* buf, int64_t count, MPI_Datatype dt,
 }
 
 static int recv_typed(void* buf, int64_t count, MPI_Datatype dt,
-                       int32_t source, int32_t tag, int32_t comm_handle,
+                       int32_t source, int32_t tag, int64_t comm_handle,
                        ferrompi_status* status) {
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Status st;
 
     int mpi_source = source_to_mpi(source);
@@ -1255,10 +760,10 @@ static int recv_typed(void* buf, int64_t count, MPI_Datatype dt,
 }
 
 static int isend_typed(const void* buf, int64_t count, MPI_Datatype dt,
-                        int32_t dest, int32_t tag, int32_t comm_handle,
+                        int32_t dest, int32_t tag, int64_t comm_handle,
                         int64_t* request_handle) {
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Request req;
     int mpi_dest = dest_to_mpi(dest);
     int ret;
@@ -1274,21 +779,17 @@ static int isend_typed(const void* buf, int64_t count, MPI_Datatype dt,
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
 }
 
 static int irecv_typed(void* buf, int64_t count, MPI_Datatype dt,
-                        int32_t source, int32_t tag, int32_t comm_handle,
+                        int32_t source, int32_t tag, int64_t comm_handle,
                         int64_t* request_handle) {
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Request req;
 
     int mpi_source = source_to_mpi(source);
@@ -1306,12 +807,7 @@ static int irecv_typed(void* buf, int64_t count, MPI_Datatype dt,
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
-        set_recv_dtype(*request_handle, dt);
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -1323,7 +819,7 @@ int ferrompi_send(
     int32_t datatype_tag,
     int32_t dest,
     int32_t tag,
-    int32_t comm_handle
+    int64_t comm_handle
 ) {
     return send_typed(buf, count, get_datatype(datatype_tag), dest, tag, comm_handle);
 }
@@ -1334,7 +830,7 @@ int ferrompi_recv(
     int32_t datatype_tag,
     int32_t source,
     int32_t tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     ferrompi_status* status
 ) {
     return recv_typed(buf, count, get_datatype(datatype_tag), source, tag, comm_handle, status);
@@ -1346,7 +842,7 @@ int ferrompi_isend(
     int32_t datatype_tag,
     int32_t dest,
     int32_t tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
     return isend_typed(buf, count, get_datatype(datatype_tag), dest, tag, comm_handle, request_handle);
@@ -1358,10 +854,16 @@ int ferrompi_irecv(
     int32_t datatype_tag,
     int32_t source,
     int32_t tag,
-    int32_t comm_handle,
-    int64_t* request_handle
+    int64_t comm_handle,
+    int64_t* request_handle,
+    int64_t* recv_type
 ) {
-    return irecv_typed(buf, count, get_datatype(datatype_tag), source, tag, comm_handle, request_handle);
+    MPI_Datatype dt = get_datatype(datatype_tag);
+    int ret = irecv_typed(buf, count, dt, source, tag, comm_handle, request_handle);
+    if (ret == MPI_SUCCESS) {
+        *recv_type = datatype_to_i64(dt);
+    }
+    return ret;
 }
 
 int ferrompi_sendrecv(
@@ -1375,10 +877,10 @@ int ferrompi_sendrecv(
     int32_t recv_datatype_tag,
     int32_t source,
     int32_t recvtag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     ferrompi_status* status
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype send_dt = get_datatype(send_datatype_tag);
     MPI_Datatype recv_dt = get_datatype(recv_datatype_tag);
     if (send_dt == MPI_DATATYPE_NULL || recv_dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
@@ -1414,9 +916,9 @@ int ferrompi_sendrecv(
  * Message Probing
  * ============================================================ */
 
-int ferrompi_probe(int32_t source, int32_t tag, int32_t comm_handle,
+int ferrompi_probe(int32_t source, int32_t tag, int64_t comm_handle,
                    ferrompi_status* status, int32_t datatype_tag) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
 
@@ -1431,9 +933,9 @@ int ferrompi_probe(int32_t source, int32_t tag, int32_t comm_handle,
     return ret;
 }
 
-int ferrompi_iprobe(int32_t source, int32_t tag, int32_t comm_handle,
+int ferrompi_iprobe(int32_t source, int32_t tag, int64_t comm_handle,
                     int32_t* flag, ferrompi_status* status, int32_t datatype_tag) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
 
@@ -1456,23 +958,6 @@ int ferrompi_iprobe(int32_t source, int32_t tag, int32_t comm_handle,
  * Matched Probe and Receive
  * ============================================================ */
 
-// An MPI_Message crosses to Rust by value in an int64_t: an integer handle in
-// MPICH, a pointer in Open MPI and in the MPI 5.0 ABI.
-_Static_assert(sizeof(MPI_Message) <= sizeof(int64_t),
-               "MPI_Message must fit in the int64_t that carries it");
-
-static int64_t message_to_i64(MPI_Message m) {
-    int64_t v = 0;
-    memcpy(&v, &m, sizeof m);
-    return v;
-}
-
-static MPI_Message message_from_i64(int64_t v) {
-    MPI_Message m;
-    memcpy(&m, &v, sizeof m);
-    return m;
-}
-
 // Fills what a matched probe returns: the message, its status counted in dt
 // elements, and its length in bytes (-1 if MPI cannot report it), which a later
 // discard needs. The message is matched whatever MPI_Get_count answers, so a
@@ -1484,13 +969,35 @@ static void fill_matched(MPI_Message m, const MPI_Status* st, MPI_Datatype dt,
     (void)fill_status(st, dt, status);
 }
 
-int ferrompi_mprobe(int32_t source, int32_t tag, int32_t comm_handle, int64_t* message,
+// What a matched probe of MPI_PROC_NULL returns (MPI-4.1 3.8.2, 3.10): the
+// message MPI_MESSAGE_NO_PROC, no data, and the empty status.
+static void fill_no_proc(int64_t* message, int64_t* bytes, ferrompi_status* status) {
+    *message = message_to_i64(MPI_MESSAGE_NO_PROC);
+    *bytes = 0;
+    status->source = FERROMPI_PROC_NULL;
+    status->tag = FERROMPI_ANY_TAG;
+    status->count = 0;
+    status->error = MPI_SUCCESS;
+}
+
+int ferrompi_mprobe(int32_t source, int32_t tag, int64_t comm_handle, int64_t* message,
                     int64_t* bytes, ferrompi_status* status, int32_t datatype_tag) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
+    if (source == FERROMPI_PROC_NULL) {
+        /* MPI-4.1 3.10, p.111: a matching probe of MPI_PROC_NULL has a local
+         * result. It is answered here without calling MPI, which also avoids an
+         * MPI defect on that path (Open MPI 6.0.0rc4). The tag is checked as MPI
+         * checks it, and MPI_ANY_TAG passes. */
+        if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
+        int tag_ret = (tag == FERROMPI_ANY_TAG) ? MPI_SUCCESS : check_tag_bound(tag);
+        if (tag_ret != MPI_SUCCESS) return tag_ret;
+        fill_no_proc(message, bytes, status);
+        return MPI_SUCCESS;
+    }
 
-    MPI_Message m;
+    MPI_Message m = MPI_MESSAGE_NULL;
     MPI_Status st;
     int ret = MPI_Mprobe(source_to_mpi(source), tag_to_mpi(tag), comm, &m, &st);
     if (ret == MPI_SUCCESS) {
@@ -1499,14 +1006,26 @@ int ferrompi_mprobe(int32_t source, int32_t tag, int32_t comm_handle, int64_t* m
     return ret;
 }
 
-int ferrompi_improbe(int32_t source, int32_t tag, int32_t comm_handle, int32_t* flag,
+int ferrompi_improbe(int32_t source, int32_t tag, int64_t comm_handle, int32_t* flag,
                      int64_t* message, int64_t* bytes, ferrompi_status* status,
                      int32_t datatype_tag) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
+    if (source == FERROMPI_PROC_NULL) {
+        /* MPI-4.1 3.10, p.111: a matching probe of MPI_PROC_NULL has a local
+         * result. It is answered here without calling MPI, which also avoids an
+         * MPI defect on that path (Open MPI 6.0.0rc4). The tag is checked as MPI
+         * checks it, and MPI_ANY_TAG passes. */
+        if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
+        int tag_ret = (tag == FERROMPI_ANY_TAG) ? MPI_SUCCESS : check_tag_bound(tag);
+        if (tag_ret != MPI_SUCCESS) return tag_ret;
+        *flag = 1;
+        fill_no_proc(message, bytes, status);
+        return MPI_SUCCESS;
+    }
 
-    MPI_Message m;
+    MPI_Message m = MPI_MESSAGE_NULL;
     MPI_Status st;
     int f;
     int ret = MPI_Improbe(source_to_mpi(source), tag_to_mpi(tag), comm, &f, &m, &st);
@@ -1550,8 +1069,8 @@ int ferrompi_mrecv(void* buf, int64_t count, int32_t datatype_tag, int64_t messa
  * Generic Collective Operations - Blocking
  * ============================================================ */
 
-int ferrompi_bcast(void* buf, int64_t count, int32_t datatype_tag, int32_t root, int32_t comm_handle) {
-    MPI_Comm comm = get_comm(comm_handle);
+int ferrompi_bcast(void* buf, int64_t count, int32_t datatype_tag, int32_t root, int64_t comm_handle) {
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     if (count > INT_MAX) {
@@ -1570,16 +1089,17 @@ int ferrompi_reduce(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int32_t root,
-    int32_t comm_handle
+    int64_t comm_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         return MPI_Reduce_c(sb, recvbuf, (MPI_Count)count, dt, mpi_op, root, comm);
 #else
@@ -1595,15 +1115,16 @@ int ferrompi_allreduce(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
-    int32_t comm_handle
+    int64_t user_op,
+    int64_t comm_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         return MPI_Allreduce_c(sb, recvbuf, (MPI_Count)count, dt, mpi_op, comm);
 #else
@@ -1619,14 +1140,15 @@ int ferrompi_scan(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
-    int32_t comm_handle
+    int64_t user_op,
+    int64_t comm_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         return MPI_Scan_c(sendbuf, recvbuf, (MPI_Count)count, dt, mpi_op, comm);
 #else
@@ -1642,14 +1164,15 @@ int ferrompi_exscan(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
-    int32_t comm_handle
+    int64_t user_op,
+    int64_t comm_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         return MPI_Exscan_c(sendbuf, recvbuf, (MPI_Count)count, dt, mpi_op, comm);
 #else
@@ -1666,9 +1189,9 @@ int ferrompi_gather(
     int64_t recvcount,
     int32_t datatype_tag,
     int32_t root,
-    int32_t comm_handle
+    int64_t comm_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
@@ -1692,9 +1215,9 @@ int ferrompi_allgather(
     void* recvbuf,
     int64_t recvcount,
     int32_t datatype_tag,
-    int32_t comm_handle
+    int64_t comm_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
@@ -1719,9 +1242,9 @@ int ferrompi_scatter(
     int64_t recvcount,
     int32_t datatype_tag,
     int32_t root,
-    int32_t comm_handle
+    int64_t comm_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     void* rb = recvbuf ? recvbuf : MPI_IN_PLACE;
@@ -1745,9 +1268,9 @@ int ferrompi_alltoall(
     void* recvbuf,
     int64_t recvcount,
     int32_t datatype_tag,
-    int32_t comm_handle
+    int64_t comm_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
@@ -1768,7 +1291,7 @@ int ferrompi_alltoall(
 // recvcount * size, exceeds INT_MAX; otherwise MPI_SUCCESS, or the error of
 // MPI_Comm_size.
 static int check_user_op_span(int32_t op, int64_t recvcount, MPI_Comm comm) {
-    if (!is_user_op(op)) return MPI_SUCCESS;
+    if (op != FERROMPI_OP_USER) return MPI_SUCCESS;
     if (recvcount > INT_MAX) return MPI_ERR_COUNT;          /* no MPI call: unit-tested */
     int size;
     int r = MPI_Comm_size(comm, &size);
@@ -1783,11 +1306,12 @@ int ferrompi_reduce_scatter_block(
     int64_t recvcount,
     int32_t datatype_tag,
     int32_t op,
-    int32_t comm_handle
+    int64_t user_op,
+    int64_t comm_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     int r = check_user_op_span(op, recvcount, comm);
     if (r != MPI_SUCCESS) return r;
@@ -1808,9 +1332,9 @@ int ferrompi_reduce_scatter_block(
 int ferrompi_gatherv(
     const void* sendbuf, int64_t sendcount,
     void* recvbuf, const int32_t* recvcounts, const int32_t* displs,
-    int32_t datatype_tag, int32_t root, int32_t comm_handle
+    int32_t datatype_tag, int32_t root, int64_t comm_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     if (sendcount > INT_MAX) {
@@ -1824,9 +1348,9 @@ int ferrompi_gatherv(
 int ferrompi_scatterv(
     const void* sendbuf, const int32_t* sendcounts, const int32_t* displs,
     void* recvbuf, int64_t recvcount,
-    int32_t datatype_tag, int32_t root, int32_t comm_handle
+    int32_t datatype_tag, int32_t root, int64_t comm_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     if (recvcount > INT_MAX) {
@@ -1840,9 +1364,9 @@ int ferrompi_scatterv(
 int ferrompi_allgatherv(
     const void* sendbuf, int64_t sendcount,
     void* recvbuf, const int32_t* recvcounts, const int32_t* displs,
-    int32_t datatype_tag, int32_t comm_handle
+    int32_t datatype_tag, int64_t comm_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     if (sendcount > INT_MAX) {
@@ -1856,9 +1380,9 @@ int ferrompi_allgatherv(
 int ferrompi_alltoallv(
     const void* sendbuf, const int32_t* sendcounts, const int32_t* sdispls,
     void* recvbuf, const int32_t* recvcounts, const int32_t* rdispls,
-    int32_t datatype_tag, int32_t comm_handle
+    int32_t datatype_tag, int64_t comm_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     return MPI_Alltoallv(sendbuf, (const int*)sendcounts, (const int*)sdispls, dt,
@@ -1875,10 +1399,10 @@ int ferrompi_ibcast(
     int64_t count,
     int32_t datatype_tag,
     int32_t root,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     MPI_Request req;
@@ -1895,11 +1419,7 @@ int ferrompi_ibcast(
     }
     
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
     
     return ret;
@@ -1911,19 +1431,20 @@ int ferrompi_iallreduce(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
-    int32_t comm_handle,
+    int64_t user_op,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
     MPI_Request req;
     int ret;
     
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         ret = MPI_Iallreduce_c(sb, recvbuf, (MPI_Count)count, dt, mpi_op, comm, &req);
 #else
@@ -1934,11 +1455,7 @@ int ferrompi_iallreduce(
     }
     
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
     
     return ret;
@@ -1950,20 +1467,21 @@ int ferrompi_ireduce(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int32_t root,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
     MPI_Request req;
     int ret;
 
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         ret = MPI_Ireduce_c(sb, recvbuf, (MPI_Count)count, dt, mpi_op, root, comm, &req);
 #else
@@ -1974,11 +1492,7 @@ int ferrompi_ireduce(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -1991,10 +1505,10 @@ int ferrompi_igather(
     int64_t recvcount,
     int32_t datatype_tag,
     int32_t root,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
@@ -2016,11 +1530,7 @@ int ferrompi_igather(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2032,10 +1542,10 @@ int ferrompi_iallgather(
     void* recvbuf,
     int64_t recvcount,
     int32_t datatype_tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
@@ -2057,11 +1567,7 @@ int ferrompi_iallgather(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2074,10 +1580,10 @@ int ferrompi_iscatter(
     int64_t recvcount,
     int32_t datatype_tag,
     int32_t root,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     void* rb = recvbuf ? recvbuf : MPI_IN_PLACE;
@@ -2099,30 +1605,22 @@ int ferrompi_iscatter(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
 }
 
 int ferrompi_ibarrier(
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Request req;
     int ret = MPI_Ibarrier(comm, &req);
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2134,18 +1632,19 @@ int ferrompi_iscan(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
-    int32_t comm_handle,
+    int64_t user_op,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     MPI_Request req;
     int ret;
 
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         ret = MPI_Iscan_c(sendbuf, recvbuf, (MPI_Count)count, dt, mpi_op, comm, &req);
 #else
@@ -2156,11 +1655,7 @@ int ferrompi_iscan(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2172,18 +1667,19 @@ int ferrompi_iexscan(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
-    int32_t comm_handle,
+    int64_t user_op,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     MPI_Request req;
     int ret;
 
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         ret = MPI_Iexscan_c(sendbuf, recvbuf, (MPI_Count)count, dt, mpi_op, comm, &req);
 #else
@@ -2194,11 +1690,7 @@ int ferrompi_iexscan(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2210,10 +1702,10 @@ int ferrompi_ialltoall(
     void* recvbuf,
     int64_t recvcount,
     int32_t datatype_tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
@@ -2233,11 +1725,7 @@ int ferrompi_ialltoall(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2246,10 +1734,10 @@ int ferrompi_ialltoall(
 int ferrompi_igatherv(
     const void* sendbuf, int64_t sendcount,
     void* recvbuf, const int32_t* recvcounts, const int32_t* displs,
-    int32_t datatype_tag, int32_t root, int32_t comm_handle,
+    int32_t datatype_tag, int32_t root, int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     if (sendcount > INT_MAX) {
@@ -2261,11 +1749,7 @@ int ferrompi_igatherv(
                            root, comm, &req);
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2274,10 +1758,10 @@ int ferrompi_igatherv(
 int ferrompi_iscatterv(
     const void* sendbuf, const int32_t* sendcounts, const int32_t* displs,
     void* recvbuf, int64_t recvcount,
-    int32_t datatype_tag, int32_t root, int32_t comm_handle,
+    int32_t datatype_tag, int32_t root, int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     if (recvcount > INT_MAX) {
@@ -2289,11 +1773,7 @@ int ferrompi_iscatterv(
                             root, comm, &req);
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2302,10 +1782,10 @@ int ferrompi_iscatterv(
 int ferrompi_iallgatherv(
     const void* sendbuf, int64_t sendcount,
     void* recvbuf, const int32_t* recvcounts, const int32_t* displs,
-    int32_t datatype_tag, int32_t comm_handle,
+    int32_t datatype_tag, int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     if (sendcount > INT_MAX) {
@@ -2317,11 +1797,7 @@ int ferrompi_iallgatherv(
                               comm, &req);
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2330,10 +1806,10 @@ int ferrompi_iallgatherv(
 int ferrompi_ialltoallv(
     const void* sendbuf, const int32_t* sendcounts, const int32_t* sdispls,
     void* recvbuf, const int32_t* recvcounts, const int32_t* rdispls,
-    int32_t datatype_tag, int32_t comm_handle,
+    int32_t datatype_tag, int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     MPI_Request req;
@@ -2342,11 +1818,7 @@ int ferrompi_ialltoallv(
                              comm, &req);
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2358,13 +1830,14 @@ int ferrompi_ireduce_scatter_block(
     int64_t recvcount,
     int32_t datatype_tag,
     int32_t op,
-    int32_t comm_handle,
+    int64_t user_op,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     MPI_Request req;
     int ret = check_user_op_span(op, recvcount, comm);
     if (ret != MPI_SUCCESS) return ret;
@@ -2380,11 +1853,7 @@ int ferrompi_ireduce_scatter_block(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2400,10 +1869,10 @@ int ferrompi_send_init(
     int32_t datatype_tag,
     int32_t dest,
     int32_t tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     MPI_Request req;
@@ -2421,11 +1890,7 @@ int ferrompi_send_init(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2437,10 +1902,11 @@ int ferrompi_recv_init(
     int32_t datatype_tag,
     int32_t source,
     int32_t tag,
-    int32_t comm_handle,
-    int64_t* request_handle
+    int64_t comm_handle,
+    int64_t* request_handle,
+    int64_t* recv_type
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     MPI_Request req;
@@ -2460,12 +1926,8 @@ int ferrompi_recv_init(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
-        set_recv_dtype(*request_handle, dt);
+        *request_handle = request_to_i64(req);
+        *recv_type = datatype_to_i64(dt);
     }
 
     return ret;
@@ -2477,10 +1939,10 @@ int ferrompi_rsend_init(
     int32_t datatype_tag,
     int32_t dest,
     int32_t tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     MPI_Request req;
@@ -2498,11 +1960,7 @@ int ferrompi_rsend_init(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2514,10 +1972,10 @@ int ferrompi_ssend_init(
     int32_t datatype_tag,
     int32_t dest,
     int32_t tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     MPI_Request req;
@@ -2535,11 +1993,7 @@ int ferrompi_ssend_init(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2569,10 +2023,10 @@ int ferrompi_bsend_init(
     int32_t datatype_tag,
     int32_t dest,
     int32_t tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     MPI_Request req;
@@ -2590,11 +2044,7 @@ int ferrompi_bsend_init(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2607,19 +2057,15 @@ int ferrompi_bsend_init(
 #ifdef FERROMPI_HAVE_MPI4_COLLECTIVES
 
 int ferrompi_barrier_init(
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Request req;
     int ret = MPI_Barrier_init(comm, MPI_INFO_NULL, &req);
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2630,10 +2076,10 @@ int ferrompi_bcast_init(
     int64_t count,
     int32_t datatype_tag,
     int32_t root,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     MPI_Request req;
@@ -2650,11 +2096,7 @@ int ferrompi_bcast_init(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
     
     return ret;
@@ -2666,19 +2108,20 @@ int ferrompi_allreduce_init(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
-    int32_t comm_handle,
+    int64_t user_op,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
     MPI_Request req;
     int ret;
 
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         ret = MPI_Allreduce_init_c(sb, recvbuf, (MPI_Count)count, dt,
                                     mpi_op, comm, MPI_INFO_NULL, &req);
@@ -2691,11 +2134,7 @@ int ferrompi_allreduce_init(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2708,10 +2147,10 @@ int ferrompi_gather_init(
     int64_t recvcount,
     int32_t datatype_tag,
     int32_t root,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
@@ -2733,11 +2172,7 @@ int ferrompi_gather_init(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
     
     return ret;
@@ -2749,20 +2184,21 @@ int ferrompi_reduce_init(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
+    int64_t user_op,
     int32_t root,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
     MPI_Request req;
     int ret;
 
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         ret = MPI_Reduce_init_c(sb, recvbuf, (MPI_Count)count, dt, mpi_op, root, comm,
                                  MPI_INFO_NULL, &req);
@@ -2775,11 +2211,7 @@ int ferrompi_reduce_init(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2792,10 +2224,10 @@ int ferrompi_scatter_init(
     int64_t recvcount,
     int32_t datatype_tag,
     int32_t root,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     void* rb = recvbuf ? recvbuf : MPI_IN_PLACE;
@@ -2817,11 +2249,7 @@ int ferrompi_scatter_init(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2833,10 +2261,10 @@ int ferrompi_allgather_init(
     void* recvbuf,
     int64_t recvcount,
     int32_t datatype_tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
@@ -2858,11 +2286,7 @@ int ferrompi_allgather_init(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2874,18 +2298,19 @@ int ferrompi_scan_init(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
-    int32_t comm_handle,
+    int64_t user_op,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     MPI_Request req;
     int ret;
 
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         ret = MPI_Scan_init_c(sendbuf, recvbuf, (MPI_Count)count, dt, mpi_op, comm,
                                MPI_INFO_NULL, &req);
@@ -2898,11 +2323,7 @@ int ferrompi_scan_init(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2914,18 +2335,19 @@ int ferrompi_exscan_init(
     int64_t count,
     int32_t datatype_tag,
     int32_t op,
-    int32_t comm_handle,
+    int64_t user_op,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     MPI_Request req;
     int ret;
 
     if (count > INT_MAX) {
-        if (is_user_op(op)) return MPI_ERR_COUNT;
+        if (op == FERROMPI_OP_USER) return MPI_ERR_COUNT;
 #if MPI_VERSION >= 4
         ret = MPI_Exscan_init_c(sendbuf, recvbuf, (MPI_Count)count, dt, mpi_op, comm,
                                  MPI_INFO_NULL, &req);
@@ -2938,11 +2360,7 @@ int ferrompi_exscan_init(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2954,10 +2372,10 @@ int ferrompi_alltoall_init(
     void* recvbuf,
     int64_t recvcount,
     int32_t datatype_tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     const void* sb = sendbuf ? sendbuf : MPI_IN_PLACE;
@@ -2979,11 +2397,7 @@ int ferrompi_alltoall_init(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -2997,10 +2411,10 @@ int ferrompi_gatherv_init(
     const int32_t* displs,
     int32_t datatype_tag,
     int32_t root,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     if (sendcount > INT_MAX) {
@@ -3013,11 +2427,7 @@ int ferrompi_gatherv_init(
                                root, comm, MPI_INFO_NULL, &req);
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -3031,10 +2441,10 @@ int ferrompi_scatterv_init(
     int64_t recvcount,
     int32_t datatype_tag,
     int32_t root,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     if (recvcount > INT_MAX) {
@@ -3047,11 +2457,7 @@ int ferrompi_scatterv_init(
                                 root, comm, MPI_INFO_NULL, &req);
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -3064,10 +2470,10 @@ int ferrompi_allgatherv_init(
     const int32_t* recvcounts,
     const int32_t* displs,
     int32_t datatype_tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     if (sendcount > INT_MAX) {
@@ -3080,11 +2486,7 @@ int ferrompi_allgatherv_init(
                                   comm, MPI_INFO_NULL, &req);
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -3098,10 +2500,10 @@ int ferrompi_alltoallv_init(
     const int32_t* recvcounts,
     const int32_t* rdispls,
     int32_t datatype_tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     MPI_Request req;
@@ -3111,11 +2513,7 @@ int ferrompi_alltoallv_init(
                                  comm, MPI_INFO_NULL, &req);
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -3127,13 +2525,14 @@ int ferrompi_reduce_scatter_block_init(
     int64_t recvcount,
     int32_t datatype_tag,
     int32_t op,
-    int32_t comm_handle,
+    int64_t user_op,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    MPI_Comm comm = get_comm(comm_handle);
+    MPI_Comm comm = comm_in(comm_handle);
     MPI_Datatype dt = get_datatype(datatype_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    MPI_Op mpi_op = get_op(op);
+    MPI_Op mpi_op = reduction_op(op, user_op);
     MPI_Request req;
     int ret = check_user_op_span(op, recvcount, comm);
     if (ret != MPI_SUCCESS) return ret;
@@ -3151,11 +2550,7 @@ int ferrompi_reduce_scatter_block_init(
     }
 
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 1);
-        if (*request_handle < 0) {
-            MPI_Request_free(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
 
     return ret;
@@ -3163,67 +2558,67 @@ int ferrompi_reduce_scatter_block_init(
 
 #else /* !FERROMPI_HAVE_MPI4_COLLECTIVES */
 
-int ferrompi_barrier_init(int32_t comm_handle, int64_t* request_handle) {
+int ferrompi_barrier_init(int64_t comm_handle, int64_t* request_handle) {
     (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
 }
 
 int ferrompi_bcast_init(void* buf, int64_t count, int32_t datatype_tag, int32_t root,
-                        int32_t comm_handle, int64_t* request_handle) {
+                        int64_t comm_handle, int64_t* request_handle) {
     (void)buf; (void)count; (void)datatype_tag; (void)root; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
 }
 
 int ferrompi_allreduce_init(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag,
-                            int32_t op, int32_t comm_handle, int64_t* request_handle) {
-    (void)sendbuf; (void)recvbuf; (void)count; (void)datatype_tag; (void)op; (void)comm_handle; (void)request_handle;
+                            int32_t op, int64_t user_op, int64_t comm_handle, int64_t* request_handle) {
+    (void)sendbuf; (void)recvbuf; (void)count; (void)datatype_tag; (void)op; (void)user_op; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
 }
 
 int ferrompi_gather_init(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount,
-                         int32_t datatype_tag, int32_t root, int32_t comm_handle, int64_t* request_handle) {
+                         int32_t datatype_tag, int32_t root, int64_t comm_handle, int64_t* request_handle) {
     (void)sendbuf; (void)sendcount; (void)recvbuf; (void)recvcount;
     (void)datatype_tag; (void)root; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
 }
 
 int ferrompi_reduce_init(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag,
-                         int32_t op, int32_t root, int32_t comm_handle, int64_t* request_handle) {
+                         int32_t op, int64_t user_op, int32_t root, int64_t comm_handle, int64_t* request_handle) {
     (void)sendbuf; (void)recvbuf; (void)count; (void)datatype_tag;
-    (void)op; (void)root; (void)comm_handle; (void)request_handle;
+    (void)op; (void)user_op; (void)root; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
 }
 
 int ferrompi_scatter_init(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount,
-                          int32_t datatype_tag, int32_t root, int32_t comm_handle, int64_t* request_handle) {
+                          int32_t datatype_tag, int32_t root, int64_t comm_handle, int64_t* request_handle) {
     (void)sendbuf; (void)sendcount; (void)recvbuf; (void)recvcount;
     (void)datatype_tag; (void)root; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
 }
 
 int ferrompi_allgather_init(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount,
-                            int32_t datatype_tag, int32_t comm_handle, int64_t* request_handle) {
+                            int32_t datatype_tag, int64_t comm_handle, int64_t* request_handle) {
     (void)sendbuf; (void)sendcount; (void)recvbuf; (void)recvcount;
     (void)datatype_tag; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
 }
 
 int ferrompi_scan_init(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag,
-                       int32_t op, int32_t comm_handle, int64_t* request_handle) {
+                       int32_t op, int64_t user_op, int64_t comm_handle, int64_t* request_handle) {
     (void)sendbuf; (void)recvbuf; (void)count; (void)datatype_tag;
-    (void)op; (void)comm_handle; (void)request_handle;
+    (void)op; (void)user_op; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
 }
 
 int ferrompi_exscan_init(const void* sendbuf, void* recvbuf, int64_t count, int32_t datatype_tag,
-                         int32_t op, int32_t comm_handle, int64_t* request_handle) {
+                         int32_t op, int64_t user_op, int64_t comm_handle, int64_t* request_handle) {
     (void)sendbuf; (void)recvbuf; (void)count; (void)datatype_tag;
-    (void)op; (void)comm_handle; (void)request_handle;
+    (void)op; (void)user_op; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
 }
 
 int ferrompi_alltoall_init(const void* sendbuf, int64_t sendcount, void* recvbuf, int64_t recvcount,
-                           int32_t datatype_tag, int32_t comm_handle, int64_t* request_handle) {
+                           int32_t datatype_tag, int64_t comm_handle, int64_t* request_handle) {
     (void)sendbuf; (void)sendcount; (void)recvbuf; (void)recvcount;
     (void)datatype_tag; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
@@ -3231,7 +2626,7 @@ int ferrompi_alltoall_init(const void* sendbuf, int64_t sendcount, void* recvbuf
 
 int ferrompi_gatherv_init(const void* sendbuf, int64_t sendcount, void* recvbuf,
                           const int32_t* recvcounts, const int32_t* displs,
-                          int32_t datatype_tag, int32_t root, int32_t comm_handle, int64_t* request_handle) {
+                          int32_t datatype_tag, int32_t root, int64_t comm_handle, int64_t* request_handle) {
     (void)sendbuf; (void)sendcount; (void)recvbuf; (void)recvcounts; (void)displs;
     (void)datatype_tag; (void)root; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
@@ -3239,7 +2634,7 @@ int ferrompi_gatherv_init(const void* sendbuf, int64_t sendcount, void* recvbuf,
 
 int ferrompi_scatterv_init(const void* sendbuf, const int32_t* sendcounts, const int32_t* displs,
                            void* recvbuf, int64_t recvcount,
-                           int32_t datatype_tag, int32_t root, int32_t comm_handle, int64_t* request_handle) {
+                           int32_t datatype_tag, int32_t root, int64_t comm_handle, int64_t* request_handle) {
     (void)sendbuf; (void)sendcounts; (void)displs; (void)recvbuf; (void)recvcount;
     (void)datatype_tag; (void)root; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
@@ -3247,7 +2642,7 @@ int ferrompi_scatterv_init(const void* sendbuf, const int32_t* sendcounts, const
 
 int ferrompi_allgatherv_init(const void* sendbuf, int64_t sendcount, void* recvbuf,
                              const int32_t* recvcounts, const int32_t* displs,
-                             int32_t datatype_tag, int32_t comm_handle, int64_t* request_handle) {
+                             int32_t datatype_tag, int64_t comm_handle, int64_t* request_handle) {
     (void)sendbuf; (void)sendcount; (void)recvbuf; (void)recvcounts; (void)displs;
     (void)datatype_tag; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
@@ -3255,17 +2650,17 @@ int ferrompi_allgatherv_init(const void* sendbuf, int64_t sendcount, void* recvb
 
 int ferrompi_alltoallv_init(const void* sendbuf, const int32_t* sendcounts, const int32_t* sdispls,
                             void* recvbuf, const int32_t* recvcounts, const int32_t* rdispls,
-                            int32_t datatype_tag, int32_t comm_handle, int64_t* request_handle) {
+                            int32_t datatype_tag, int64_t comm_handle, int64_t* request_handle) {
     (void)sendbuf; (void)sendcounts; (void)sdispls; (void)recvbuf; (void)recvcounts; (void)rdispls;
     (void)datatype_tag; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
 }
 
 int ferrompi_reduce_scatter_block_init(const void* sendbuf, void* recvbuf, int64_t recvcount,
-                                       int32_t datatype_tag, int32_t op, int32_t comm_handle,
+                                       int32_t datatype_tag, int32_t op, int64_t user_op, int64_t comm_handle,
                                        int64_t* request_handle) {
     (void)sendbuf; (void)recvbuf; (void)recvcount; (void)datatype_tag;
-    (void)op; (void)comm_handle; (void)request_handle;
+    (void)op; (void)user_op; (void)comm_handle; (void)request_handle;
     return FERROMPI_ERR_NOT_SUPPORTED;
 }
 
@@ -3275,57 +2670,55 @@ int ferrompi_reduce_scatter_block_init(const void* sendbuf, void* recvbuf, int64
  * Group Operations
  * ============================================================ */
 
-int ferrompi_comm_group(int32_t comm_handle, int32_t* group_handle) {
-    MPI_Comm comm = get_comm(comm_handle);
+int ferrompi_comm_group(int64_t comm_handle, int64_t* group) {
+    MPI_Comm comm = comm_in(comm_handle);
     if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
     MPI_Group g;
     int ret;
     GROUP_CALL(ret, MPI_Comm_group(comm, &g));
     if (ret != MPI_SUCCESS) return ret;
-    return store_group(g, group_handle);
+    *group = group_out(g);
+    return MPI_SUCCESS;
 }
 
-int ferrompi_group_incl(int32_t group_handle, int32_t n, const int32_t* ranks, int32_t* newgroup_handle) {
+int ferrompi_group_incl(int64_t group_handle, int32_t n, const int32_t* ranks, int64_t* newgroup) {
     if (n < 0) {
         return MPI_ERR_ARG;
     }
-    MPI_Group group = get_group(group_handle);
-    MPI_Group newgroup;
+    MPI_Group group = group_in(group_handle);
+    MPI_Group new_grp;
     int ret;
-    GROUP_CALL(ret, MPI_Group_incl(group, (int)n, (const int*)ranks, &newgroup));
+    GROUP_CALL(ret, MPI_Group_incl(group, (int)n, (const int*)ranks, &new_grp));
     if (ret != MPI_SUCCESS) return ret;
-    return store_group(newgroup, newgroup_handle);
+    *newgroup = group_out(new_grp);
+    return MPI_SUCCESS;
 }
 
-int ferrompi_group_excl(int32_t group_handle, int32_t n, const int32_t* ranks, int32_t* newgroup_handle) {
+int ferrompi_group_excl(int64_t group_handle, int32_t n, const int32_t* ranks, int64_t* newgroup) {
     if (n < 0) {
         return MPI_ERR_ARG;
     }
-    MPI_Group group = get_group(group_handle);
-    MPI_Group newgroup;
+    MPI_Group group = group_in(group_handle);
+    MPI_Group new_grp;
     int ret;
-    GROUP_CALL(ret, MPI_Group_excl(group, (int)n, (const int*)ranks, &newgroup));
+    GROUP_CALL(ret, MPI_Group_excl(group, (int)n, (const int*)ranks, &new_grp));
     if (ret != MPI_SUCCESS) return ret;
-    return store_group(newgroup, newgroup_handle);
+    *newgroup = group_out(new_grp);
+    return MPI_SUCCESS;
 }
 
-int ferrompi_group_free(int32_t group_handle) {
-    // Handle 0 is MPI_GROUP_EMPTY, which is never freed.
-    if (group_handle <= 0) {
+// MPI_GROUP_EMPTY is predefined and the user must not free it (MPI-4.1 2.5.1),
+// and MPI_GROUP_NULL is no group: neither reaches MPI_Group_free.
+int ferrompi_group_free(int64_t group_handle) {
+    MPI_Group group = group_in(group_handle);
+    if (group == MPI_GROUP_EMPTY || group == MPI_GROUP_NULL) {
         return MPI_SUCCESS;
     }
-    if (group_handle >= MAX_GROUPS ||
-            !atomic_load_explicit(&group_used[group_handle],
-                                  memory_order_acquire)) {
-        return MPI_SUCCESS;
-    }
-    int ret = MPI_Group_free(&group_table[group_handle]);
-    free_group(group_handle);
-    return ret;
+    return MPI_Group_free(&group);
 }
 
-int ferrompi_group_size(int32_t group_handle, int32_t* size) {
-    MPI_Group group = get_group(group_handle);
+int ferrompi_group_size(int64_t group_handle, int32_t* size) {
+    MPI_Group group = group_in(group_handle);
     int s;
     int ret = MPI_Group_size(group, &s);
     if (ret == MPI_SUCCESS) {
@@ -3334,8 +2727,8 @@ int ferrompi_group_size(int32_t group_handle, int32_t* size) {
     return ret;
 }
 
-int ferrompi_group_rank(int32_t group_handle, int32_t* rank) {
-    MPI_Group group = get_group(group_handle);
+int ferrompi_group_rank(int64_t group_handle, int32_t* rank) {
+    MPI_Group group = group_in(group_handle);
     int r;
     int ret = MPI_Group_rank(group, &r);
     if (ret == MPI_SUCCESS) {
@@ -3345,68 +2738,73 @@ int ferrompi_group_rank(int32_t group_handle, int32_t* rank) {
     return ret;
 }
 
-int ferrompi_group_union(int32_t g1_h, int32_t g2_h, int32_t* out_h) {
-    MPI_Group g1 = get_group(g1_h);
-    MPI_Group g2 = get_group(g2_h);
+int ferrompi_group_union(int64_t g1_h, int64_t g2_h, int64_t* newgroup) {
+    MPI_Group g1 = group_in(g1_h);
+    MPI_Group g2 = group_in(g2_h);
     if (g1 == MPI_GROUP_NULL || g2 == MPI_GROUP_NULL) return MPI_ERR_ARG;
     MPI_Group new_grp;
     int ret;
     GROUP_CALL(ret, MPI_Group_union(g1, g2, &new_grp));
     if (ret != MPI_SUCCESS) return ret;
-    return store_group(new_grp, out_h);
+    *newgroup = group_out(new_grp);
+    return MPI_SUCCESS;
 }
 
-int ferrompi_group_intersection(int32_t g1_h, int32_t g2_h, int32_t* out_h) {
-    MPI_Group g1 = get_group(g1_h);
-    MPI_Group g2 = get_group(g2_h);
+int ferrompi_group_intersection(int64_t g1_h, int64_t g2_h, int64_t* newgroup) {
+    MPI_Group g1 = group_in(g1_h);
+    MPI_Group g2 = group_in(g2_h);
     if (g1 == MPI_GROUP_NULL || g2 == MPI_GROUP_NULL) return MPI_ERR_ARG;
     MPI_Group new_grp;
     int ret;
     GROUP_CALL(ret, MPI_Group_intersection(g1, g2, &new_grp));
     if (ret != MPI_SUCCESS) return ret;
-    return store_group(new_grp, out_h);
+    *newgroup = group_out(new_grp);
+    return MPI_SUCCESS;
 }
 
-int ferrompi_group_difference(int32_t g1_h, int32_t g2_h, int32_t* out_h) {
-    MPI_Group g1 = get_group(g1_h);
-    MPI_Group g2 = get_group(g2_h);
+int ferrompi_group_difference(int64_t g1_h, int64_t g2_h, int64_t* newgroup) {
+    MPI_Group g1 = group_in(g1_h);
+    MPI_Group g2 = group_in(g2_h);
     if (g1 == MPI_GROUP_NULL || g2 == MPI_GROUP_NULL) return MPI_ERR_ARG;
     MPI_Group new_grp;
     int ret;
     GROUP_CALL(ret, MPI_Group_difference(g1, g2, &new_grp));
     if (ret != MPI_SUCCESS) return ret;
-    return store_group(new_grp, out_h);
+    *newgroup = group_out(new_grp);
+    return MPI_SUCCESS;
 }
 
-int ferrompi_group_range_incl(int32_t g_h, int32_t n,
+int ferrompi_group_range_incl(int64_t g_h, int32_t n,
                                const int32_t* ranges_flat,
-                               int32_t* out_h) {
+                               int64_t* newgroup) {
     if (n < 0) return MPI_ERR_ARG;
-    MPI_Group g = get_group(g_h);
+    MPI_Group g = group_in(g_h);
     if (g == MPI_GROUP_NULL) return MPI_ERR_ARG;
     MPI_Group new_grp;
     int ret;
     GROUP_CALL(ret, MPI_Group_range_incl(g, n, (int (*)[3])ranges_flat, &new_grp));
     if (ret != MPI_SUCCESS) return ret;
-    return store_group(new_grp, out_h);
+    *newgroup = group_out(new_grp);
+    return MPI_SUCCESS;
 }
 
-int ferrompi_group_range_excl(int32_t g_h, int32_t n,
+int ferrompi_group_range_excl(int64_t g_h, int32_t n,
                                const int32_t* ranges_flat,
-                               int32_t* out_h) {
+                               int64_t* newgroup) {
     if (n < 0) return MPI_ERR_ARG;
-    MPI_Group g = get_group(g_h);
+    MPI_Group g = group_in(g_h);
     if (g == MPI_GROUP_NULL) return MPI_ERR_ARG;
     MPI_Group new_grp;
     int ret;
     GROUP_CALL(ret, MPI_Group_range_excl(g, n, (int (*)[3])ranges_flat, &new_grp));
     if (ret != MPI_SUCCESS) return ret;
-    return store_group(new_grp, out_h);
+    *newgroup = group_out(new_grp);
+    return MPI_SUCCESS;
 }
 
-int ferrompi_group_compare(int32_t g1_h, int32_t g2_h, int32_t* result) {
-    MPI_Group g1 = get_group(g1_h);
-    MPI_Group g2 = get_group(g2_h);
+int ferrompi_group_compare(int64_t g1_h, int64_t g2_h, int32_t* result) {
+    MPI_Group g1 = group_in(g1_h);
+    MPI_Group g2 = group_in(g2_h);
     if (g1 == MPI_GROUP_NULL || g2 == MPI_GROUP_NULL) return MPI_ERR_ARG;
     int mpi_result;
     int ret;
@@ -3419,12 +2817,12 @@ int ferrompi_group_compare(int32_t g1_h, int32_t g2_h, int32_t* result) {
     return MPI_SUCCESS;
 }
 
-int ferrompi_group_translate_ranks(int32_t g1_h, int32_t n,
+int ferrompi_group_translate_ranks(int64_t g1_h, int32_t n,
                                    const int32_t* ranks1,
-                                   int32_t g2_h, int32_t* ranks2) {
+                                   int64_t g2_h, int32_t* ranks2) {
     if (n < 0) return MPI_ERR_ARG;
-    MPI_Group g1 = get_group(g1_h);
-    MPI_Group g2 = get_group(g2_h);
+    MPI_Group g1 = group_in(g1_h);
+    MPI_Group g2 = group_in(g2_h);
     if (g1 == MPI_GROUP_NULL || g2 == MPI_GROUP_NULL) return MPI_ERR_ARG;
     int ret;
     GROUP_CALL(ret, MPI_Group_translate_ranks(g1, n, ranks1, g2, ranks2));
@@ -3493,85 +2891,70 @@ int32_t ferrompi_error_class_index(int error_class) {
  * Request Management
  * ============================================================ */
 
-// Copies each request's post-call MPI_Request value back into its handle's
-// request-table slot, whatever the batch call's return code, and frees the
-// slot when MPI nulled it there, marking done[i]. The caller has already set
-// done[i] for the requests the call itself reported complete — this is what
-// covers persistent requests, since MPI leaves those inactive rather than
-// null on completion; for one of those, this also clears its REQUEST_ACTIVE
-// bit. A handle that does not resolve through get_request_ptr (the -1
-// sentinel, or a stale/bad handle) is skipped.
-static void write_back(int64_t count, const int64_t* handles,
+// Writes one request's post-call MPI_Request value back into the caller's
+// entry, whatever the batch call's return code, and returns its done flag: set
+// only for an entry that was not FERROMPI_HANDLE_NULL on entry and that MPI
+// completed. completed says whether the call itself reported the request
+// complete, which is what covers persistent requests, since MPI leaves those
+// inactive rather than null on completion; a request MPI nulled is complete
+// too. *request still holds the entry value on arrival.
+static inline uint8_t write_back_one(int64_t* request, MPI_Request req, int completed) {
+    uint8_t done = *request != FERROMPI_HANDLE_NULL
+        && (completed || req == MPI_REQUEST_NULL);
+    *request = request_out(req);
+    return done;
+}
+
+// write_back_one over a batch whose done[i] already holds each request's
+// completed flag.
+static void write_back(int64_t count, int64_t* requests,
                         const MPI_Request* reqs, uint8_t* done) {
     for (int64_t i = 0; i < count; i++) {
-        MPI_Request* req = get_request_ptr(handles[i]);
-        if (!req) continue;
-        *req = reqs[i];
-        if (*req == MPI_REQUEST_NULL) {
-            free_request(handles[i]);
-            done[i] = 1;
-        } else if (done[i]) {
-            mark_inactive(handles[i]);
-        }
+        done[i] = write_back_one(&requests[i], reqs[i], done[i]);
     }
 }
 
-int ferrompi_wait(int64_t request_handle, ferrompi_status* status) {
-    int64_t slot = request_slot(request_handle);
-    if (slot < 0) {
-        return MPI_ERR_REQUEST;
-    }
-    MPI_Request* req = &request_table[slot];
-    MPI_Datatype dt = request_dtype[slot];
+int ferrompi_wait(int64_t* request, int64_t recv_type, ferrompi_status* status) {
+    MPI_Request req = request_in(*request);
     MPI_Status st;
-    int ret = MPI_Wait(req, status ? &st : MPI_STATUS_IGNORE);
+    int ret = MPI_Wait(&req, status ? &st : MPI_STATUS_IGNORE);
     abort_if_pending_after_failure(ret);
     if (status && ret == MPI_SUCCESS) {
-        completion_status(dt, &st, status);
+        completion_status(recv_type_in(recv_type), &st, status);
     }
     // MPI_Wait completed the request whatever it returned: a nonblocking
-    // request is freed; a persistent one is inactive, or freed too by Open
-    // MPI when it failed.
-    if (*req == MPI_REQUEST_NULL) {
-        free_request(request_handle);
-    } else {
-        mark_inactive(request_handle);
-    }
+    // request is null; a persistent one is inactive, or null too where the
+    // library frees a failed persistent request (Open MPI 4.1 and 5.0; Open
+    // MPI 6 leaves it inactive). The caller's copy follows either way.
+    *request = request_out(req);
     return ret;
 }
 
-int ferrompi_test(int64_t request_handle, int32_t* flag, ferrompi_status* status) {
-    int64_t slot = request_slot(request_handle);
-    if (slot < 0) {
-        return MPI_ERR_REQUEST;
-    }
-    MPI_Request* req = &request_table[slot];
-    MPI_Datatype dt = request_dtype[slot];
+int ferrompi_test(int64_t* request, int64_t recv_type, int32_t* flag,
+                  ferrompi_status* status) {
+    MPI_Request req = request_in(*request);
     MPI_Status st;
     int f = 0;
-    int ret = MPI_Test(req, &f, status ? &st : MPI_STATUS_IGNORE);
+    int ret = MPI_Test(&req, &f, status ? &st : MPI_STATUS_IGNORE);
     abort_if_pending_after_failure(ret);
     if (status && f && ret == MPI_SUCCESS) {
-        completion_status(dt, &st, status);
+        completion_status(recv_type_in(recv_type), &st, status);
     }
     // MPI frees a nonblocking request that completes whether or not MPI_Test
     // itself reports an error (e.g. a truncated receive still nulls the
-    // request), so free the slot and report completion on that condition
-    // rather than on ret == MPI_SUCCESS. A persistent request MPI completed
-    // with an error is inactive too, so flag reports f whatever ret is.
-    if (*req == MPI_REQUEST_NULL) {
-        free_request(request_handle);
-        *flag = 1;
-    } else {
-        *flag = f;
-        if (f) {
-            mark_inactive(request_handle);
-        }
-    }
+    // request), so completion is read off the null value rather than off
+    // ret == MPI_SUCCESS. A persistent request MPI completed with an error is
+    // inactive too, so flag reports f whatever ret is.
+    *request = request_out(req);
+    *flag = (req == MPI_REQUEST_NULL) ? 1 : f;
     return ret;
 }
 
-int ferrompi_waitall(int64_t count, const int64_t* request_handles, uint8_t* done,
+// The batch calls copy the caller's values into a native MPI_Request scratch
+// (stack up to FERROMPI_REQ_STACK, heap above) and write them back after the
+// call. They never cast the int64_t array to MPI_Request*: that would break
+// strict aliasing, and an MPICH request is 4 bytes.
+int ferrompi_waitall(int64_t count, int64_t* requests, uint8_t* done,
                       int64_t* failed_index) {
     *failed_index = -1;
     if (count <= 0) return MPI_SUCCESS;
@@ -3594,20 +2977,9 @@ int ferrompi_waitall(int64_t count, const int64_t* request_handles, uint8_t* don
     }
 
     for (int64_t i = 0; i < count; i++) {
-        done[i] = 0;
         // Insurance: MPI_ERR_PENDING if a library leaves this status unfilled.
         sts[i].MPI_ERROR = MPI_ERR_PENDING;
-        if (request_handles[i] == -1) {
-            reqs[i] = MPI_REQUEST_NULL;
-            continue;
-        }
-        MPI_Request* req = get_request_ptr(request_handles[i]);
-        if (!req) {
-            if (sts != stack_sts) free(sts);
-            if (reqs != stack_reqs) free(reqs);
-            return MPI_ERR_REQUEST;
-        }
-        reqs[i] = *req;
+        reqs[i] = request_in(requests[i]);
     }
 
     int ret = MPI_Waitall((int)count, reqs, sts);
@@ -3618,34 +2990,42 @@ int ferrompi_waitall(int64_t count, const int64_t* request_handles, uint8_t* don
         }
     }
 
-    // Whatever ret is, mark done[i] for every request MPI completed: all of
-    // them on success, or on MPI_ERR_IN_STATUS the ones whose own status
-    // error is not MPI_ERR_PENDING. After a failure the library reports the
-    // rest MPI_ERR_PENDING: Open MPI's MPI_Waitall returns at the first error,
-    // with those requests still incomplete; MPICH's returns only after every
-    // request completed, with its MPI_ERR_PENDING entry complete but not yet
-    // processed. A second MPI_Waitall over the remainder completes both.
-    for (int64_t i = 0; i < count; i++) {
-        done[i] = (ret == MPI_SUCCESS)
-            || (ret == MPI_ERR_IN_STATUS && sts[i].MPI_ERROR != MPI_ERR_PENDING);
-    }
-    write_back(count, request_handles, reqs, done);
-
-    // Report the first request whose own status carries the real error, so
-    // the caller sees that request's class/code instead of the opaque
+    // One pass over the batch writes each request back and finds the first
+    // failed one.
+    //
+    // A request counts as completed when ret is MPI_SUCCESS, or when ret is
+    // MPI_ERR_IN_STATUS and its own status error is not MPI_ERR_PENDING; under
+    // any other ret only a request MPI nulled is done. After a failure the
+    // library reports the rest MPI_ERR_PENDING: Open MPI's MPI_Waitall returns
+    // at the first error, with those requests still incomplete; MPICH's
+    // returns only after every request completed, with its MPI_ERR_PENDING
+    // entry complete but not yet processed. A second MPI_Waitall over the
+    // remainder completes both.
+    //
+    // The first request whose own status carries the real error is reported,
+    // so the caller sees that request's class/code instead of the opaque
     // MPI_ERR_IN_STATUS wrapper. Open MPI can also return MPI_SUCCESS for
     // persistent requests that had already finished and leave a failed
     // request's error only in its status; a conforming MPI leaves the
     // MPI_ERR_PENDING pre-fill or writes MPI_SUCCESS there, so the scan
     // cannot misfire on success.
-    if (ret == MPI_ERR_IN_STATUS || ret == MPI_SUCCESS) {
-        for (int64_t i = 0; i < count; i++) {
-            if (sts[i].MPI_ERROR != MPI_SUCCESS && sts[i].MPI_ERROR != MPI_ERR_PENDING) {
-                *failed_index = i;
-                ret = sts[i].MPI_ERROR;
-                break;
-            }
+    int scan = ret == MPI_ERR_IN_STATUS || ret == MPI_SUCCESS;
+    int64_t failed = -1;
+    int failed_error = MPI_SUCCESS;
+    for (int64_t i = 0; i < count; i++) {
+        int error = sts[i].MPI_ERROR;
+        int completed = ret == MPI_SUCCESS
+            || (ret == MPI_ERR_IN_STATUS && error != MPI_ERR_PENDING);
+        done[i] = write_back_one(&requests[i], reqs[i], completed);
+        if (scan && error != MPI_SUCCESS && error != MPI_ERR_PENDING) {
+            failed = i;
+            failed_error = error;
+            scan = 0;
         }
+    }
+    if (failed >= 0) {
+        *failed_index = failed;
+        ret = failed_error;
     }
 
     if (sts != stack_sts) free(sts);
@@ -3653,18 +3033,16 @@ int ferrompi_waitall(int64_t count, const int64_t* request_handles, uint8_t* don
     return ret;
 }
 
-int ferrompi_start(int64_t request_handle) {
-    int64_t slot = request_slot(request_handle);
-    if (slot < 0) return MPI_ERR_REQUEST;
-    MPI_Request* req = &request_table[slot];
-    int ret = MPI_Start(req);
-    if (ret == MPI_SUCCESS) {
-        request_state[slot] |= REQUEST_ACTIVE;
-    }
-    return ret;
+// MPI_REQUEST_NULL is erroneous to start or cancel. A request MPI nulled (Open
+// MPI 4.1 and 5.0 free a failed persistent request) is refused with
+// MPI_ERR_REQUEST before MPI is called, as a handle the shim never issued was.
+int ferrompi_start(int64_t request) {
+    if (request == FERROMPI_HANDLE_NULL) return MPI_ERR_REQUEST;
+    MPI_Request req = request_in(request);
+    return MPI_Start(&req);
 }
 
-int ferrompi_startall(int64_t count, const int64_t* request_handles, uint8_t* started) {
+int ferrompi_startall(int64_t count, int64_t* requests, uint8_t* started) {
     if (count <= 0) return MPI_SUCCESS;
     if (count > INT_MAX) return MPI_ERR_COUNT;
 
@@ -3675,12 +3053,11 @@ int ferrompi_startall(int64_t count, const int64_t* request_handles, uint8_t* st
     if (!reqs) return MPI_ERR_NO_MEM;
 
     for (int64_t i = 0; i < count; i++) {
-        MPI_Request* req = get_request_ptr(request_handles[i]);
-        if (!req) {
+        if (requests[i] == FERROMPI_HANDLE_NULL) {
             if (reqs != stack_reqs) free(reqs);
             return MPI_ERR_REQUEST;
         }
-        reqs[i] = *req;
+        reqs[i] = request_in(requests[i]);
     }
 
     int ret = MPI_Startall((int)count, reqs);
@@ -3689,11 +3066,7 @@ int ferrompi_startall(int64_t count, const int64_t* request_handles, uint8_t* st
     // on each request, in some order), so every request it was given counts as
     // started: a later wait on one that never started returns at once.
     for (int64_t i = 0; i < count; i++) {
-        int64_t slot = request_slot(request_handles[i]);
-        if (slot < 0) continue;
-        MPI_Request* req = &request_table[slot];
-        *req = reqs[i];
-        request_state[slot] |= REQUEST_ACTIVE;
+        requests[i] = request_out(reqs[i]);
         started[i] = 1;
     }
 
@@ -3701,32 +3074,25 @@ int ferrompi_startall(int64_t count, const int64_t* request_handles, uint8_t* st
     return ret;
 }
 
-int ferrompi_request_free(int64_t request_handle) {
-    MPI_Request* req = get_request_ptr(request_handle);
-    if (!req) {
-        return MPI_SUCCESS;  // Already freed
+int ferrompi_request_free(int64_t request) {
+    if (request == FERROMPI_HANDLE_NULL) {
+        return MPI_SUCCESS;
     }
-    if (*req != MPI_REQUEST_NULL) {
-        int ret = MPI_Request_free(req);
-        if (ret != MPI_SUCCESS) return ret;
-    }
-    free_request(request_handle);
-    return MPI_SUCCESS;
+    MPI_Request req = request_from_i64(request);
+    return MPI_Request_free(&req);
 }
 
-int ferrompi_request_get_status(int64_t request_handle, int32_t* flag) {
-    MPI_Request* req = get_request_ptr(request_handle);
-    if (!req) return MPI_ERR_REQUEST;
-    int f;
-    int ret = MPI_Request_get_status(*req, &f, MPI_STATUS_IGNORE);
-    *flag = (int32_t)f;
+int ferrompi_request_get_status(int64_t request, int32_t* flag) {
+    int f = 0;
+    int ret = MPI_Request_get_status(request_in(request), &f, MPI_STATUS_IGNORE);
+    if (ret == MPI_SUCCESS) *flag = (int32_t)f;
     return ret;
 }
 
-int ferrompi_cancel(int64_t request_handle) {
-    MPI_Request* req = get_request_ptr(request_handle);
-    if (!req) return MPI_ERR_REQUEST;
-    return MPI_Cancel(req);
+int ferrompi_cancel(int64_t request) {
+    if (request == FERROMPI_HANDLE_NULL) return MPI_ERR_REQUEST;
+    MPI_Request req = request_in(request);
+    return MPI_Cancel(&req);
 }
 
 /* MPI-4.1 §3.7.5: outcount is MPI_UNDEFINED or in [0, count], and each
@@ -3741,7 +3107,7 @@ static int some_result_in_range(int64_t count, int out, const int* indices) {
     return 1;
 }
 
-int ferrompi_waitany(int64_t count, const int64_t* request_handles,
+int ferrompi_waitany(int64_t count, int64_t* requests, const int64_t* recv_types,
                      int32_t* index, uint8_t* done, ferrompi_status* status) {
     *index = -1;
     if (count <= 0) { return MPI_SUCCESS; }
@@ -3753,13 +3119,7 @@ int ferrompi_waitany(int64_t count, const int64_t* request_handles,
     if (!reqs) return MPI_ERR_NO_MEM;
     for (int64_t i = 0; i < count; i++) {
         done[i] = 0;
-        if (request_handles[i] == -1) {
-            reqs[i] = MPI_REQUEST_NULL;
-            continue;
-        }
-        MPI_Request* req = get_request_ptr(request_handles[i]);
-        if (!req) { if (reqs != stack_reqs) free(reqs); return MPI_ERR_REQUEST; }
-        reqs[i] = *req;
+        reqs[i] = request_in(requests[i]);
     }
     int idx = MPI_UNDEFINED;
     MPI_Status st;
@@ -3774,18 +3134,16 @@ int ferrompi_waitany(int64_t count, const int64_t* request_handles,
         done[idx] = 1;
     }
     *index = (idx == MPI_UNDEFINED) ? -1 : (int32_t)idx;
-    // MPI fills only the status of the returned index (MPI-4.1 3.7.5). The
-    // slot is still live here: only write_back frees it.
+    // MPI fills only the status of the returned index (MPI-4.1 3.7.5).
     if (status && ret == MPI_SUCCESS && idx != MPI_UNDEFINED) {
-        int64_t slot = request_slot(request_handles[idx]);
-        completion_status(slot < 0 ? MPI_DATATYPE_NULL : request_dtype[slot], &st, status);
+        completion_status(recv_type_in(recv_types[idx]), &st, status);
     }
-    write_back(count, request_handles, reqs, done);
+    write_back(count, requests, reqs, done);
     if (reqs != stack_reqs) free(reqs);
     return ret;
 }
 
-int ferrompi_waitsome(int64_t count, const int64_t* request_handles,
+int ferrompi_waitsome(int64_t count, int64_t* requests, const int64_t* recv_types,
                       int64_t* outcount, int32_t* indices, uint8_t* done,
                       ferrompi_status* statuses) {
     if (count <= 0) { *outcount = -1; return MPI_SUCCESS; }
@@ -3811,18 +3169,7 @@ int ferrompi_waitsome(int64_t count, const int64_t* request_handles,
     }
     for (int64_t i = 0; i < count; i++) {
         done[i] = 0;
-        if (request_handles[i] == -1) {
-            reqs[i] = MPI_REQUEST_NULL;
-            continue;
-        }
-        MPI_Request* req = get_request_ptr(request_handles[i]);
-        if (!req) {
-            if (sts != stack_sts) free(sts);
-            if (tmp_indices != stack_idx) free(tmp_indices);
-            if (reqs != stack_reqs) free(reqs);
-            return MPI_ERR_REQUEST;
-        }
-        reqs[i] = *req;
+        reqs[i] = request_in(requests[i]);
     }
     int out = MPI_UNDEFINED;
     int ret = MPI_Waitsome((int)count, reqs, &out, tmp_indices, sts);
@@ -3843,8 +3190,8 @@ int ferrompi_waitsome(int64_t count, const int64_t* request_handles,
         *outcount = (int64_t)out;
         // MPI writes sts[0..out) for these two returns only (MPI-4.1 3.2.5,
         // 3.7.5). statuses[k] belongs to request indices[k] (completion
-        // order, not caller order), and that request's slot is still live
-        // here: only write_back frees it.
+        // order, not caller order), whose receive datatype is
+        // recv_types[indices[k]].
         int in_status = (ret == MPI_ERR_IN_STATUS);
         int filled = in_status || ret == MPI_SUCCESS;
         int any_failed = 0;
@@ -3852,8 +3199,7 @@ int ferrompi_waitsome(int64_t count, const int64_t* request_handles,
             indices[i] = (int32_t)tmp_indices[i];
             done[tmp_indices[i]] = 1;
             if (!filled) continue;
-            int64_t slot = request_slot(request_handles[tmp_indices[i]]);
-            completion_status(slot < 0 ? MPI_DATATYPE_NULL : request_dtype[slot], &sts[i],
+            completion_status(recv_type_in(recv_types[tmp_indices[i]]), &sts[i],
                               &statuses[i]);
             // MPI_ERROR holds a code and is valid only after MPI_ERR_IN_STATUS.
             if (in_status && sts[i].MPI_ERROR != MPI_SUCCESS) {
@@ -3866,7 +3212,7 @@ int ferrompi_waitsome(int64_t count, const int64_t* request_handles,
         // statuses do not carry, so it stays an error.
         if (in_status && any_failed) ret = MPI_SUCCESS;
     }
-    write_back(count, request_handles, reqs, done);
+    write_back(count, requests, reqs, done);
 
     if (sts != stack_sts) free(sts);
     if (tmp_indices != stack_idx) free(tmp_indices);
@@ -3874,7 +3220,7 @@ int ferrompi_waitsome(int64_t count, const int64_t* request_handles,
     return ret;
 }
 
-int ferrompi_testany(int64_t count, const int64_t* request_handles,
+int ferrompi_testany(int64_t count, int64_t* requests, const int64_t* recv_types,
                      int32_t* index, int32_t* flag, uint8_t* done,
                      ferrompi_status* status) {
     *index = -1;
@@ -3887,13 +3233,7 @@ int ferrompi_testany(int64_t count, const int64_t* request_handles,
     if (!reqs) return MPI_ERR_NO_MEM;
     for (int64_t i = 0; i < count; i++) {
         done[i] = 0;
-        if (request_handles[i] == -1) {
-            reqs[i] = MPI_REQUEST_NULL;
-            continue;
-        }
-        MPI_Request* req = get_request_ptr(request_handles[i]);
-        if (!req) { if (reqs != stack_reqs) free(reqs); return MPI_ERR_REQUEST; }
-        reqs[i] = *req;
+        reqs[i] = request_in(requests[i]);
     }
     int idx = MPI_UNDEFINED;
     int f = 0;
@@ -3909,18 +3249,16 @@ int ferrompi_testany(int64_t count, const int64_t* request_handles,
     }
     *flag = (int32_t)f;
     *index = (idx == MPI_UNDEFINED) ? -1 : (int32_t)idx;
-    // As in ferrompi_waitany: only the returned index has a status, and its
-    // slot is still live until write_back.
+    // As in ferrompi_waitany: only the returned index has a status.
     if (status && ret == MPI_SUCCESS && f && idx != MPI_UNDEFINED) {
-        int64_t slot = request_slot(request_handles[idx]);
-        completion_status(slot < 0 ? MPI_DATATYPE_NULL : request_dtype[slot], &st, status);
+        completion_status(recv_type_in(recv_types[idx]), &st, status);
     }
-    write_back(count, request_handles, reqs, done);
+    write_back(count, requests, reqs, done);
     if (reqs != stack_reqs) free(reqs);
     return ret;
 }
 
-int ferrompi_testsome(int64_t count, const int64_t* request_handles,
+int ferrompi_testsome(int64_t count, int64_t* requests, const int64_t* recv_types,
                       int64_t* outcount, int32_t* indices, uint8_t* done,
                       ferrompi_status* statuses) {
     if (count <= 0) { *outcount = -1; return MPI_SUCCESS; }
@@ -3946,18 +3284,7 @@ int ferrompi_testsome(int64_t count, const int64_t* request_handles,
     }
     for (int64_t i = 0; i < count; i++) {
         done[i] = 0;
-        if (request_handles[i] == -1) {
-            reqs[i] = MPI_REQUEST_NULL;
-            continue;
-        }
-        MPI_Request* req = get_request_ptr(request_handles[i]);
-        if (!req) {
-            if (sts != stack_sts) free(sts);
-            if (tmp_indices != stack_idx) free(tmp_indices);
-            if (reqs != stack_reqs) free(reqs);
-            return MPI_ERR_REQUEST;
-        }
-        reqs[i] = *req;
+        reqs[i] = request_in(requests[i]);
     }
     int out = MPI_UNDEFINED;
     int ret = MPI_Testsome((int)count, reqs, &out, tmp_indices, sts);
@@ -3977,8 +3304,8 @@ int ferrompi_testsome(int64_t count, const int64_t* request_handles,
         *outcount = (int64_t)out;
         // MPI writes sts[0..out) for these two returns only (MPI-4.1 3.2.5,
         // 3.7.5). statuses[k] belongs to request indices[k] (completion
-        // order, not caller order), and that request's slot is still live
-        // here: only write_back frees it.
+        // order, not caller order), whose receive datatype is
+        // recv_types[indices[k]].
         int in_status = (ret == MPI_ERR_IN_STATUS);
         int filled = in_status || ret == MPI_SUCCESS;
         int any_failed = 0;
@@ -3986,8 +3313,7 @@ int ferrompi_testsome(int64_t count, const int64_t* request_handles,
             indices[i] = (int32_t)tmp_indices[i];
             done[tmp_indices[i]] = 1;
             if (!filled) continue;
-            int64_t slot = request_slot(request_handles[tmp_indices[i]]);
-            completion_status(slot < 0 ? MPI_DATATYPE_NULL : request_dtype[slot], &sts[i],
+            completion_status(recv_type_in(recv_types[tmp_indices[i]]), &sts[i],
                               &statuses[i]);
             // MPI_ERROR holds a code and is valid only after MPI_ERR_IN_STATUS.
             if (in_status && sts[i].MPI_ERROR != MPI_SUCCESS) {
@@ -4000,7 +3326,7 @@ int ferrompi_testsome(int64_t count, const int64_t* request_handles,
         // statuses do not carry, so it stays an error.
         if (in_status && any_failed) ret = MPI_SUCCESS;
     }
-    write_back(count, request_handles, reqs, done);
+    write_back(count, requests, reqs, done);
 
     if (sts != stack_sts) free(sts);
     if (tmp_indices != stack_idx) free(tmp_indices);
@@ -4034,8 +3360,9 @@ int ferrompi_testsome(int64_t count, const int64_t* request_handles,
  * barriers. On a failure the window is never freed: MPI_Win_free is
  * collective, and a peer whose own zeroing succeeded still holds a live
  * window that only its own teardown can free. The caller must not call
- * MPI_Win_free here; it reports the leak through FERROMPI_WIN_LEAKED so the
- * Rust side counts the window as alive. */
+ * MPI_Win_free here: it reports the leak through its own *leaked out-flag,
+ * which this helper does not take, so the Rust side counts the window as
+ * alive. */
 static int zero_own_segment(MPI_Win win, MPI_Comm comm, void* base, MPI_Aint size) {
     int ret = MPI_Win_lock_all(MPI_MODE_NOCHECK, win);
     int locked = (ret == MPI_SUCCESS);
@@ -4067,77 +3394,68 @@ static int zero_own_segment(MPI_Win win, MPI_Comm comm, void* base, MPI_Aint siz
     return ret;
 }
 
-int ferrompi_win_allocate_shared(int64_t size, int32_t disp_unit, int32_t comm_handle,
-                                  void** baseptr, int32_t* win_handle, int32_t* unified) {
+int ferrompi_win_allocate_shared(int64_t size, int32_t disp_unit, int64_t comm_handle,
+                                  void** baseptr, int64_t* win, int32_t* unified,
+                                  int32_t* leaked) {
     *unified = 0;
-    MPI_Comm comm = get_comm(comm_handle);
+    *leaked = 0;
+    MPI_Comm comm = comm_in(comm_handle);
     if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
-    MPI_Win win;
-    int ret = MPI_Win_allocate_shared((MPI_Aint)size, disp_unit, MPI_INFO_NULL, comm, baseptr, &win);
+    MPI_Win w;
+    int ret = MPI_Win_allocate_shared((MPI_Aint)size, disp_unit, MPI_INFO_NULL, comm, baseptr, &w);
     if (ret == MPI_SUCCESS) {
-        install_errors_return_win(win);
+        install_errors_return_win(w);
         /* The attribute value is a pointer to an int (MPI-4.1 Table 12.1). A failed or
          * empty query leaves *unified 0, so the query adds no error path. */
         int* model = NULL;
         int flag = 0;
-        int r = MPI_Win_get_attr(win, MPI_WIN_MODEL, &model, &flag);
+        int r = MPI_Win_get_attr(w, MPI_WIN_MODEL, &model, &flag);
         *unified = (r == MPI_SUCCESS && flag && *model == MPI_WIN_UNIFIED);
-        ret = zero_own_segment(win, comm, *baseptr, (MPI_Aint)size);
+        ret = zero_own_segment(w, comm, *baseptr, (MPI_Aint)size);
         if (ret != MPI_SUCCESS) {
-            *win_handle = FERROMPI_WIN_LEAKED;
+            *leaked = 1;
             return ret;
         }
-        *win_handle = alloc_win(win);
-        if (*win_handle < 0) {
-            *win_handle = FERROMPI_WIN_LEAKED;
-            return FERROMPI_ERR_WINDOWS_FULL;
-        }
+        *win = win_out(w);
     }
     return ret;
 }
 
-int ferrompi_win_create(void* base, int64_t size, int32_t disp_unit, int32_t comm_handle,
-                         int32_t* win_handle) {
-    MPI_Comm comm = get_comm(comm_handle);
+int ferrompi_win_create(void* base, int64_t size, int32_t disp_unit, int64_t comm_handle,
+                         int64_t* win) {
+    MPI_Comm comm = comm_in(comm_handle);
     if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
-    MPI_Win win;
-    int ret = MPI_Win_create(base, (MPI_Aint)size, disp_unit, MPI_INFO_NULL, comm, &win);
+    MPI_Win w;
+    int ret = MPI_Win_create(base, (MPI_Aint)size, disp_unit, MPI_INFO_NULL, comm, &w);
     if (ret == MPI_SUCCESS) {
-        install_errors_return_win(win);
-        *win_handle = alloc_win(win);
-        if (*win_handle < 0) {
-            *win_handle = FERROMPI_WIN_LEAKED;
-            return FERROMPI_ERR_WINDOWS_FULL;
-        }
+        install_errors_return_win(w);
+        *win = win_out(w);
     }
     return ret;
 }
 
-int ferrompi_win_allocate(int64_t size, int32_t disp_unit, int32_t comm_handle,
-                           void** baseptr, int32_t* win_handle) {
-    MPI_Comm comm = get_comm(comm_handle);
+int ferrompi_win_allocate(int64_t size, int32_t disp_unit, int64_t comm_handle,
+                           void** baseptr, int64_t* win, int32_t* leaked) {
+    *leaked = 0;
+    MPI_Comm comm = comm_in(comm_handle);
     if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
-    MPI_Win win;
-    int ret = MPI_Win_allocate((MPI_Aint)size, disp_unit, MPI_INFO_NULL, comm, baseptr, &win);
+    MPI_Win w;
+    int ret = MPI_Win_allocate((MPI_Aint)size, disp_unit, MPI_INFO_NULL, comm, baseptr, &w);
     if (ret == MPI_SUCCESS) {
-        install_errors_return_win(win);
-        ret = zero_own_segment(win, comm, *baseptr, (MPI_Aint)size);
+        install_errors_return_win(w);
+        ret = zero_own_segment(w, comm, *baseptr, (MPI_Aint)size);
         if (ret != MPI_SUCCESS) {
-            *win_handle = FERROMPI_WIN_LEAKED;
+            *leaked = 1;
             return ret;
         }
-        *win_handle = alloc_win(win);
-        if (*win_handle < 0) {
-            *win_handle = FERROMPI_WIN_LEAKED;
-            return FERROMPI_ERR_WINDOWS_FULL;
-        }
+        *win = win_out(w);
     }
     return ret;
 }
 
-int ferrompi_win_shared_query(int32_t win_handle, int32_t rank,
+int ferrompi_win_shared_query(int64_t win_handle, int32_t rank,
                                int64_t* size, int32_t* disp_unit, void** baseptr) {
-    MPI_Win win = get_win(win_handle);
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Aint sz;
     int du;
@@ -4149,16 +3467,14 @@ int ferrompi_win_shared_query(int32_t win_handle, int32_t rank,
     return ret;
 }
 
-int ferrompi_win_free(int32_t win_handle) {
-    MPI_Win* winp = get_win_ptr(win_handle);
-    if (!winp) return MPI_SUCCESS;
-    int ret = MPI_Win_free(winp);
-    free_win(win_handle);
-    return ret;
+int ferrompi_win_free(int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
+    if (win == MPI_WIN_NULL) return MPI_SUCCESS;
+    return MPI_Win_free(&win);
 }
 
-int ferrompi_win_fence(int32_t assert_val, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_fence(int32_t assert_val, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_fence(assert_val, win);
 }
@@ -4170,100 +3486,101 @@ void ferrompi_win_fence_mode_values(int32_t* out) {
     out[3] = MPI_MODE_NOSUCCEED;
 }
 
-int ferrompi_win_lock(int32_t lock_type, int32_t rank, int32_t assert_val, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_lock(int32_t lock_type, int32_t rank, int32_t assert_val, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     int mpi_lock = (lock_type == FERROMPI_LOCK_SHARED) ? MPI_LOCK_SHARED : MPI_LOCK_EXCLUSIVE;
     return MPI_Win_lock(mpi_lock, rank, assert_val, win);
 }
 
-int ferrompi_win_unlock(int32_t rank, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_unlock(int32_t rank, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_unlock(rank, win);
 }
 
-int ferrompi_win_lock_all(int32_t assert_val, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_lock_all(int32_t assert_val, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_lock_all(assert_val, win);
 }
 
-int ferrompi_win_unlock_all(int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_unlock_all(int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_unlock_all(win);
 }
 
-int ferrompi_win_flush(int32_t rank, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_flush(int32_t rank, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_flush(rank, win);
 }
 
-int ferrompi_win_flush_all(int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_flush_all(int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_flush_all(win);
 }
 
-int ferrompi_win_flush_local(int32_t rank, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_flush_local(int32_t rank, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_flush_local(rank, win);
 }
 
-int ferrompi_win_flush_local_all(int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_flush_local_all(int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_flush_local_all(win);
 }
 
-int ferrompi_win_sync(int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_sync(int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_sync(win);
 }
 
-int ferrompi_win_post(int32_t group_handle, int32_t assert_val, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_post(int64_t group_handle, int32_t assert_val, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
-    MPI_Group group = get_group(group_handle);
+    MPI_Group group = group_in(group_handle);
     if (group == MPI_GROUP_NULL) return MPI_ERR_GROUP;
     return MPI_Win_post(group, assert_val, win);
 }
 
-int ferrompi_win_start(int32_t group_handle, int32_t assert_val, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_start(int64_t group_handle, int32_t assert_val, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
-    MPI_Group group = get_group(group_handle);
+    MPI_Group group = group_in(group_handle);
     if (group == MPI_GROUP_NULL) return MPI_ERR_GROUP;
     return MPI_Win_start(group, assert_val, win);
 }
 
-int ferrompi_win_get_group(int32_t win_handle, int32_t* group_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_get_group(int64_t win_handle, int64_t* group) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Group g;
     int ret = MPI_Win_get_group(win, &g);
     if (ret != MPI_SUCCESS) return ret;
-    return store_group(g, group_handle);
+    *group = group_out(g);
+    return MPI_SUCCESS;
 }
 
-int ferrompi_win_complete(int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_complete(int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_complete(win);
 }
 
-int ferrompi_win_wait(int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_wait(int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     return MPI_Win_wait(win);
 }
 
-int ferrompi_win_test(int32_t win_handle, int32_t* flag) {
-    MPI_Win win = get_win(win_handle);
+int ferrompi_win_test(int64_t win_handle, int32_t* flag) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     int mpi_flag = 0;
     int ret = MPI_Win_test(win, &mpi_flag);
@@ -4278,8 +3595,8 @@ void ferrompi_win_pscw_mode_values(int32_t* out) {
 }
 
 int ferrompi_put(const void* origin, int64_t count, int32_t dt_tag,
-                 int32_t target_rank, int64_t target_disp, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+                 int32_t target_rank, int64_t target_disp, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Datatype dt = get_datatype(dt_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
@@ -4298,9 +3615,9 @@ int ferrompi_put(const void* origin, int64_t count, int32_t dt_tag,
 }
 
 int ferrompi_rput(const void* origin, int64_t count, int32_t dt_tag,
-                  int32_t target_rank, int64_t target_disp, int32_t win_handle,
+                  int32_t target_rank, int64_t target_disp, int64_t win_handle,
                   int64_t* request_handle) {
-    MPI_Win win = get_win(win_handle);
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Datatype dt = get_datatype(dt_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
@@ -4320,18 +3637,14 @@ int ferrompi_rput(const void* origin, int64_t count, int32_t dt_tag,
                        dt, win, &req);
     }
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
     return ret;
 }
 
 int ferrompi_get(void* origin, int64_t count, int32_t dt_tag,
-                 int32_t target_rank, int64_t target_disp, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+                 int32_t target_rank, int64_t target_disp, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Datatype dt = get_datatype(dt_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
@@ -4350,9 +3663,9 @@ int ferrompi_get(void* origin, int64_t count, int32_t dt_tag,
 }
 
 int ferrompi_rget(void* origin, int64_t count, int32_t dt_tag,
-                  int32_t target_rank, int64_t target_disp, int32_t win_handle,
+                  int32_t target_rank, int64_t target_disp, int64_t win_handle,
                   int64_t* request_handle) {
-    MPI_Win win = get_win(win_handle);
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Datatype dt = get_datatype(dt_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
@@ -4372,19 +3685,15 @@ int ferrompi_rget(void* origin, int64_t count, int32_t dt_tag,
                        dt, win, &req);
     }
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
     return ret;
 }
 
 int ferrompi_accumulate(const void* origin, int64_t count, int32_t dt_tag,
                         int32_t target_rank, int64_t target_disp, int32_t op_tag,
-                        int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+                        int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Datatype dt = get_datatype(dt_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
@@ -4406,8 +3715,8 @@ int ferrompi_accumulate(const void* origin, int64_t count, int32_t dt_tag,
 
 int ferrompi_raccumulate(const void* origin, int64_t count, int32_t dt_tag,
                          int32_t target_rank, int64_t target_disp, int32_t op_tag,
-                         int32_t win_handle, int64_t* request_handle) {
-    MPI_Win win = get_win(win_handle);
+                         int64_t win_handle, int64_t* request_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Datatype dt = get_datatype(dt_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
@@ -4429,19 +3738,15 @@ int ferrompi_raccumulate(const void* origin, int64_t count, int32_t dt_tag,
                               dt, mpi_op, win, &req);
     }
     if (ret == MPI_SUCCESS) {
-        *request_handle = alloc_request(req, 0);
-        if (*request_handle < 0) {
-            complete_unregistered_request(&req);
-            return FERROMPI_ERR_REQUESTS_FULL;
-        }
+        *request_handle = request_to_i64(req);
     }
     return ret;
 }
 
 int ferrompi_get_accumulate(const void* origin, void* result, int64_t count,
                             int32_t dt_tag, int32_t target_rank, int64_t target_disp,
-                            int32_t op_tag, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+                            int32_t op_tag, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Datatype dt = get_datatype(dt_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
@@ -4465,8 +3770,8 @@ int ferrompi_get_accumulate(const void* origin, void* result, int64_t count,
 
 int ferrompi_fetch_and_op(const void* origin, void* result, int32_t dt_tag,
                           int32_t target_rank, int64_t target_disp,
-                          int32_t op_tag, int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+                          int32_t op_tag, int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Datatype dt = get_datatype(dt_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
@@ -4477,8 +3782,8 @@ int ferrompi_fetch_and_op(const void* origin, void* result, int32_t dt_tag,
 
 int ferrompi_compare_and_swap(const void* origin, const void* compare, void* result,
                                int32_t dt_tag, int32_t target_rank, int64_t target_disp,
-                               int32_t win_handle) {
-    MPI_Win win = get_win(win_handle);
+                               int64_t win_handle) {
+    MPI_Win win = win_in(win_handle);
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
     MPI_Datatype dt = get_datatype(dt_tag);
     if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
@@ -4529,8 +3834,8 @@ double ferrompi_wtime(void) {
     return MPI_Wtime();
 }
 
-int ferrompi_abort(int32_t comm_handle, int32_t errorcode) {
-    MPI_Comm comm = get_comm(comm_handle);
+int ferrompi_abort(int64_t comm_handle, int32_t errorcode) {
+    MPI_Comm comm = comm_in(comm_handle);
     return MPI_Abort(comm, errorcode);
 }
 
@@ -4539,7 +3844,7 @@ int ferrompi_abort(int32_t comm_handle, int32_t errorcode) {
  * ============================================================ */
 
 int ferrompi_type_contiguous(int32_t count, int32_t basetype_tag,
-                              int32_t* newtype_handle) {
+                              int64_t* newtype) {
     MPI_Datatype base = get_datatype(basetype_tag);
     if (base == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     MPI_Datatype new_t;
@@ -4550,17 +3855,13 @@ int ferrompi_type_contiguous(int32_t count, int32_t basetype_tag,
         MPI_Type_free(&new_t);
         return ret;
     }
-    *newtype_handle = alloc_datatype(new_t);
-    if (*newtype_handle < 0) {
-        MPI_Type_free(&new_t);
-        return FERROMPI_ERR_DATATYPES_FULL;
-    }
+    *newtype = datatype_to_i64(new_t);
     return MPI_SUCCESS;
 }
 
 int ferrompi_type_vector(int32_t count, int32_t blocklength,
                          int32_t stride, int32_t basetype_tag,
-                         int32_t* newtype_handle) {
+                         int64_t* newtype) {
     MPI_Datatype base = get_datatype(basetype_tag);
     if (base == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     MPI_Datatype new_t;
@@ -4571,11 +3872,7 @@ int ferrompi_type_vector(int32_t count, int32_t blocklength,
         MPI_Type_free(&new_t);
         return ret;
     }
-    *newtype_handle = alloc_datatype(new_t);
-    if (*newtype_handle < 0) {
-        MPI_Type_free(&new_t);
-        return FERROMPI_ERR_DATATYPES_FULL;
-    }
+    *newtype = datatype_to_i64(new_t);
     return MPI_SUCCESS;
 }
 
@@ -4583,7 +3880,7 @@ int ferrompi_type_create_struct(int32_t count,
                                 const int32_t* blocklengths,
                                 const int64_t* displacements,
                                 const int32_t* basetype_tags,
-                                int32_t* newtype_handle) {
+                                int64_t* newtype) {
     /* Reject an empty field list before the stack arrays are filled. */
     if (count <= 0) return MPI_ERR_ARG;
     MPI_Aint stack_disp[32];
@@ -4619,18 +3916,13 @@ int ferrompi_type_create_struct(int32_t count,
         MPI_Type_free(&new_t);
         return ret;
     }
-    *newtype_handle = alloc_datatype(new_t);
-    if (*newtype_handle < 0) {
-        MPI_Type_free(&new_t);
-        return FERROMPI_ERR_DATATYPES_FULL;
-    }
+    *newtype = datatype_to_i64(new_t);
     return MPI_SUCCESS;
 }
 
-int ferrompi_type_create_resized(int32_t old_h, int64_t lb,
-                                 int64_t extent, int32_t* newtype_handle) {
-    MPI_Datatype old_t = get_datatype_committed(old_h);
-    if (old_t == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
+int ferrompi_type_create_resized(int64_t old, int64_t lb,
+                                 int64_t extent, int64_t* newtype) {
+    MPI_Datatype old_t = datatype_from_i64(old);
     MPI_Datatype new_t;
     int ret = MPI_Type_create_resized(old_t, (MPI_Aint)lb,
                                       (MPI_Aint)extent, &new_t);
@@ -4640,18 +3932,13 @@ int ferrompi_type_create_resized(int32_t old_h, int64_t lb,
         MPI_Type_free(&new_t);
         return ret;
     }
-    *newtype_handle = alloc_datatype(new_t);
-    if (*newtype_handle < 0) {
-        MPI_Type_free(&new_t);
-        return FERROMPI_ERR_DATATYPES_FULL;
-    }
+    *newtype = datatype_to_i64(new_t);
     return MPI_SUCCESS;
 }
 
-int ferrompi_type_get_extents(int32_t type_handle, int64_t* extent,
+int ferrompi_type_get_extents(int64_t type, int64_t* extent,
                               int64_t* true_lb, int64_t* true_extent) {
-    MPI_Datatype dt = get_datatype_committed(type_handle);
-    if (dt == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
+    MPI_Datatype dt = datatype_from_i64(type);
     MPI_Aint lb, ext;
     int ret = MPI_Type_get_extent(dt, &lb, &ext);
     if (ret != MPI_SUCCESS) return ret;
@@ -4664,13 +3951,9 @@ int ferrompi_type_get_extents(int32_t type_handle, int64_t* extent,
     return MPI_SUCCESS;
 }
 
-int ferrompi_type_free(int32_t type_handle) {
-    if (type_handle < 0 || type_handle >= MAX_DATATYPES) return MPI_ERR_ARG;
-    if (!atomic_load_explicit(&datatype_used[type_handle],
-                              memory_order_acquire)) return MPI_SUCCESS;  /* already freed */
-    int ret = MPI_Type_free(&datatype_table[type_handle]);
-    free_datatype_slot(type_handle);  /* clears slot regardless of MPI_Type_free outcome */
-    return ret;
+int ferrompi_type_free(int64_t type) {
+    MPI_Datatype dt = datatype_from_i64(type);
+    return MPI_Type_free(&dt);
 }
 
 /* ============================================================
@@ -4680,106 +3963,71 @@ int ferrompi_type_free(int32_t type_handle) {
 int ferrompi_send_custom(
     const void* buf,
     int64_t count,
-    int32_t datatype_handle,
+    int64_t datatype,
     int32_t dest,
     int32_t tag,
-    int32_t comm_handle
+    int64_t comm_handle
 ) {
-    return send_typed(buf, count, get_datatype_committed(datatype_handle), dest, tag, comm_handle);
+    return send_typed(buf, count, datatype_from_i64(datatype), dest, tag, comm_handle);
 }
 
 int ferrompi_recv_custom(
     void* buf,
     int64_t count,
-    int32_t datatype_handle,
+    int64_t datatype,
     int32_t source,
     int32_t tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     ferrompi_status* status
 ) {
-    return recv_typed(buf, count, get_datatype_committed(datatype_handle), source, tag, comm_handle,
+    return recv_typed(buf, count, datatype_from_i64(datatype), source, tag, comm_handle,
                        status);
 }
 
 int ferrompi_isend_custom(
     const void* buf,
     int64_t count,
-    int32_t datatype_handle,
+    int64_t datatype,
     int32_t dest,
     int32_t tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    return isend_typed(buf, count, get_datatype_committed(datatype_handle), dest, tag, comm_handle,
+    return isend_typed(buf, count, datatype_from_i64(datatype), dest, tag, comm_handle,
                         request_handle);
 }
 
 int ferrompi_irecv_custom(
     void* buf,
     int64_t count,
-    int32_t datatype_handle,
+    int64_t datatype,
     int32_t source,
     int32_t tag,
-    int32_t comm_handle,
+    int64_t comm_handle,
     int64_t* request_handle
 ) {
-    return irecv_typed(buf, count, get_datatype_committed(datatype_handle), source, tag, comm_handle,
+    return irecv_typed(buf, count, datatype_from_i64(datatype), source, tag, comm_handle,
                         request_handle);
 }
 
 /* ============================================================
  * User-Defined Reduction Op — Trampolines and Shims
  *
- * Strategy: per-op static slot table following the group_table pattern
- * from ADR-0002.  MAX_OPS distinct trampoline
- * functions are generated by the FERROMPI_DEFINE_OP_TRAMPOLINE macro
- * so that MPI_Op_create receives a unique function pointer per slot,
- * sidestepping the lack of a user-data parameter in the MPI user-
- * function signature.
- *
- * Drop ordering (ADR-0005 Decision 3):
- *   ferrompi_op_free → MPI_Op_free → ferrompi_op_drop_closure → free_op_slot
- * This guarantees the Rust closure is alive for the full lifetime of
- * the MPI_Op handle.
- *
- * The static tables (op_table, op_used) are declared at the top of this
- * file, alongside the other slot tables.  The Rust closure for each slot
- * lives entirely in Rust's own registry (src/op.rs); C only carries the
- * slot number.
+ * MPI_Op_create takes a function with no user-data parameter, so each live user
+ * op needs a function of its own: the FERROMPI_DEFINE_OP_TRAMPOLINE macro
+ * generates MAX_OPS distinct trampolines (ADR-0005 Decision 5), and a
+ * trampoline passes its slot number and the buffers MPI gave it to
+ * rust_user_op_invoke.  Which closure a slot runs, and which slots are taken,
+ * is Rust's (src/op.rs): C keeps no state for an op, and the MPI_Op crosses
+ * to Rust by value.  Rust publishes the closure before it calls
+ * ferrompi_op_create_user and releases the slot only after ferrompi_op_free
+ * returned MPI_SUCCESS (or, once MPI is finalized, with no MPI call), so a
+ * trampoline never runs against a released slot.
  * ============================================================ */
 
-/* Forward declarations of C-invoked Rust callback and helper. */
+/* Forward declaration of the C-invoked Rust callback. */
 extern void rust_user_op_invoke(int32_t slot, void* invec, void* inoutvec,
                                 int len);
-/* Called from ferrompi_op_free to drop the boxed Rust closure. */
-extern void ferrompi_op_drop_closure(int32_t slot);
-
-/* ---- slot helpers ---- */
-
-static int32_t alloc_op_slot(void) {
-    int hint = atomic_load_explicit(&next_op_hint, memory_order_relaxed);
-    for (int i = 0; i < MAX_OPS; i++) {
-        int idx = (hint + i) % MAX_OPS;
-        int expected = 0;
-        if (atomic_compare_exchange_strong_explicit(
-                &op_used[idx], &expected, 1,
-                memory_order_acq_rel, memory_order_relaxed)) {
-            atomic_store_explicit(&next_op_hint, (idx + 1) % MAX_OPS,
-                                  memory_order_relaxed);
-            return (int32_t)idx;
-        }
-    }
-    return -1;  /* table full */
-}
-
-static void free_op_slot(int32_t slot) {
-    if (slot >= 0 && slot < MAX_OPS) {
-        /* Release store: any thread that later acquires op_used == 0 will also
-         * observe the NULL op (no dangling handle visible). */
-        atomic_store_explicit(&op_table[slot], MPI_OP_NULL, memory_order_release);
-        atomic_store_explicit(&op_used[slot], 0, memory_order_release);
-    }
-}
 
 /* ---- 16 distinct trampoline functions (ADR-0005 Decision 5) ---- */
 
@@ -4829,70 +4077,27 @@ static MPI_User_function* const ferrompi_user_op_trampolines[MAX_OPS] = {
 
 /* ---- Public shims called from Rust ---- */
 
-/* Allocate a free slot; writes slot index to *out_slot.
- * Returns MPI_SUCCESS on success, FERROMPI_ERR_OPS_FULL if table is full. */
-int ferrompi_op_alloc_slot(int32_t* out_slot) {
-    int32_t slot = alloc_op_slot();
-    if (slot < 0) return FERROMPI_ERR_OPS_FULL;
-    *out_slot = slot;
-    return MPI_SUCCESS;
-}
-
-/* Create an MPI_Op for the given slot; commute=1 → commutative.
- * Stores the MPI_Op in op_table[slot] and writes the slot back to
- * *out_handle (callers use the slot as the handle). */
-int ferrompi_op_create_user(int32_t slot, int32_t commute, int32_t* out_handle) {
+/* Create the MPI_Op whose function is the trampoline of `slot`; commute=1 →
+ * commutative.  Writes the op to *op on success, and leaves *op alone
+ * otherwise.  Returns MPI_ERR_ARG, before any MPI call, for a slot outside
+ * [0, MAX_OPS). */
+int ferrompi_op_create_user(int32_t slot, int32_t commute, int64_t* op) {
     if (slot < 0 || slot >= MAX_OPS) return MPI_ERR_ARG;
-    if (atomic_load_explicit(&op_used[slot], memory_order_acquire) != 1) return MPI_ERR_ARG;
-    MPI_Op op;
+    MPI_Op mop;
     int ret = MPI_Op_create(ferrompi_user_op_trampolines[slot],
-                            (int)commute, &op);
+                            (int)commute, &mop);
     if (ret != MPI_SUCCESS) return ret;
-    atomic_store_explicit(&op_table[slot], op, memory_order_release);
-    *out_handle = slot;
+    *op = op_out(mop);
     return MPI_SUCCESS;
 }
 
-/* Free the MPI_Op for the given handle, drop the Rust closure, then
- * clear the slot.  Drop ordering: MPI_Op_free first (ADR-0005 Decision 3). */
-int ferrompi_op_free(int32_t handle) {
-    if (handle < 0 || handle >= MAX_OPS) return MPI_ERR_ARG;
-    if (!atomic_load_explicit(&op_used[handle], memory_order_acquire)) return MPI_SUCCESS;  /* already freed */
-    /* Step 1: MPI_Op_free — MPI will not invoke the trampoline after this,
-     * because no pending operation references the op: the last OpRegistration
-     * holder is gone.
-     * Stage through a local because MPI_Op_free takes a non-atomic MPI_Op*;
-     * after it returns, tmp == MPI_OP_NULL, which we store back atomically. */
-    MPI_Op tmp = atomic_load_explicit(&op_table[handle], memory_order_acquire);
-    int ret = MPI_Op_free(&tmp);
-    atomic_store_explicit(&op_table[handle], tmp, memory_order_release);
-    /* If MPI_Op_free failed (an MPI-internal error; op_table never holds a
-     * predefined op), the op is still live and may be invoked.  Dropping the
-     * Rust closure now would leave the trampoline with dangling closure-data
-     * pointers (UB on next invocation).  Return the error without releasing
-     * closure or slot.  Freeing a still-referenced op is legal (MPI-4.1
-     * section 2.5.1), so this is no retryable state; the callers, the last
-     * OpRegistration drop (which logs) and the finalize sweep, never retry. */
-    if (ret != MPI_SUCCESS) {
-        return ret;
-    }
-    /* Step 2: drop the Rust-boxed closure via the Rust callback. */
-    ferrompi_op_drop_closure(handle);
-    /* Step 3: reclaim the slot (also overwrites op_table[handle] with MPI_OP_NULL). */
-    free_op_slot(handle);
-    return ret;
-}
-
-/* Release the op slot WITHOUT calling MPI_Op_free.
- *
- * Used in rollback paths where ferrompi_op_create_user (MPI_Op_create) failed
- * and the slot therefore holds MPI_OP_NULL.  Calling MPI_Op_free on
- * MPI_OP_NULL is implementation-defined; this shim avoids it entirely.
- *
- * The caller must already have called ferrompi_op_drop_closure to drop the
- * Rust closure before calling this function; it is not called here. */
-int ferrompi_op_free_slot_only(int32_t handle) {
-    if (handle < 0 || handle >= MAX_OPS) return MPI_ERR_ARG;
-    free_op_slot(handle);
-    return MPI_SUCCESS;
+/* Free the MPI_Op.  MPI will not invoke the trampoline after this returns,
+ * because no pending operation references the op: the last holder of the op is
+ * gone.  If MPI_Op_free failed, the op is still live and may be invoked, so
+ * the caller keeps its closure and slot; freeing a still-referenced op is
+ * legal (MPI-4.1 section 2.5.1), so this is no retryable state. */
+int ferrompi_op_free(int64_t op) {
+    MPI_Op mop = op_in(op);
+    if (mop == MPI_OP_NULL) return MPI_SUCCESS;
+    return MPI_Op_free(&mop);
 }
