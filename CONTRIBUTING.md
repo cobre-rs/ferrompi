@@ -198,9 +198,17 @@ Pull requests to `main` and `develop` run:
   build, the large-count example, code coverage, the documentation and package
   build with the tutorial check, and a Valgrind memcheck run
   (`.github/workflows/test.yml`);
-- `cargo audit` and a Dependency Review (`.github/workflows/security.yml`), which
-  also run monthly on a schedule;
+- `cargo audit`, cargo-deny and a Dependency Review
+  (`.github/workflows/security.yml`); `cargo audit` and cargo-deny also run on
+  pushes to `main` and `develop` and monthly on a schedule;
 - automatic PR labeling by changed files (`.github/workflows/pr-labels.yml`).
+
+cargo-deny checks advisories, licenses, banned crates and sources against
+`deny.toml`. `bash .github/scripts/check-deny.sh` runs the same check locally;
+it needs cargo-deny 0.20.2 (`cargo install cargo-deny --version 0.20.2 --locked`).
+Dependabot opens monthly update pull requests for Cargo dependencies and
+GitHub Actions (`.github/dependabot.yml`), and a security update pull request
+when an advisory affects a dependency.
 
 ## Changelog and releases
 

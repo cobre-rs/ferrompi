@@ -1,0 +1,34 @@
+# cargo-deny configuration: https://embarkstudios.github.io/cargo-deny/
+# .github/scripts/check-deny.sh runs every check below with --all-features, in
+# CI (.github/workflows/security.yml) and locally.
+
+[advisories]
+version = 2
+# Fail on an unsound advisory anywhere in the graph, not only in a direct
+# dependency.
+unsound = "all"
+
+[licenses]
+version = 2
+# The list the Dependency Review in security.yml allows, so both checks apply
+# one policy. An entry no crate in the graph uses yet is expected.
+allow = [
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Unlicense",
+]
+unused-allowed-license = "allow"
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
