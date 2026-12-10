@@ -42,6 +42,7 @@ dependencies:
     - any-glob-to-any-file:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'deny.toml'
 
 # Build system
 build:
