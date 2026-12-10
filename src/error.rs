@@ -13,20 +13,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 // non-negative), when a fixed-size table was full. No table is left, so no
 // code of this block is returned or mapped, and none is to be reused; the
 // user-op registry builds [`Error::ResourceExhausted`] itself.
-// -7001 is retired: it was the request table's full code, removed in 0.8.0. Do
-// not reuse it.
-// -7002 is retired: it was the communicator table's full code, removed in 0.8.0.
-// Do not reuse it.
-// -7003 is retired: it was the datatype table's full code, removed in 0.8.0. Do
-// not reuse it.
-// -7004 is retired: it was the operation table's full code, removed in 0.8.0. Do
-// not reuse it.
-// -7005 is retired: it was the window table's full code, removed in 0.8.0. Do
-// not reuse it.
-// -7006 is retired: it was the group table's full code, removed in 0.8.0. Do
-// not reuse it.
-// -7007 is retired: it was the info table's sentinel, removed in 0.7.0. Do
-// not reuse it.
+// Retired: -7001 requests, -7002 communicators, -7003 datatypes, -7004
+// operations, -7005 windows, -7006 groups (tables removed in 0.8.0); -7007 info
+// table (removed in 0.7.0).
 
 // Returned by the persistent-collective and comm_create_from_group stubs
 // compiled without FERROMPI_HAVE_MPI4_COLLECTIVES (the library lacks the

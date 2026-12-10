@@ -58,21 +58,10 @@ extern "C" {
 /* Retired resource-exhaustion sentinels. The C layer once returned one of these
  * negative codes, which never collide with MPI return codes (which are
  * non-negative), when a fixed-size table was full. No table is left, so no code
- * of this block is returned or mapped; none is to be reused. */
-/* -7001 is retired: it was the request table's full code, removed in 0.8.0.
- * Do not reuse it. */
-/* -7002 is retired: it was the communicator table's full code, removed in 0.8.0.
- * Do not reuse it. */
-/* -7003 is retired: it was the datatype table's full code, removed in 0.8.0.
- * Do not reuse it. */
-/* -7004 is retired: it was the operation table's full code, removed in 0.8.0.
- * Do not reuse it. */
-/* -7005 is retired: it was the window table's full code, removed in 0.8.0.
- * Do not reuse it. */
-/* -7006 is retired: it was the group table's full code, removed in 0.8.0.
- * Do not reuse it. */
-/* -7007 is retired: it was the info table's sentinel, removed in 0.7.0.
- * Do not reuse it. */
+ * of this block is returned or mapped; none is to be reused. -7001..-7006 were
+ * the full codes of the request, communicator, datatype, operation, window and
+ * group tables (removed in 0.8.0); -7007 was the info table's sentinel (removed
+ * in 0.7.0). */
 
 /* Returned by the persistent-collective and comm_create_from_group stubs
  * compiled without FERROMPI_HAVE_MPI4_COLLECTIVES (the library lacks the

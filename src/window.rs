@@ -4052,25 +4052,10 @@ impl<T: MpiDatatype> Win<T> {
     /// window's communicator. A member outside that communicator makes the
     /// group erroneous for `MPI_Win_start` (MPI-4.1 §12.5.2), so it is refused.
     ///
-    /// `MPI_Win_get_group` here, and `MPI_Win_post` and `MPI_Win_complete` in
-    /// `post` and `start`, run outside the C layer's group lock, which
-    /// `MPI_Win_complete` could not hold because it blocks. MPICH 4.2 writes a
-    /// group lazily in each of them. That is safe because no other thread
-    /// reaches the group they write:
-    /// - The group handle `MPI_Win_get_group` returns is not a copy: MPICH and
-    ///   Open MPI both return another reference to the window's own group
-    ///   object. The handle never leaves this function: `win_group` owns it
-    ///   and frees it on drop, so no user thread can run a group call through
-    ///   it.
-    /// - `Win` is `!Sync`, so two threads never use one window at once. Being
-    ///   `!Send` alone would not be enough.
-    /// - In MPICH the window's communicator is a private duplicate. Open MPI
-    ///   shares the parent communicator's group object with the window and its
-    ///   osc dup. It writes that object only through atomic refcounts and an
-    ///   idempotent CAS that resolves proc entries, so no lock is needed.
-    ///
-    /// Any accessor that hands a window's group to a caller must return a copy
-    /// made under the group lock.
+    /// `MPI_Win_get_group` runs outside the C layer's group lock. That is safe
+    /// because `win_group` owns the returned handle, frees it on drop and never
+    /// lets it leave this function, and because `Win` is `!Sync`. The full
+    /// argument is the comment above `GROUP_CALL` in `csrc/ferrompi.c`.
     fn group_access(&self, group: &Group) -> Result<Access> {
         let mut win_group = ffi::NULL_HANDLE;
         // SAFETY: `win_handle` is a valid MPI window handle, and `win_group` is
