@@ -77,16 +77,17 @@ without an MPI call.
 
 A nonblocking request is owned through the registry of its scope. `Registry`
 in `src/scope.rs` holds the handle of each pending request in a slot whose bit
-in `used` is set; `Request` holds a second copy of the handle and a
-`completed` flag; and the scope completes the slots still used when its
+in `used` is set, or past 64 pending requests in a `spill` entry, where the
+null handle marks a free one; `Request` holds a second copy of the handle and
+a `completed` flag; and the scope completes the slots still used when its
 closure returns or unwinds. A `PersistentRequest` is not registered: it holds
 its handle in its own field. The completion shims (`ferrompi_wait`,
 `ferrompi_test` and the batch calls) take the handle or handles by pointer and
 write `-1` back once MPI has nulled one.
 
 User ops are owned in Rust. `REGISTRY` in `src/op.rs` has 16 slots
-(`MAX_OPS`), each an `AtomicPtr` to a boxed closure, and is the one cap that
-remains. `ferrompi_op_create_user` creates the `MPI_Op` with the trampoline of
+(`MAX_OPS`), each an `AtomicPtr` to a boxed closure, and is ferrompi's only
+fixed capacity. `ferrompi_op_create_user` creates the `MPI_Op` with the trampoline of
 the slot it is given and writes it by value like any other handle; the 16
 trampolines stay in C (see "`UserOp` closure thread-safety contract").
 
@@ -164,11 +165,16 @@ describes the mechanism. What a caller sees, and must do, is stated in the
 `# Lifecycle` section of `Mpi`'s rustdoc.
 
 The `guarded_extern!` macro in `src/ffi.rs` wraps every extern that returns
-`c_int`, except calls with no init/finalize precondition (the init call
-itself, lifecycle and version queries, error-message lookup), calls made
-only from a `Drop` impl, and `ferrompi_op_create_user`, which `UserOp`'s
-constructors call under an in-flight token they hold from before they claim a
-slot.
+`c_int`, except calls legal before init or after finalize (the init call
+itself, lifecycle and version queries), calls made only from a `Drop` impl,
+and calls made under an in-flight token their caller already holds:
+`ferrompi_op_create_user`, which `UserOp`'s constructors call under a token
+they hold from before they claim a slot, and, with `rma`, the window
+constructors and `ferrompi_win_shared_query`. Two calls are guarded by hand
+with `rt::enter_completion`: the error-message lookup
+(`ferrompi_error_info`), which an MPI 3.1 library need not allow before
+`MPI_Init` or during `MPI_Finalize`, and the fence that closes an epoch
+(`ferrompi_win_fence_close`).
 Anything whose return type isn't `c_int` — `ferrompi_wtime`'s `c_double`,
 the RMA mode-value getters' `void` — sits outside the macro regardless of
 whether it calls MPI. A wrapped call goes through `rt::enter` before
@@ -410,16 +416,12 @@ Every new MPI entry point follows this pattern in order:
    `rma`-only example also needs a `[[example]]` entry in `Cargo.toml` with
    `required-features = ["rma"]`.
 
-Some `examples/test_*.rs` files declare shim externs directly instead of
-going through `src/ffi.rs`; grep `examples/` for `extern "C"` when changing a
-shim signature.
-
 Omitting any layer is a scope violation.
 
 ### `Error::check_with_op` and operation tags
 
 `Error::check_with_op` and `Error::from_code_with_op` are `pub(crate)`: only
-the crate's own wrappers call them, and `Error::check` no longer exists. A new
+the crate's own wrappers call them. A new
 entry point maps its FFI return code through `Error::check_with_op` (or
 `Error::from_code_with_op` directly, when the non-zero case is already
 known). `<tag>` is the C shim name with the `ferrompi_` prefix stripped

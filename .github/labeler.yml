@@ -22,7 +22,6 @@ tests:
   - changed-files:
     - any-glob-to-any-file:
       - 'tests/**/*'
-      - 'src/**/tests.rs'
 
 # Benchmarks
 benchmarks:
@@ -34,7 +33,6 @@ ci-cd:
   - changed-files:
     - any-glob-to-any-file:
       - '.github/**/*'
-      - '.gitlab-ci.yml'
 
 # Dependencies
 dependencies:
@@ -49,8 +47,6 @@ build:
   - changed-files:
     - any-glob-to-any-file:
       - 'build.rs'
-      - 'Makefile'
-      - 'CMakeLists.txt'
 
 # C source
 c-code:

@@ -1,6 +1,6 @@
 # Migrating from ferrompi 0.6 to 0.7
 
-This guide lists every change that breaks ferrompi 0.6 code, section by section, with the 0.6 code and its 0.7 form. The CHANGELOG's migration notes point here. ADR-0007 (`adr/0007-buffer-safety-and-handle-lifetimes.md`) and ADR-0008 (`adr/0008-window-memory-access-model.md`) give the reasons for the buffer, handle and window changes.
+This guide lists every change that breaks ferrompi 0.6 code, section by section, with the 0.6 code and its 0.7 form. The CHANGELOG's migration notes point here. ADR-0007 (`adr/0007-buffer-safety-and-handle-lifetimes.md`) and ADR-0008 (`adr/0008-window-memory-access-model.md`) give the reasons for the buffer, handle and window changes. For the changes from 0.7 to 0.8, see the migration notes of 0.8.0 in `CHANGELOG.md`.
 
 ## Errors
 
@@ -389,4 +389,4 @@ These compile unchanged and behave differently. Check each.
 - **MPI error text** is no longer asked from MPI while `MPI_Finalize` runs or after it returned, or on a thread the thread level does not allow to call MPI. The error has class `Raw` and the message `MPI error code N`.
 - **Dropping a request** does not wait for it. Its `scope`, or the passive epoch that returned it from `rput`, `rget` or `raccumulate`, completes it.
 - **Dropping `Mpi` with an active `PersistentRequest`** skips `MPI_Finalize`, on whatever thread the request is, with a stderr warning. The request can still be completed afterwards, and dropping it then makes no MPI call.
-- **`Win::create` on a full window table** returns `Error::ResourceExhausted` instead of aborting. The window and its buffer are leaked, and `Mpi` then skips `MPI_Finalize`.
+- **`Win::create` on a full window table** returns `Error::ResourceExhausted` instead of aborting. The window and its buffer are leaked, and `Mpi` then skips `MPI_Finalize`. 0.8.0 removed the window table, so `Win::create` no longer fails this way.

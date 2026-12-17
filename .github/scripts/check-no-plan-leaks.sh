@@ -2,10 +2,10 @@
 #
 # check-no-plan-leaks.sh — plan-structure leak gate.
 #
-# Shipped files describe behaviour, not how the work was organized. Plans live
-# in plans/ (gitignored) and the audit register in audits/; their identifiers
-# mean nothing to a reader of the crate, its docs or its changelog. Commit
-# messages may reference plan structure; shipped files may not.
+# Shipped files describe behaviour, not how the work was organized. Plans and
+# review registers are kept out of the repository (plans/ is gitignored); their
+# identifiers mean nothing to a reader of the crate, its docs or its changelog.
+# Commit messages may reference plan structure; shipped files may not.
 #
 # Usage: check-no-plan-leaks.sh [FILE...]
 #   With no arguments, scans every tracked file under the shipped paths below.
