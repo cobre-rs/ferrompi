@@ -66,10 +66,10 @@ use std::ptr;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-use crate::error::{
-    Error, Result, FERROMPI_ERR_FINALIZED, FERROMPI_ERR_NOT_INITIALIZED, FERROMPI_ERR_THREAD_LEVEL,
-};
 use crate::ThreadLevel;
+use crate::error::{
+    Error, FERROMPI_ERR_FINALIZED, FERROMPI_ERR_NOT_INITIALIZED, FERROMPI_ERR_THREAD_LEVEL, Result,
+};
 
 const UNINIT: u8 = 0;
 const ACTIVE_SINGLE: u8 = 1;
@@ -189,7 +189,7 @@ impl Drop for HandleToken {
         // `live_handle_tokens`, so every MPI call that completed the request
         // or received the message happens-before the `MPI_Finalize` that
         // follows a sum of zero.
-        self.0 .0.fetch_sub(1, Ordering::Release);
+        self.0.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -920,13 +920,14 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        begin_init, check, check_completion, drain_shards, enter, enter_completion, init_failed,
-        live_handle_tokens, open_handle_tokens, open_scope, scopes_on_this_thread, shard, Error,
-        HandleToken, HandleTokenRelease, HandleTokens, InFlight, Shard, COUNTED_HERE,
-        FERROMPI_ERR_NOT_INITIALIZED, IN_FLIGHT, LIVE_HANDLES, LIVE_SCOPES, ON_INIT_THREAD, SHARDS,
+        COUNTED_HERE, Error, FERROMPI_ERR_NOT_INITIALIZED, HandleToken, HandleTokenRelease,
+        HandleTokens, IN_FLIGHT, InFlight, LIVE_HANDLES, LIVE_SCOPES, ON_INIT_THREAD, SHARDS,
+        Shard, begin_init, check, check_completion, drain_shards, enter, enter_completion,
+        init_failed, live_handle_tokens, open_handle_tokens, open_scope, scopes_on_this_thread,
+        shard,
     };
     #[cfg(debug_assertions)]
-    use super::{release_in_call_flag, take_in_call_flag, CallFlag};
+    use super::{CallFlag, release_in_call_flag, take_in_call_flag};
 
     /// The tests of the debug overlap flag share one process-wide flag.
     #[cfg(debug_assertions)]
@@ -1088,15 +1089,17 @@ mod tests {
         static WRITTEN_BEFORE_ACTIVATE: Plain = Plain(UnsafeCell::new(0));
 
         std::thread::scope(|s| {
-            let reader = s.spawn(|| loop {
-                if let Ok(token) = enter() {
-                    assert!(token.0.is_some(), "admitted by the counted path");
-                    // SAFETY: what the test examines; see the type's comment.
-                    let seen = unsafe { *WRITTEN_BEFORE_ACTIVATE.0.get() };
-                    drop(token);
-                    break seen;
+            let reader = s.spawn(|| {
+                loop {
+                    if let Ok(token) = enter() {
+                        assert!(token.0.is_some(), "admitted by the counted path");
+                        // SAFETY: what the test examines; see the type's comment.
+                        let seen = unsafe { *WRITTEN_BEFORE_ACTIVATE.0.get() };
+                        drop(token);
+                        break seen;
+                    }
+                    std::thread::yield_now();
                 }
-                std::thread::yield_now();
             });
 
             // Let the reader poll first. The write below comes after the spawn,

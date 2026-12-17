@@ -133,7 +133,7 @@ impl Communicator {
                 return Err(Error::InvalidArgument {
                     arg: "color",
                     reason: "negative color",
-                })
+                });
             }
         };
         let mut new_comm = ffi::FerrompiComm::default();

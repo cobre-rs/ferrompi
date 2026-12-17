@@ -45,29 +45,29 @@ use std::marker::PhantomData;
 use std::mem::transmute_copy;
 use std::ops::{BitOr, BitOrAssign};
 use std::os::raw::c_int;
-use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr::NonNull;
+use std::sync::OnceLock;
+#[cfg(target_has_atomic = "8")]
+use std::sync::atomic::AtomicU8;
 #[cfg(target_has_atomic = "16")]
 use std::sync::atomic::AtomicU16;
 #[cfg(target_has_atomic = "32")]
 use std::sync::atomic::AtomicU32;
 #[cfg(target_has_atomic = "64")]
 use std::sync::atomic::AtomicU64;
-#[cfg(target_has_atomic = "8")]
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
 
+use crate::Communicator;
+use crate::MpiDatatype;
 use crate::datatype::{buf, buf_mut, tag_of};
-use crate::error::{Error, Result, FERROMPI_ERR_FINALIZED, FERROMPI_ERR_THREAD_LEVEL};
+use crate::error::{Error, FERROMPI_ERR_FINALIZED, FERROMPI_ERR_THREAD_LEVEL, Result};
 use crate::ffi;
 use crate::group::Group;
 use crate::persistent::vec_buf_mut;
 use crate::request::{Request, RequestKind};
 use crate::rt;
 use crate::scope::Registry;
-use crate::Communicator;
-use crate::MpiDatatype;
 use crate::{AccumulateOp, FetchOp};
 
 // ============================================================================
@@ -4480,9 +4480,9 @@ impl<T: MpiDatatype> Drop for Win<T> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        check_fence_asserts, check_rma_target, counted_window_call, fits_atomic, live_windows,
-        mark_window_gone, post_ran_mpi, window_word, Access, Error, Win, WinFenceAssert,
-        WinPscwAssert, WinView, WINDOW_WORD_LEN_MASK, WINDOW_WORD_REJECT,
+        Access, Error, WINDOW_WORD_LEN_MASK, WINDOW_WORD_REJECT, Win, WinFenceAssert,
+        WinPscwAssert, WinView, check_fence_asserts, check_rma_target, counted_window_call,
+        fits_atomic, live_windows, mark_window_gone, post_ran_mpi, window_word,
     };
     use crate::error::{FERROMPI_ERR_FINALIZED, FERROMPI_ERR_THREAD_LEVEL};
     use crate::ffi::NULL_HANDLE;

@@ -46,7 +46,7 @@ use ferrompi::{Communicator, Mpi, MpiErrorClass, PersistentRequest};
 
 mod common;
 
-use common::{class_of, PAYLOAD};
+use common::{PAYLOAD, class_of};
 
 /// The major version of Open MPI named by `library` (what `Mpi::library_version`
 /// returns), and `None` for any other library.

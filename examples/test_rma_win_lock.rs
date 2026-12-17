@@ -23,7 +23,7 @@
 //! Run with: mpiexec -n 2 ./target/debug/examples/test_rma_win_lock
 // mpi-test: np=2
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use ferrompi::{Error, LockType, Mpi, ReduceOp, Win, WinFenceAssert};
 

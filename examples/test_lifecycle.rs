@@ -7,7 +7,7 @@
 //! Run with: mpiexec -n 2 ./target/debug/examples/test_lifecycle
 // mpi-test: np=2
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use ferrompi::{CustomDatatype, Error, Mpi, Result, StructField, ThreadLevel, UserOp};
 

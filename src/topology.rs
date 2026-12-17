@@ -267,7 +267,7 @@ impl fmt::Display for TopologyInfo {
 mod tests {
     #[cfg(feature = "slurm")]
     use super::SlurmInfo;
-    use super::{hostname_slot, hosts_from_slots, Error, HostEntry, ThreadLevel, TopologyInfo};
+    use super::{Error, HostEntry, ThreadLevel, TopologyInfo, hostname_slot, hosts_from_slots};
 
     fn sample_topology() -> TopologyInfo {
         TopologyInfo {

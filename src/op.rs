@@ -16,8 +16,8 @@
 
 use std::marker::PhantomData;
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::datatype::{DatatypeTag, MpiDatatype, MpiIndexedDatatype};
 use crate::error::{Error, ResourceKind, Result};
@@ -797,16 +797,16 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
 
+    use crate::DoubleInt;
     use crate::datatype::DatatypeTag;
     use crate::error::{Error, FERROMPI_ERR_NOT_INITIALIZED};
     use crate::ffi;
-    use crate::DoubleInt;
 
-    use super::{check_op, release_slot, rust_user_op_invoke, typed_adapter};
     use super::{
-        AccumulateOp, Builtin, CollectiveOp, FetchOp, OpRegistration, ReduceOp, UserOp, MAX_OPS,
-        REGISTRY,
+        AccumulateOp, Builtin, CollectiveOp, FetchOp, MAX_OPS, OpRegistration, REGISTRY, ReduceOp,
+        UserOp,
     };
+    use super::{check_op, release_slot, rust_user_op_invoke, typed_adapter};
 
     /// The trampoline must hand the closure typed, full-length buffers built
     /// from MPI's raw pointers. Uses slot `MAX_OPS - 1`, which no other test

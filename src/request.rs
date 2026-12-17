@@ -1,6 +1,6 @@
 //! Request handles for nonblocking MPI operations.
 
-use crate::error::{Error, Result, FERROMPI_ERR_FINALIZED, FERROMPI_ERR_THREAD_LEVEL};
+use crate::error::{Error, FERROMPI_ERR_FINALIZED, FERROMPI_ERR_THREAD_LEVEL, Result};
 use crate::ffi;
 use crate::rt;
 use crate::scope::Registry;
@@ -817,14 +817,14 @@ impl Request<'_> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        some_results, with_handles, with_index_buf, Request, RequestKind, HANDLE_STACK_CAP,
+        HANDLE_STACK_CAP, Request, RequestKind, some_results, with_handles, with_index_buf,
     };
+    use crate::Communicator;
     use crate::error::Error;
     use crate::ffi;
     use crate::ffi::FerrompiStatus;
     use crate::scope::Registry;
     use crate::status::{Source, Status, Tag};
-    use crate::Communicator;
 
     fn test_request(registry: &Registry, completed: bool, kind: RequestKind) -> Request<'_> {
         Request {
@@ -1167,8 +1167,8 @@ pub(crate) mod tests {
     /// the request it reports and leaves the other one pending, so the assertion
     /// holds there with nothing to see: it can fail on Open MPI only.
     pub(crate) fn any_calls_mark_a_request_mpi_freed_unreported_as_done(world: &Communicator) {
-        use crate::datatype::{buf, buf_mut};
         use crate::MpiErrorClass;
+        use crate::datatype::{buf, buf_mut};
 
         let me = world.rank();
         let truncate = |ret: i32| {
@@ -1446,7 +1446,7 @@ pub(crate) mod tests {
     #[cfg(feature = "rma")]
     pub(crate) fn epoch_completes_pending_rput(world: &Communicator) {
         use crate::{LockType, Win};
-        use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
+        use std::panic::{AssertUnwindSafe, catch_unwind, set_hook, take_hook};
 
         const ROUNDS: usize = 300;
         let me = world.rank();

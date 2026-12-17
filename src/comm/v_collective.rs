@@ -2,10 +2,10 @@
 //! and their nonblocking (i*) and persistent (*_init) variants.
 
 use crate::comm::Communicator;
-use crate::datatype::{buf, buf_mut, empty_buf_ptr, MpiDatatype};
+use crate::datatype::{MpiDatatype, buf, buf_mut, empty_buf_ptr};
 use crate::error::{Error, Result};
 use crate::ffi;
-use crate::persistent::{vec_buf, vec_buf_mut, PersistentRequest};
+use crate::persistent::{PersistentRequest, vec_buf, vec_buf_mut};
 use crate::request::{Request, RequestKind};
 use crate::scope::Scope;
 

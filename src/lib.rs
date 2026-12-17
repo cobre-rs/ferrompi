@@ -150,11 +150,11 @@
 // Clippy suppressions live at the call site (`#[allow(clippy::NAME)]`
 // with a justification comment) rather than crate-wide.
 
-use std::ffi::{c_char, CString};
+use std::ffi::{CString, c_char};
 use std::io::Write;
 use std::marker::PhantomData;
-use std::sync::atomic::Ordering;
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 
 mod comm;
 mod datatype;
@@ -198,7 +198,7 @@ pub use message::Message;
 pub use op::{AccumulateOp, CollectiveOp, FetchOp, ReduceOp, UserOp};
 pub use persistent::PersistentRequest;
 pub use request::Request;
-pub use scope::{scope, Scope};
+pub use scope::{Scope, scope};
 pub use status::{Source, Status, Tag};
 #[cfg(feature = "slurm")]
 pub use topology::SlurmInfo;
@@ -865,7 +865,7 @@ fn finalize_skip_reason() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{group, Error, Mpi, ThreadLevel, ATTACHED_BUFFER};
+    use super::{ATTACHED_BUFFER, Error, Mpi, ThreadLevel, group};
     use std::marker::PhantomData;
 
     /// Minimal stub `Mpi` handle for tests that never call `Mpi::init`
@@ -958,7 +958,9 @@ mod tests {
             crate::scope(|_| Ok(super::finalize_skip_reason())).expect("an empty scope returns Ok");
         assert_eq!(
             reason.as_deref(),
-            Some("a nonblocking scope is still open on this thread; its requests complete when the scope ends")
+            Some(
+                "a nonblocking scope is still open on this thread; its requests complete when the scope ends"
+            )
         );
         assert_eq!(crate::rt::scopes_on_this_thread(), 0);
     }

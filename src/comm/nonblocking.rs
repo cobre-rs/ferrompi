@@ -1,9 +1,9 @@
 //! Nonblocking collective operations: ibroadcast, iallreduce, ireduce, igather, etc.
 
 use crate::comm::{
-    check_rank_slots, check_same_len, rank_block, scatter_inplace_args, Communicator,
+    Communicator, check_rank_slots, check_same_len, rank_block, scatter_inplace_args,
 };
-use crate::datatype::{buf, buf_mut, tag_of, MpiDatatype};
+use crate::datatype::{MpiDatatype, buf, buf_mut, tag_of};
 use crate::error::{Error, Result};
 use crate::ffi;
 use crate::op::CollectiveOp;
@@ -1170,9 +1170,9 @@ impl Communicator {
 
 #[cfg(test)]
 mod tests {
+    use crate::ReduceOp;
     use crate::comm::test_comm;
     use crate::error::Error;
-    use crate::ReduceOp;
 
     #[test]
     fn iallreduce_mismatched_buffers_returns_buffer_size() {

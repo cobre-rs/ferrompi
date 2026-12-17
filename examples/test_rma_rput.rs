@@ -17,7 +17,7 @@
 //! Run with: mpiexec -n 2 ./target/debug/examples/test_rma_rput
 // mpi-test: np=2
 
-use std::panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind, set_hook, take_hook};
 
 use ferrompi::{LockType, Mpi, Win};
 

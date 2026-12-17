@@ -2,12 +2,12 @@
 //! constructors, sendrecv, probe, iprobe, mprobe, improbe.
 
 use crate::comm::Communicator;
-use crate::datatype::{buf, buf_mut, tag_of, MpiDatatype, PlainData};
+use crate::datatype::{MpiDatatype, PlainData, buf, buf_mut, tag_of};
 use crate::datatype_builder::CustomDatatype;
 use crate::error::{Error, Result};
 use crate::ffi;
 use crate::message::Message;
-use crate::persistent::{vec_buf, vec_buf_mut, PersistentRequest};
+use crate::persistent::{PersistentRequest, vec_buf, vec_buf_mut};
 use crate::request::{Request, RequestKind};
 use crate::rt;
 use crate::scope::Scope;

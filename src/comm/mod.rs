@@ -3,7 +3,7 @@
 //! All communication methods are generic over [`MpiDatatype`], supporting
 //! `f32`, `f64`, `i32`, `i64`, `u8`, `u32`, and `u64`.
 
-use crate::datatype::{buf, buf_mut, MpiDatatype};
+use crate::datatype::{MpiDatatype, buf, buf_mut};
 use crate::error::{Error, Result};
 use crate::ffi;
 use crate::rt;
@@ -259,7 +259,7 @@ fn test_comm(rank: i32, size: i32) -> Communicator {
 #[cfg(test)]
 mod tests {
     use crate::comm::{
-        check_rank_slots, check_same_len, rank_block, scatter_inplace_args, SplitType,
+        SplitType, check_rank_slots, check_same_len, rank_block, scatter_inplace_args,
     };
     use crate::datatype::DatatypeTag;
     use crate::error::Error;

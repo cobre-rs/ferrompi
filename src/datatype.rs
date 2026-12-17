@@ -58,7 +58,7 @@ mod sealed {
 /// `MpiIndexedDatatype` must NOT automatically satisfy `MpiDatatype`, and
 /// vice-versa.
 mod sealed_indexed {
-    use super::{sealed::Token, DatatypeTag};
+    use super::{DatatypeTag, sealed::Token};
 
     pub trait Sealed {
         fn tag(_: Token) -> DatatypeTag;
@@ -688,8 +688,8 @@ mod tests {
     #[cfg(feature = "rma")]
     use super::AtomicMpiDatatype;
     use super::{
-        buf, buf_mut, buf_ptr, empty_buf_ptr, pair_tag_of, tag_of, BytePermutable, DatatypeTag,
-        DoubleInt, FloatInt, Int2, PlainData, ShortInt,
+        BytePermutable, DatatypeTag, DoubleInt, FloatInt, Int2, PlainData, ShortInt, buf, buf_mut,
+        buf_ptr, empty_buf_ptr, pair_tag_of, tag_of,
     };
     #[cfg(all(
         target_os = "linux",

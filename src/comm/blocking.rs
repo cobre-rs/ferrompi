@@ -1,16 +1,16 @@
 //! Blocking collective operations: barrier, broadcast, reduce, allreduce, scan, gather, scatter, alltoall.
 
+use crate::ReduceOp;
 use crate::comm::{
-    check_rank_slots, check_same_len, rank_block, scatter_inplace_args, Communicator,
+    Communicator, check_rank_slots, check_same_len, rank_block, scatter_inplace_args,
 };
 use crate::datatype::{
-    buf, buf_mut, buf_ptr, pair_tag_of, tag_of, BytePermutable, DatatypeTag, MpiDatatype,
-    MpiIndexedDatatype,
+    BytePermutable, DatatypeTag, MpiDatatype, MpiIndexedDatatype, buf, buf_mut, buf_ptr,
+    pair_tag_of, tag_of,
 };
 use crate::error::{Error, Result};
 use crate::ffi;
-use crate::op::{check_op, Builtin, CollectiveOp};
-use crate::ReduceOp;
+use crate::op::{Builtin, CollectiveOp, check_op};
 
 impl Communicator {
     // ========================================================================
@@ -1065,11 +1065,11 @@ impl Communicator {
 
 #[cfg(test)]
 mod tests {
+    use crate::CollectiveOp;
+    use crate::ReduceOp;
     use crate::comm::test_comm;
     use crate::datatype::DoubleInt;
     use crate::error::Error;
-    use crate::CollectiveOp;
-    use crate::ReduceOp;
 
     #[test]
     fn reduce_mismatched_buffers_returns_buffer_size() {

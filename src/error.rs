@@ -544,8 +544,9 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::{
-        Error, MpiErrorClass, ResourceKind, FERROMPI_ERR_FINALIZED, FERROMPI_ERR_GROUP_NOT_IN_COMM,
+        Error, FERROMPI_ERR_FINALIZED, FERROMPI_ERR_GROUP_NOT_IN_COMM,
         FERROMPI_ERR_NOT_INITIALIZED, FERROMPI_ERR_NOT_SUPPORTED, FERROMPI_ERR_THREAD_LEVEL,
+        MpiErrorClass, ResourceKind,
     };
 
     #[test]

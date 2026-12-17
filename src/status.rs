@@ -196,7 +196,7 @@ impl Status {
 
 #[cfg(test)]
 mod tests {
-    use super::{Source, Status, Tag, ANY_SOURCE_CODE, ANY_TAG_CODE, PROC_NULL_CODE};
+    use super::{ANY_SOURCE_CODE, ANY_TAG_CODE, PROC_NULL_CODE, Source, Status, Tag};
     use crate::error::{Error, MpiErrorClass};
     use crate::ffi::FerrompiStatus;
 
