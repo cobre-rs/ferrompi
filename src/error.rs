@@ -234,10 +234,10 @@ fn fmt_mpi(
 /// - in a debug build at
 ///   [`ThreadLevel::Serialized`](crate::ThreadLevel::Serialized), a
 ///   [`Request::wait`](crate::Request::wait), the final wait of a nonblocking
-///   [`scope`](crate::scope) or of a passive-target epoch, or an RMA epoch's
+///   [`scope`](fn@crate::scope) or of a passive-target epoch, or an RMA epoch's
 ///   closing call, that overlaps another thread's MPI call aborts the process,
 ///   since it can neither run nor hand the request or epoch back;
-/// - the final wait of a nonblocking [`scope`](crate::scope) or of a
+/// - the final wait of a nonblocking [`scope`](fn@crate::scope) or of a
 ///   passive-target epoch that completes none of its pending requests aborts
 ///   the process, since the borrowed buffers cannot be released;
 /// - [`Communicator::abort`](crate::Communicator::abort) aborts the process

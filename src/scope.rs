@@ -312,7 +312,7 @@ pub struct Scope<'s, 'env: 's> {
 /// # }
 /// ```
 ///
-/// A [`Request`](crate::Request) cannot be sent to another thread; the
+/// A [`Request`] cannot be sent to another thread; the
 /// documentation of `Request` has that fence.
 ///
 /// # Panics and errors

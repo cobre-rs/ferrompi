@@ -1,4 +1,4 @@
-//! User-defined MPI reduction operations via [`MPI_Op_create`].
+//! User-defined MPI reduction operations via `MPI_Op_create`.
 //!
 //! This module provides [`UserOp<T>`], a safe wrapper around a user-supplied
 //! Rust closure that MPI invokes during reduction collectives
@@ -601,7 +601,7 @@ fn claim_slot(closure: ByteClosure) -> Result<i32> {
 /// At most 16 `UserOp` instances may be live concurrently per process, and a
 /// slot is held until the op is freed, as described under Dropping. Attempting
 /// to create a seventeenth returns [`Error::ResourceExhausted`] with resource
-/// [`ResourceKind::Operation`](crate::ResourceKind::Operation).
+/// [`ResourceKind::Operation`].
 ///
 /// If a `UserOp` outlives the `Mpi` handle, finalizing MPI leaves its op and
 /// closure in place, and dropping the `UserOp` afterwards drops the closure and

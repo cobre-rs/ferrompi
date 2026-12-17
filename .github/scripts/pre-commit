@@ -4,3 +4,14 @@ set -euo pipefail
 cargo fmt --all -- --check
 bash .github/scripts/check-no-plan-leaks.sh
 python3 .github/scripts/check-ffi-signatures.py
+
+# cargo-deny reads only the dependency files, so it runs when one of them is
+# staged. Without cargo-deny installed the hook skips it; CI runs it on every
+# push and pull request.
+if git diff --cached --name-only | grep -qE '^(Cargo\.(toml|lock)|deny\.toml)$'; then
+  if command -v cargo-deny >/dev/null 2>&1; then
+    bash .github/scripts/check-deny.sh
+  else
+    echo "pre-commit: cargo-deny is not installed; dependency checks skipped" >&2
+  fi
+fi

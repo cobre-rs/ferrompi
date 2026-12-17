@@ -1195,7 +1195,7 @@ fn check_rma_target(
 /// alive through it. The window remembers the open epoch instead: until
 /// `wait_exposure`, or a `test_exposure` that returns `true`, closes it,
 /// [`into_buffer`](Win::into_buffer) returns
-/// [`Error::InvalidState`](crate::Error::InvalidState), and dropping the window
+/// [`Error::InvalidState`], and dropping the window
 /// leaks it, so `Mpi` skips `MPI_Finalize`. The `test_rma_free_exposed_window`
 /// example checks both. The epoch's `&mut` borrow also keeps `post` out of a
 /// `lock` or `lock_all` closure, where MPI-4.1 §12.5.3 makes it erroneous:
@@ -1479,7 +1479,10 @@ pub struct Win<T: MpiDatatype> {
     exposure_open: Cell<bool>,
     /// Every rank's region of a unified `allocate_shared` window, from
     /// `MPI_Win_shared_query` at creation; `None` otherwise.
-    #[allow(clippy::type_complexity)] // one (base, length) pair per rank, used once
+    #[allow(
+        clippy::type_complexity,
+        reason = "one (base, length) pair per rank, used once"
+    )]
     shared: Option<Box<[(NonNull<T>, usize)]>>,
 }
 
@@ -1565,6 +1568,10 @@ unsafe fn atomic_store<T: MpiDatatype>(p: *mut T, v: T) {
 #[cold]
 #[inline(never)]
 #[track_caller]
+#[allow(
+    clippy::panic,
+    reason = "a view panics on an out-of-range index, as a slice does"
+)]
 fn index_out_of_range(op: &str, index: usize, len: usize) -> ! {
     panic!("WinView::{op}: index {index} is out of range for a view of length {len}")
 }
@@ -3878,7 +3885,7 @@ impl<T: MpiDatatype> Win<T> {
     /// rank's operations and needs no matching call at any other rank, though it
     /// can wait until the target makes MPI progress (MPI-4.1 §12.7.3). A panic in
     /// `f` therefore completes the pending requests, unlocks the window and then
-    /// continues unwinding, as [`scope`](crate::scope) does; an open fence or
+    /// continues unwinding, as [`scope`](fn@crate::scope) does; an open fence or
     /// PSCW epoch aborts instead. An error from completing the requests or from
     /// that unlock is dropped.
     ///

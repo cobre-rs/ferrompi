@@ -1,4 +1,7 @@
-#![allow(dead_code)] // each example binary uses a subset of these helpers
+#![allow(
+    dead_code,
+    reason = "each example binary uses a subset of these helpers"
+)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};

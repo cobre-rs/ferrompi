@@ -48,6 +48,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 bash .github/scripts/check-tutorial-test.sh
 cargo doc --no-deps --all-features
 bash .github/scripts/check-tutorial.sh   # after the all-features docs: runs the tutorial's programs, checks its excerpts and links
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --document-private-items   # after the tutorial check
 cargo package --locked --all-features
 
 bash tests/runner_selftest.sh
@@ -70,6 +71,11 @@ CI also runs the MPI suite against MPICH and Open MPI built for the MPI ABI (`.g
 Lint policy: `clippy::all` at `-D warnings`, not pedantic strictness. Every `unsafe`
 block needs a `// SAFETY:` comment (`clippy::undocumented_unsafe_blocks` is denied).
 Every public item needs a doc comment (`missing_docs`, fatal under `-D warnings`).
+Code under `src/` returns an `Error` instead of panicking: `clippy::unwrap_used` is
+denied, and `clippy::expect_used` and `clippy::panic` warn, so CI fails on them; unit
+tests are exempt. A deliberate exception is an `#[allow(clippy::NAME, reason = "...")]`
+at the call site, and every `allow` states its reason
+(`clippy::allow_attributes_without_reason`).
 
 Shipped files (source, examples, benches, tests, docs, README, CHANGELOG) describe
 behaviour, not how the work was planned: no work-item, requirement or audit-register
@@ -85,7 +91,9 @@ prototype for every extern, with the same parameter count and corresponding type
 with the reason. It also checks the `ferrompi_*` externs that `benches/ffi_overhead.rs`
 declares for its shim arm; those need not cover every prototype.
 
-To run both checks with `cargo fmt --check` before every commit:
+To run both checks with `cargo fmt --check` before every commit, plus `check-deny.sh`
+when the commit stages `Cargo.toml`, `Cargo.lock` or `deny.toml` and cargo-deny is
+installed:
 `ln -sf ../../.github/scripts/pre-commit .git/hooks/pre-commit`.
 
 ## Writing an MPI test

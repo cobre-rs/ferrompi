@@ -19,7 +19,7 @@ impl Communicator {
     ///
     /// Initiates the broadcast and returns immediately with a [`Request`] that
     /// belongs to the scope `s`. `data` is borrowed mutably for the scope: it
-    /// cannot be read or changed until [`scope`](crate::scope) returns, even
+    /// cannot be read or changed until [`scope`](fn@crate::scope) returns, even
     /// after the request was waited, and the scope completes the broadcast at
     /// the latest then.
     ///
@@ -68,7 +68,7 @@ impl Communicator {
     /// Initiates the reduction and returns immediately with a [`Request`] that
     /// belongs to the scope `s`. `send` and a user `op` are borrowed for the
     /// scope, and `recv` is borrowed mutably for it: `recv` cannot be read until
-    /// [`scope`](crate::scope) returns, even after the request was waited, and
+    /// [`scope`](fn@crate::scope) returns, even after the request was waited, and
     /// the scope completes the reduction at the latest then.
     ///
     /// # Arguments
@@ -134,7 +134,7 @@ impl Communicator {
     /// Initiates a reduction operation and returns immediately with a [`Request`]
     /// that belongs to the scope `s`. `send` and a user `op` are borrowed for the
     /// scope, and `recv` is borrowed mutably for it: `recv` cannot be read until
-    /// [`scope`](crate::scope) returns, even after the request was waited, and
+    /// [`scope`](fn@crate::scope) returns, even after the request was waited, and
     /// the scope completes the reduction at the latest then.
     ///
     /// # Arguments
@@ -218,7 +218,7 @@ impl Communicator {
     /// that belongs to the scope `s`. Each process sends `send.len()` elements.
     /// Root receives `send.len() * size` elements total. `send` is borrowed for
     /// the scope, and `recv` is borrowed mutably for it: `recv` cannot be read
-    /// until [`scope`](crate::scope) returns, even after the request was
+    /// until [`scope`](fn@crate::scope) returns, even after the request was
     /// waited, and the scope completes the gather at the latest then.
     ///
     /// # Arguments
@@ -282,7 +282,7 @@ impl Communicator {
     /// [`Request`] that belongs to the scope `s`. Each process sends
     /// `send.len()` elements and receives from all. `send` is borrowed for the
     /// scope, and `recv` is borrowed mutably for it: `recv` cannot be read until
-    /// [`scope`](crate::scope) returns, even after the request was waited, and
+    /// [`scope`](fn@crate::scope) returns, even after the request was waited, and
     /// the scope completes the all-gather at the latest then.
     ///
     /// # Arguments
@@ -339,7 +339,7 @@ impl Communicator {
     /// that belongs to the scope `s`. Root sends `recv.len() * size` elements
     /// total, each process receives `recv.len()` elements. `send` is borrowed
     /// for the scope, and `recv` is borrowed mutably for it: `recv` cannot be
-    /// read until [`scope`](crate::scope) returns, even after the request was
+    /// read until [`scope`](fn@crate::scope) returns, even after the request was
     /// waited, and the scope completes the scatter at the latest then.
     ///
     /// # Arguments
@@ -434,7 +434,7 @@ impl Communicator {
     /// that belongs to the scope `s`. On rank `i`, `recv` will contain the
     /// reduction of `send` values from ranks `0..=i` once the request completes.
     /// `send` and a user `op` are borrowed for the scope, and `recv` is borrowed
-    /// mutably for it: `recv` cannot be read until [`scope`](crate::scope)
+    /// mutably for it: `recv` cannot be read until [`scope`](fn@crate::scope)
     /// returns, even after the request was waited, and the scope completes the
     /// scan at the latest then.
     ///
@@ -503,7 +503,7 @@ impl Communicator {
     /// that belongs to the scope `s`. On rank `i`, `recv` will contain the
     /// reduction of `send` values from ranks `0..i` once the request completes.
     /// `send` and a user `op` are borrowed for the scope, and `recv` is borrowed
-    /// mutably for it: `recv` cannot be read until [`scope`](crate::scope)
+    /// mutably for it: `recv` cannot be read until [`scope`](fn@crate::scope)
     /// returns, even after the request was waited, and the scope completes the
     /// scan at the latest then.
     ///
@@ -577,7 +577,7 @@ impl Communicator {
     /// Initiates an all-to-all operation and returns immediately with a
     /// [`Request`] that belongs to the scope `s`. `send` is borrowed for the
     /// scope, and `recv` is borrowed mutably for it: `recv` cannot be read until
-    /// [`scope`](crate::scope) returns, even after the request was waited, and
+    /// [`scope`](fn@crate::scope) returns, even after the request was waited, and
     /// the scope completes the all-to-all at the latest then.
     ///
     /// # Arguments
@@ -641,7 +641,7 @@ impl Communicator {
     /// reduction across all processes, then scatters the result so that each
     /// process receives `recv.len()` elements. `send` and a user `op` are
     /// borrowed for the scope, and `recv` is borrowed mutably for it: `recv`
-    /// cannot be read until [`scope`](crate::scope) returns, even after the
+    /// cannot be read until [`scope`](fn@crate::scope) returns, even after the
     /// request was waited, and the scope completes the reduction at the latest
     /// then.
     ///
@@ -726,7 +726,7 @@ impl Communicator {
     ///
     /// The returned [`Request`] belongs to the scope `s`. `data` is borrowed
     /// mutably for the scope: it cannot be read or changed until
-    /// [`scope`](crate::scope) returns, even after the request was waited, and
+    /// [`scope`](fn@crate::scope) returns, even after the request was waited, and
     /// the scope completes the gather at the latest then.
     ///
     /// # Buffer Layout
@@ -811,7 +811,7 @@ impl Communicator {
     ///
     /// The returned [`Request`] belongs to the scope `s`. `data` is borrowed
     /// mutably for the scope: it cannot be read or changed until
-    /// [`scope`](crate::scope) returns, even after the request was waited, and
+    /// [`scope`](fn@crate::scope) returns, even after the request was waited, and
     /// the scope completes the all-gather at the latest then.
     ///
     /// # Buffer Layout
@@ -876,7 +876,7 @@ impl Communicator {
     ///
     /// The returned [`Request`] belongs to the scope `s`. `data` is borrowed
     /// mutably for the scope: it cannot be read or changed until
-    /// [`scope`](crate::scope) returns, even after the request was waited, and
+    /// [`scope`](fn@crate::scope) returns, even after the request was waited, and
     /// the scope completes the scatter at the latest then.
     ///
     /// # Buffer Layout (root)
@@ -945,7 +945,7 @@ impl Communicator {
     ///
     /// The returned [`Request`] belongs to the scope `s`. `data` is borrowed
     /// mutably for the scope: it cannot be read or changed until
-    /// [`scope`](crate::scope) returns, even after the request was waited, and
+    /// [`scope`](fn@crate::scope) returns, even after the request was waited, and
     /// the scope completes the all-to-all at the latest then.
     ///
     /// Before the call, rank `r` must pre-write into slot `s` (at offset
@@ -1013,7 +1013,7 @@ impl Communicator {
     ///
     /// The returned [`Request`] belongs to the scope `s`. `data` is borrowed
     /// mutably for the scope, and a user `op` is borrowed for it: `data` cannot
-    /// be read or changed until [`scope`](crate::scope) returns, even after the
+    /// be read or changed until [`scope`](fn@crate::scope) returns, even after the
     /// request was waited, and the scope completes the reduction at the latest
     /// then.
     ///
@@ -1088,7 +1088,7 @@ impl Communicator {
     ///
     /// The returned [`Request`] belongs to the scope `s`. `data` is borrowed
     /// mutably for the scope on every rank, and a user `op` is borrowed for it:
-    /// `data` cannot be read or changed until [`scope`](crate::scope) returns,
+    /// `data` cannot be read or changed until [`scope`](fn@crate::scope) returns,
     /// even after the request was waited, and the scope completes the reduction
     /// at the latest then.
     ///

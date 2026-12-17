@@ -2,7 +2,10 @@
 //!
 //! These are low-level unsafe functions. Use the safe wrappers in the parent module.
 
-#![allow(non_camel_case_types)]
+#![allow(
+    non_camel_case_types,
+    reason = "int32_t and int64_t keep the C header's type names"
+)]
 
 use std::os::raw::{c_char, c_double, c_int, c_void};
 
@@ -246,7 +249,7 @@ macro_rules! guarded_extern {
             // Every MPI call goes through a wrapper; forcing it inline keeps the
             // guard's measured cost under a nanosecond per call.
             #[inline(always)]
-            #[allow(clippy::too_many_arguments)] // signature mirrors the C function
+            #[allow(clippy::too_many_arguments, reason = "the signature mirrors the C function")]
             pub unsafe fn $name($($arg: $ty),*) -> c_int {
                 let _call = match $enter() {
                     Ok(token) => token,

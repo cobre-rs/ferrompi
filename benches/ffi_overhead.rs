@@ -27,8 +27,6 @@
 //! `cargo bench --bench ffi_overhead --no-run` and launch the binary under
 //! `mpiexec -n 1`.
 
-#![allow(non_snake_case)]
-
 use ferrompi::{Mpi, PersistentRequest, ReduceOp, Request, ThreadLevel};
 use std::ffi::{c_int, c_void};
 use std::hint::black_box;

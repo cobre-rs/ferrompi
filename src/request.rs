@@ -160,7 +160,7 @@ pub(crate) enum RequestKind {
 
 /// A handle to a nonblocking MPI operation.
 ///
-/// A request is created inside a [`scope`](crate::scope), or with the `rma`
+/// A request is created inside a [`scope`](fn@crate::scope), or with the `rma`
 /// feature inside a passive epoch (`PassiveEpoch::rput`, `rget` and
 /// `raccumulate`), and borrows its buffers until the scope returns (the epoch,
 /// until its unlock), even after the request has completed. It is completed by
