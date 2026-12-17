@@ -1,6 +1,6 @@
 # ADR-0009: By-Value Handles
 
-**Status:** Accepted — 2026-12-09
+**Status:** Accepted — 2026-12-09; amended 2026-12-17
 **Date:** 2026-12-09
 **Deciders:** Rogerio Alves
 **Supersedes:** ADR-0002 (`docs/adr/0002-handle-tables.md`)
@@ -126,6 +126,8 @@ the handle by value and keeps no table.
 - The cost of the design is measured in `benches/README.md`, section "0.8.0 release
   check"; this ADR restates no number.
 
+> **Amended 2026-12-17 — Release-check record moved.** See [Amendments](#amendments).
+
 ## Alternatives considered
 
 - **Per-kind C typedefs and Rust newtypes.** Rejected: it adds a type per kind across
@@ -148,6 +150,14 @@ the handle by value and keeps no table.
 - **A sweep over a per-kind live list at finalize.** Rejected: it is per-handle C state
   again.
 
+## Amendments
+
+### 2026-12-17 — Release-check record moved
+
+`benches/README.md` no longer has the section "0.8.0 release check": it gives only the
+measurements of the current release. The release check that measured this design's cost is
+in `git show v0.8.0:benches/README.md`.
+
 ## Status
 
-Accepted — 2026-12-09.
+Accepted — 2026-12-09; amended 2026-12-17.

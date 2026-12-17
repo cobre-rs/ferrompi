@@ -1,6 +1,6 @@
 # ADR-0005: MPI_Op_create Safety Model — Closure Storage, C Trampoline, and Thread-Safety Contract
 
-**Status:** Accepted — 2026-05-17; amended 2026-09-24, 2026-10-29 and 2026-12-09
+**Status:** Accepted — 2026-05-17; amended 2026-09-24, 2026-10-29, 2026-12-09 and 2026-12-17
 **Date:** 2026-05-17
 **Deciders:** Rogerio Alves
 
@@ -452,6 +452,8 @@ Rejected due to non-standard MPI interface dependency.
 
 > **Amended 2026-12-09 — The user-op registry in Rust in 0.8.0.** See [Amendments](#amendments).
 
+> **Amended 2026-12-17 — Reductions take the op as an argument.** See [Amendments](#amendments).
+
 ### 2026-09-24 — Drop after finalize and on another thread
 
 - `Drop for UserOp` first calls the lifecycle guard.
@@ -479,8 +481,12 @@ ADR-0009 (`docs/adr/0009-by-value-handles.md`) records the by-value handle desig
 
 Correction of the 2026-09-24 amendment "Drop after finalize and on another thread": `Mpi`'s drop frees no user op, and there is no sweep. A user op alive when `Mpi` drops is left to `MPI_Finalize`. Its later drop makes no MPI call and drops its closure.
 
+### 2026-12-17 — Reductions take the op as an argument
+
+0.7.0 removed `allreduce_with_op`, which the 2026-09-24 amendment "Closure registry in Rust" names as the only path that applies a `UserOp<T>`. Every reduction, blocking, nonblocking and persistent, takes its op as `impl Into<CollectiveOp<T>>`, and a `&UserOp<T>` converts only into the `CollectiveOp<T>` of its own `T`. Each path still passes `T`'s own datatype, so the absence of a datatype-tag assertion stands.
+
 ---
 
 ## Status
 
-Accepted — 2026-05-17; amended 2026-09-24, 2026-10-29 and 2026-12-09.
+Accepted — 2026-05-17; amended 2026-09-24, 2026-10-29, 2026-12-09 and 2026-12-17.
