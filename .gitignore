@@ -24,4 +24,8 @@ target
 lcov.info
 *.profraw
 plans/
-.claude/
+# Claude Code: track the project rules, hooks and settings; ignore local state
+.claude/*
+!.claude/settings.json
+!.claude/hooks/
+!.claude/rules/
