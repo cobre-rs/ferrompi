@@ -77,6 +77,10 @@ tests are exempt. A deliberate exception is an `#[allow(clippy::NAME, reason = "
 at the call site, and every `allow` states its reason
 (`clippy::allow_attributes_without_reason`).
 
+Formatting follows `rustfmt.toml` (`style_edition = "2024"`). The commit that applied
+it is listed in `.git-blame-ignore-revs`; run
+`git config blame.ignoreRevsFile .git-blame-ignore-revs` so that `git blame` skips it.
+
 Shipped files (source, examples, benches, tests, docs, README, CHANGELOG) describe
 behaviour, not how the work was planned: no work-item, requirement or audit-register
 identifiers and no paths into planning notes. `check-no-plan-leaks.sh` enforces this;
