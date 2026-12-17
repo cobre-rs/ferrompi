@@ -1,6 +1,6 @@
 # ADR-0004: PersistentRequest Lifecycle and Buffer-Lifetime Invariants
 
-**Status:** Accepted — 2026-05-17; amended 2026-09-24 and 2026-12-09; buffer-safety model superseded by ADR-0007 (`docs/adr/0007-buffer-safety-and-handle-lifetimes.md`, 2026-10-29)
+**Status:** Accepted — 2026-05-17; amended 2026-09-24, 2026-09-29, 2026-10-29, 2026-12-09 and 2026-12-17; buffer-safety model superseded by ADR-0007 (`docs/adr/0007-buffer-safety-and-handle-lifetimes.md`, 2026-10-29)
 **Date:** 2026-05-17
 **Deciders:** Rogerio Alves
 
@@ -39,6 +39,8 @@ produces the 10–30% per-iteration speedup quoted in the ferrompi README for
 representative MPI 4.0–capable runtimes.
 
 > **Amended 2026-09-24 — Measured persistent speed-up.** See [Amendments](#amendments).
+
+> **Amended 2026-12-17 — Corrections for 0.8.0.** See [Amendments](#amendments).
 
 ### The buffer-lifetime problem
 
@@ -88,6 +90,8 @@ point-to-point send or receive. The decision made here applies uniformly to:
   `bsend_init`, `rsend_init`, `ssend_init`).
 
 > **Amended 2026-09-24 — Constructor set and MPI version gates.** See [Amendments](#amendments).
+
+> **Amended 2026-12-17 — Corrections for 0.8.0.** See [Amendments](#amendments).
 
 This ADR therefore covers both persistent collectives and persistent P2P, which share the
 lifecycle design and the `PersistentRequest` type. Splitting into two
@@ -153,6 +157,8 @@ then calls `ferrompi_start(self.handle)` and sets `self.active = true`. `wait()`
 `ferrompi_wait(self.handle)` and sets `self.active = false`. `Drop` checks `self.active`
 and calls `ferrompi_wait(self.handle)` if the request is active before calling
 `ferrompi_request_free(self.handle)`.
+
+> **Amended 2026-12-17 — Corrections for 0.8.0.** See [Amendments](#amendments).
 
 The buffer-lifetime invariant is enforced by documentation: each constructor carries a
 `// SAFETY:` comment stating that the buffer must remain valid for the lifetime of the
@@ -301,6 +307,8 @@ or type parameters. The active-state invariant is enforced at runtime: `start()`
 `start()` has already been called without an intervening `wait()`. The buffer-lifetime
 invariant is enforced by SAFETY documentation on each constructor.
 
+> **Amended 2026-12-17 — Corrections for 0.8.0.** See [Amendments](#amendments).
+
 Rationale against the decision drivers:
 
 - **Driver 1 (buffer-lifetime safety)**: The invariant is documented in a `// SAFETY:`
@@ -334,6 +342,8 @@ Rationale against the decision drivers:
   one boolean read, one FFI call, and one boolean write. There are no heap allocations,
   no locks, and no virtual dispatch on the hot path.
 
+> **Amended 2026-12-17 — Corrections for 0.8.0.** See [Amendments](#amendments).
+
 ---
 
 ## Consequences
@@ -348,6 +358,8 @@ buffer type parameter, the same type is used uniformly regardless of whether the
 underlying operation is a broadcast over `f64` or a synchronous-mode send of `i32`.
 
 > **Amended 2026-09-24 — Constructor set and MPI version gates.** See [Amendments](#amendments).
+
+> **Amended 2026-12-17 — Corrections for 0.8.0.** See [Amendments](#amendments).
 
 ### Persistent P2P shares `PersistentRequest` with no special casing
 
@@ -371,6 +383,8 @@ this error is never triggered; the check exists as a safety net. The rustdoc for
 
 `start_all()` performs the same check across a slice of requests: if any request in the
 slice is already active it returns `Err` before issuing `MPI_Startall` for any of them.
+
+> **Amended 2026-12-17 — Corrections for 0.8.0.** See [Amendments](#amendments).
 
 ### Drop behavior: wait before free
 
@@ -552,6 +566,8 @@ The 10–30% per-iteration figure above was not measured. On MPICH at 2 ranks, a
 persistent allreduce was 20–58 % faster per call than `iallreduce` up to 4 KiB, at most
 8 % faster at 32 KiB, and no faster from 256 KiB.
 
+> **Amended 2026-12-17 — Corrections for 0.8.0.** See [Amendments](#amendments).
+
 ### 2026-09-29 — Open MPI 5 capability gate
 
 The collective constructors are compiled when `mpi.h` reports `MPI_VERSION >= 4` or the
@@ -580,11 +596,22 @@ ADR-0009 (`docs/adr/0009-by-value-handles.md`) records the by-value handle desig
 
 Correction of the 2026-09-24 amendment "Drop after finalize and on another thread": its bullet "Before `MPI_Finalize`, `Mpi`'s drop frees every inactive persistent request" is false from 0.8.0. `Mpi`'s drop frees no persistent request.
 
+### 2026-12-17 — Corrections for 0.8.0
+
+Parts of this ADR describe 0.6 and are not corrected by the amendments above:
+
+- `start()` on an active request returns `Err(Error::InvalidState { reason: "request is already active" })`, not `Error::Internal`, and `start_all()` returns `Error::InvalidState` with the reason `"a request is already active"`. Both still return before any MPI call.
+- There are six in-place constructors: 0.7.0 added `reduce_init_inplace` to `allreduce_init_inplace`, `gather_init_inplace`, `scatter_init_inplace`, `allgather_init_inplace` and `alltoall_init_inplace`.
+- 0.7.0 renamed `bcast_init` to `broadcast_init`.
+- Since 0.7.0 the type is `PersistentRequest<T>`, which owns its buffers (ADR-0007), and `barrier_init` returns a `PersistentRequest<()>`. Every constructor still returns this one type, with no state-machine variants, but the type has the type parameter that the Decision and Consequences say it lacks.
+- Since 0.7.0 `start()` also takes a token, one atomic increment of a per-thread count of live requests, which the completing call releases; through it an active request makes `Mpi`'s drop skip `MPI_Finalize`. Driver 5's list of the work per call leaves out that increment and its release.
+- `benches/README.md` gives the speed-up measured on 0.8.0: on MPICH 4.2.3 at 2 ranks, a persistent allreduce was 22–33 % faster per call than `iallreduce` up to 4 KiB, 4 % faster at 32 KiB and no faster from 256 KiB. The table behind the 2026-09-24 figures is in `git show v0.8.0:benches/README.md`.
+
 ---
 
 ## Status
 
-Accepted — 2026-05-17; amended 2026-09-24, 2026-09-29, 2026-09-30, 2026-10-29, 2026-12-09. The implementation lives in `src/persistent.rs` (the `PersistentRequest`
+Accepted — 2026-05-17; amended 2026-09-24, 2026-09-29, 2026-10-29, 2026-12-09 and 2026-12-17. The implementation lives in `src/persistent.rs` (the `PersistentRequest`
 type and its `Drop` impl) and `src/comm/persistent.rs` (the persistent collective `*_init` methods on `Communicator`;
 the persistent point-to-point constructors are in `src/comm/p2p.rs` and the persistent v-collective ones in
 `src/comm/v_collective.rs`).

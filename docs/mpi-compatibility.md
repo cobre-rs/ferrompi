@@ -19,7 +19,7 @@ reporting MPI 3.1; elsewhere they return `Error::NotSupported`. It uses the
 `_c` large-count calls only when `mpi.h` reports `MPI_VERSION >= 4`; below
 that, Open MPI 5 included, a count above `i32::MAX` returns `Error::Mpi` with
 class `Count`. The variable-count collectives (`gatherv`, `scatterv`,
-`allgatherv`, `alltoallv` and their persistent forms) take their counts as
+`allgatherv`, `alltoallv` and their nonblocking and persistent forms) take their counts as
 `i32` arrays; a count above `i32::MAX` returns that same `Count` error on every
 MPI, including one with `MPI_VERSION >= 4`. A reduction with a user op
 (`&UserOp<T>` passed as the op) does too: a `UserOp` is a classic MPI user

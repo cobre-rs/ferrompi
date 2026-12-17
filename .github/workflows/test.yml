@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main]
   pull_request:
-    branches: [main, develop]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -493,7 +493,7 @@ jobs:
           cargo package --locked --list > "$RUNNER_TEMP/package-files"
           grep -vxE 'examples/(shared_memory|rma_put|rma_get|rma_accumulate|rma_get_accumulate)\.rs' \
             "$RUNNER_TEMP/package-files" > "$RUNNER_TEMP/package-rest"
-          if grep -E '^(examples|benches|audits|tests|\.github)/|^test\.sh$' "$RUNNER_TEMP/package-rest"; then
+          if grep -E '^(examples|benches|tests|\.github)/' "$RUNNER_TEMP/package-rest"; then
             exit 1
           fi
 

@@ -89,7 +89,7 @@ declarations. ferrompi does not use it for MPI.
 
 <p>The ADR also rejects building on a C++ MPI library such as Boost.MPI: a
 large dependency that leaves the handle and version problems where they were.
-The cost of the choice is code: <code>csrc/ferrompi.c</code> is about 4,900
+The cost of the choice is code: <code>csrc/ferrompi.c</code> is about 4,100
 lines, every MPI call ferrompi offers is written twice, once in C and once as
 its Rust declaration, and a change at the boundary needs a reviewer who reads
 both languages.</p>

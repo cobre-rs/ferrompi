@@ -32,8 +32,13 @@ Run every command CI runs, with its exact flags:
 
 ```bash
 cargo fmt --all -- --check
+bash .github/scripts/check-no-plan-leaks-test.sh
 bash .github/scripts/check-no-plan-leaks.sh
+bash .github/scripts/check-ffi-signatures-test.sh
 python3 .github/scripts/check-ffi-signatures.py
+bash .github/scripts/release-notes-test.sh
+bash .github/scripts/mpich-hotfix-test.sh
+bash .github/scripts/check-deny.sh   # needs cargo-deny 0.20.2, see CI
 
 cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --features rma -- -D warnings
@@ -41,14 +46,16 @@ cargo clippy --all-targets --features slurm -- -D warnings
 
 cargo test --lib --features slurm,rma
 cargo test --lib --features rma -- --ignored   # the one unit test that initializes MPI
+cargo build --examples --features rma
 cargo test --doc
 cargo test --doc --all-features
 cargo +nightly-2026-09-30 test --doc --all-features   # enforces compile_fail error codes
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 bash .github/scripts/check-tutorial-test.sh
-cargo doc --no-deps --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 bash .github/scripts/check-tutorial.sh   # after the all-features docs: runs the tutorial's programs, checks its excerpts and links
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --document-private-items   # after the tutorial check
+RUSTDOCFLAGS="--cfg docsrs -D warnings" cargo +nightly doc --no-deps --all-features   # as docs.rs builds it
 cargo package --locked --all-features
 
 bash tests/runner_selftest.sh
@@ -188,31 +195,33 @@ and open `http://localhost:8000/tutorial/`.
 
 ## Benchmarks
 
-Benchmarks run by hand. CI runs only `ffi_overhead`, once at one rank, to check that it
-builds and runs; it reads none of the numbers. Build without running, then launch
+Benchmarks run by hand. CI runs only `ffi_overhead`, at one rank in each MPI test job, to
+check that it builds and runs; it reads none of the numbers. Build without running, then launch
 the compiled binary under `mpiexec` yourself — running `mpiexec cargo bench`
 starts one `cargo` process per rank instead of one coordinated run:
 
 ```bash
-cargo bench --no-run
-mpiexec -n 2 target/release/deps/<bench-binary>   # allreduce_roundtrip, persistent_vs_iallreduce
-mpiexec -n 1 target/release/deps/<bench-binary>   # ffi_overhead runs as a singleton
+cargo bench --no-run   # prints the path of each bench executable
+mpiexec -n 2 <path to allreduce_roundtrip or persistent_vs_iallreduce> --bench
+mpiexec -n 1 <path to ffi_overhead>   # ffi_overhead runs as a singleton
 ```
 
 See [`benches/README.md`](benches/README.md) for the binary names and output layout.
 
 ## CI
 
-Pull requests to `main` and `develop` run:
+Pull requests to `main`, and pushes to it, run:
 
 - the test matrix (MPICH 4.2.1 and Open MPI 4.1.6, default and `rma` features),
-  Open MPI 5.0.7 (`rma` only), the MSRV (1.85) build, the MPI Forum ABI-stubs
-  build, the large-count example, code coverage, the documentation and package
-  build with the tutorial check, and a Valgrind memcheck run
-  (`.github/workflows/test.yml`);
+  Open MPI 5.0.7 (`rma` only, with a ULFM check of a receive left pending by a
+  process failure), the MSRV (1.85) build, the MPI Forum ABI-stubs build, the
+  MPI suite on MPICH 5.0.2 and Open MPI 6.0.0rc4 built for the MPI 5 standard
+  ABI, the large-count example, code coverage, the documentation and package
+  build with the tutorial check, Miri over the unit tests, and a Valgrind
+  memcheck run (`.github/workflows/test.yml`);
 - `cargo audit`, cargo-deny and a Dependency Review
   (`.github/workflows/security.yml`); `cargo audit` and cargo-deny also run on
-  pushes to `main` and `develop` and monthly on a schedule;
+  pushes to `main` and monthly on a schedule;
 - automatic PR labeling by changed files (`.github/workflows/pr-labels.yml`).
 
 cargo-deny checks advisories, licenses, banned crates and sources against

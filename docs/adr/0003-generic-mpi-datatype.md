@@ -1,6 +1,6 @@
 # ADR-0003: Sealed Generic MpiDatatype Trait Family
 
-**Status:** Accepted — 2026-05-17; amended 2026-09-24 and 2026-10-29
+**Status:** Accepted — 2026-05-17; amended 2026-09-24, 2026-10-29 and 2026-12-17
 **Date:** 2026-05-17
 **Deciders:** Rogerio Alves
 
@@ -304,6 +304,8 @@ impls in `src/datatype.rs` is invoked only for integer types. A method
 `Win<f64>` at compile time. The `compile_fail` doctest in `src/datatype.rs`
 verifies this rejection.
 
+> **Amended 2026-12-17 — Custom datatypes and atomic operations in 0.8.0.** See [Amendments](#amendments).
+
 **`AtomicMpiDatatype` is gated on the `rma` feature.** The trait and its impls
 are wrapped in `#[cfg(feature = "rma")]`. Projects that do not enable RMA
 operations do not pay the compile time for the trait or its impls, and the
@@ -341,6 +343,8 @@ the seven well-known primitives; `CustomDatatype` gives full MPI derived-type
 power for everything else. They share the same C dispatch path through
 `get_datatype` (for `DatatypeTag` values) and `get_datatype_committed` (for
 `CustomDatatype` handles).
+
+> **Amended 2026-12-17 — Custom datatypes and atomic operations in 0.8.0.** See [Amendments](#amendments).
 
 ---
 
@@ -385,8 +389,13 @@ No discriminant value changed in 0.6.0. Code names the enum variant, never its i
 
 In 0.7.0 `MpiDatatype` has no public `const TAG`; each implementation gives its tag through a method that takes a private token, so only the crate can call it. `DatatypeTag` has no public path. The decision stands: a sealed trait family mapped at compile time to the C layer's closed tag set. The text above that names `const TAG: DatatypeTag` or `T::TAG` describes releases before 0.7.0.
 
+### 2026-12-17 — Custom datatypes and atomic operations in 0.8.0
+
+- A `CustomDatatype` is taken only by the point-to-point methods `send_custom`, `recv_custom`, `isend_custom` and `irecv_custom`; no collective takes one. Since 0.8.0 a committed datatype crosses the FFI by value, as its 64-bit handle (ADR-0009, `docs/adr/0009-by-value-handles.md`). `get_datatype_committed` is gone, and `get_datatype` resolves only the tags of the predefined types.
+- `compare_and_swap` is a method of the epoch types `ActiveEpoch` and `PassiveEpoch`, not of `Win`, since 0.7.0. Its `T: AtomicMpiDatatype` bound rejects `f64` the same way, and the `compile_fail` doctest in `src/datatype.rs` checks it on `ActiveEpoch`.
+
 ---
 
 ## Status
 
-Accepted — 2026-05-17; amended 2026-09-24 and 2026-10-29.
+Accepted — 2026-05-17; amended 2026-09-24, 2026-10-29 and 2026-12-17.

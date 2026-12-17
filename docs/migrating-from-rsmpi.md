@@ -21,7 +21,7 @@ The table below lists the dimensions that matter most during migration. See
 | Dimension                   | rsmpi 0.8                                    | ferrompi                                                                                                         |
 | --------------------------- | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
 | MPI standard                | 3.1                                          | MPI 3.1 library; MPI 4.0 operations when the library reports MPI 4.0 (persistent collectives also on Open MPI 5) |
-| Persistent collectives      | No                                           | Yes, with MPICH 4.x or Open MPI 5 (`_init` / `start` / `wait`)                                                   |
+| Persistent collectives      | No                                           | Yes, with a library that reports MPI 4.0 or Open MPI 5 or later (`_init` / `start` / `wait`)                     |
 | Large-count (>2³¹)          | No                                           | Yes, with an MPI 4.0 library (MPICH 4.x)                                                                         |
 | Thread safety               | `!Send` — communicators cannot cross threads | `Send + Sync` — hybrid MPI+threads                                                                               |
 | Generic API style           | Trait objects (`Buffer`, `BufferMut`)        | Sealed trait (`MpiDatatype`)                                                                                     |
@@ -402,8 +402,8 @@ fn main() -> ferrompi::Result<()> {
 Key differences: `broadcast_init` takes the buffer by value, returns it through
 `buffer()`/`into_buffer()`, and calls `MPI_Bcast_init` once; each `start`/`wait` pair
 calls `MPI_Start`/`MPI_Wait` without reinitialising the request. On MPICH at 2
-ranks, a persistent allreduce was 20–58 % faster per call than `iallreduce` up to
-4 KiB, at most 8 % faster at 32 KiB, and no faster from 256 KiB (`benches/README.md`).
+ranks, a persistent allreduce was 22–33 % faster per call than `iallreduce` up to
+4 KiB, 4 % faster at 32 KiB, and no faster from 256 KiB (`benches/README.md`).
 Open MPI 4.1 lacks the MPI 4.0 `MPI_*_init` entry points, so ferrompi's persistent
 collectives return `Error::NotSupported` there; Open MPI 5 provides them. The
 `PersistentRequest` is freed automatically when it goes out of scope.
@@ -449,7 +449,7 @@ functions through the `CartesianCommunicator` and related types. ferrompi expose
 `Communicator::topology` and `Communicator::split_type` but does NOT expose
 Cartesian or graph topology constructors (`MPI_Cart_create`, `MPI_Cart_coords`,
 `MPI_Cart_shift`, `MPI_Graph_create`, `MPI_Dist_graph_create`). What ferrompi does
-provide via `src/topology.rs` is:
+provide is:
 
 - `Communicator::topology` — collective query returning `TopologyInfo` (rank-to-host
   mapping, MPI library version, SLURM metadata)

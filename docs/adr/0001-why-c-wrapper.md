@@ -1,6 +1,6 @@
 # ADR-0001: Hand-written C Wrapper Layer
 
-**Status:** Accepted — 2026-05-17; amended 2026-09-24, 2026-10-29 and 2026-12-09
+**Status:** Accepted — 2026-05-17; amended 2026-09-24, 2026-10-29, 2026-12-09 and 2026-12-17
 **Date:** 2026-05-17
 **Deciders:** Rogerio Alves
 
@@ -15,6 +15,8 @@ from MPI headers via `bindgen`?_ Most existing Rust MPI bindings — notably
 `rsmpi` — take exactly that approach: run `bindgen` over the system MPI
 headers, produce a `*-sys` crate with raw Rust types, and layer safe
 wrappers on top. ferrompi did not. This ADR is the authoritative answer.
+
+> **Amended 2026-12-17 — Corrections for 0.8.0.** See [Amendments](#amendments).
 
 ADR-0001 is numbered to reflect logical precedence. The handle-table
 strategy (ADR-0002, `docs/adr/0002-handle-tables.md`) and the op-create
@@ -71,6 +73,8 @@ foundation that those later records build on.
    sets `MPI_ERRORS_RETURN` as the error handler on the new communicator,
    ensuring that MPI errors surface as return codes rather than aborting the
    process. Centralizing this in C means Rust callers cannot forget it.
+
+   > **Amended 2026-12-17 — Corrections for 0.8.0.** See [Amendments](#amendments).
 
 5. **Op trampolines.** `MPI_Op_create` requires a plain C function pointer;
    it provides no `void* user_data` argument. To route a call back into the
@@ -225,6 +229,8 @@ the FFI declarations.
   requires reviewers to read both Rust and C. Contributors who are fluent in
   Rust but unfamiliar with C face a higher onboarding cost for FFI changes.
 
+> **Amended 2026-12-17 — Corrections for 0.8.0.** See [Amendments](#amendments).
+
 ### Option B (rejected): Pure bindgen + safe Rust wrappers
 
 Use `bindgen` to generate a `ferrompi-sys` crate from the system MPI headers.
@@ -365,12 +371,16 @@ Rationale against each decision driver:
   a repeated block of `unsafe extern "C" fn` definitions that is harder to
   keep consistent than a `#define` loop in C.
 
+  > **Amended 2026-12-17 — Corrections for 0.8.0.** See [Amendments](#amendments).
+
 - **Driver 5 — Minimum unsafe surface.** The `unsafe` in Rust is confined to
   `src/ffi.rs`. Safe wrapper functions in `src/comm/`, `src/window.rs`,
   `src/op.rs`, and `src/lib.rs` do not contain `unsafe` blocks beyond the
   necessary FFI call sites; they operate on `int32_t` handles and `Result`
   types. A contributor auditing ferrompi for memory safety reads `csrc/ferrompi.c`,
   `csrc/ferrompi.h`, and `src/ffi.rs` — a bounded, well-defined surface.
+
+  > **Amended 2026-12-09 — Handles by value in 0.8.0.** See [Amendments](#amendments).
 
 Option B is rejected because `bindgen` output is implementation-specific:
 the generated `MPI_Comm` type is not the same between MPICH and Open MPI, and
@@ -392,6 +402,8 @@ six-layer convention: C declaration in `csrc/ferrompi.h`, C implementation in
 integration example, and a test entry in `tests/run_mpi_tests.sh`. This is a
 deliberate constraint, not an oversight: the six-layer structure ensures that
 every new MPI surface has a corresponding test and a documented interface.
+
+> **Amended 2026-12-17 — Corrections for 0.8.0.** See [Amendments](#amendments).
 
 **Reviewers must read both Rust and C for FFI changes.** A change that modifies
 a C shim signature must be reflected in `src/ffi.rs`; a change to handle-table
@@ -506,9 +518,16 @@ What the handle tables give is source portability: one Rust API, and one integer
 
 The passages marked above describe the tables of 0.7.0 and earlier. The reasons for the C layer (version gates, source portability, one audit surface) stand.
 
+### 2026-12-17 — Corrections for 0.8.0
+
+- The line counts in Context and in Option A's cons are those of the time of writing. In 0.8.0 `csrc/ferrompi.c` has about 4,100 lines and `csrc/ferrompi.h` about 950.
+- The shim that creates a communicator from a group is `ferrompi_comm_create_from_group`. Every comm-creating shim installs `MPI_ERRORS_RETURN` through `store_comm`, which calls `install_errors_return` before it writes the communicator back.
+- Raising the cap of user ops takes more than one integer: `MAX_OPS` in `csrc/ferrompi.c` and in `src/op.rs`, one more `FERROMPI_DEFINE_OP_TRAMPOLINE(N)` line, and one more entry in the trampoline array.
+- The last layer of an addition is an `examples/test_*.rs` program with a `// mpi-test:` directive, which `tests/run_mpi_tests.sh` discovers; nothing is added to the script.
+
 ---
 
 ## Status
 
-Accepted — 2026-05-17; amended 2026-09-24, 2026-10-29 and 2026-12-09. Implementation predates this ADR; ADR retrospectively
+Accepted — 2026-05-17; amended 2026-09-24, 2026-10-29, 2026-12-09 and 2026-12-17. Implementation predates this ADR; ADR retrospectively
 documents the chosen architecture as of commit 83f6ef7431b3ab8d3fbe8bc8782c10fc9615de4d.
