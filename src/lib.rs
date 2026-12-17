@@ -9,7 +9,7 @@
 //! - **Generic API**: All operations work with any [`MpiDatatype`] (`f32`, `f64`, `i32`, `i64`, `u8`, `u32`, `u64`)
 //! - **Blocking collectives**: barrier, broadcast, reduce, allreduce, gather, scatter, allgather,
 //!   alltoall, scan, exscan, reduce\_scatter\_block, plus V-variants (gatherv, scatterv, allgatherv, alltoallv)
-//! - **Nonblocking collectives**: all 15 `i`-prefixed variants, plus six in-place forms, created inside a [`scope`]
+//! - **Nonblocking collectives**: all 15 `i`-prefixed variants, plus six in-place forms, created inside a [`scope`](fn@crate::scope)
 //! - **Persistent collectives** (MPI 4.0, or Open MPI 5): `*_init` forms of every blocking collective,
 //!   plus six in-place forms, with [`PersistentRequest`] handles
 //! - **Large counts**: with an MPI 4.0 library, a count above `i32::MAX` uses MPI's `_c` call
@@ -146,15 +146,29 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
-#![deny(clippy::undocumented_unsafe_blocks)]
-// Clippy suppressions live at the call site (`#[allow(clippy::NAME)]`
-// with a justification comment) rather than crate-wide.
+#![deny(clippy::undocumented_unsafe_blocks, clippy::unwrap_used)]
+#![warn(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::allow_attributes_without_reason
+)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        reason = "a unit test fails by panicking"
+    )
+)]
+// Clippy suppressions live at the call site, as `#[allow(clippy::NAME, reason = "...")]`,
+// rather than crate-wide.
 
-use std::ffi::{c_char, CString};
+use std::ffi::{CString, c_char};
 use std::io::Write;
 use std::marker::PhantomData;
-use std::sync::atomic::Ordering;
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 
 mod comm;
 mod datatype;
@@ -198,7 +212,7 @@ pub use message::Message;
 pub use op::{AccumulateOp, CollectiveOp, FetchOp, ReduceOp, UserOp};
 pub use persistent::PersistentRequest;
 pub use request::Request;
-pub use scope::{scope, Scope};
+pub use scope::{Scope, scope};
 pub use status::{Source, Status, Tag};
 #[cfg(feature = "slurm")]
 pub use topology::SlurmInfo;
@@ -782,22 +796,23 @@ impl Mpi {
         let mut guard = ATTACHED_BUFFER
             .lock()
             .map_err(|_| Error::Internal("ATTACHED_BUFFER mutex poisoned".into()))?;
-        if guard.is_none() {
+        // The lock is held until the end, so no other thread sees the static
+        // empty while MPI still holds the buffer.
+        let Some(buffer) = guard.take() else {
             return Err(Error::InvalidState {
                 reason: "no buffer is attached",
             });
-        }
+        };
         let mut out_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
         let mut out_size: i64 = 0;
         // SAFETY: out_ptr and out_size are valid stack-allocated output parameters.
         // MPI_Buffer_detach writes the buffer pointer and its size into them.
         let ret = unsafe { ffi::ferrompi_buffer_detach(&mut out_ptr, &mut out_size) };
         if ret != 0 {
+            *guard = Some(buffer);
             return Err(Error::from_code_with_op(ret, "buffer_detach"));
         }
-        // Reclaim the Box from the static; this is the same allocation MPI just
-        // released. We take() here so the static is cleared atomically.
-        Ok(guard.take().expect("guard was Some; take() must succeed"))
+        Ok(buffer)
     }
 }
 
@@ -865,7 +880,7 @@ fn finalize_skip_reason() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{group, Error, Mpi, ThreadLevel, ATTACHED_BUFFER};
+    use super::{ATTACHED_BUFFER, Error, Mpi, ThreadLevel, group};
     use std::marker::PhantomData;
 
     /// Minimal stub `Mpi` handle for tests that never call `Mpi::init`
@@ -958,7 +973,9 @@ mod tests {
             crate::scope(|_| Ok(super::finalize_skip_reason())).expect("an empty scope returns Ok");
         assert_eq!(
             reason.as_deref(),
-            Some("a nonblocking scope is still open on this thread; its requests complete when the scope ends")
+            Some(
+                "a nonblocking scope is still open on this thread; its requests complete when the scope ends"
+            )
         );
         assert_eq!(crate::rt::scopes_on_this_thread(), 0);
     }

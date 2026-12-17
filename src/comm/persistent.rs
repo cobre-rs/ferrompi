@@ -1,13 +1,13 @@
 //! Persistent collective operations (MPI 4.0, or Open MPI 5).
 
 use crate::comm::{
-    check_rank_slots, check_same_len, rank_block, scatter_inplace_args, Communicator,
+    Communicator, check_rank_slots, check_same_len, rank_block, scatter_inplace_args,
 };
-use crate::datatype::{empty_buf_ptr, tag_of, MpiDatatype};
+use crate::datatype::{MpiDatatype, empty_buf_ptr, tag_of};
 use crate::error::{Error, Result};
 use crate::ffi;
 use crate::op::CollectiveOp;
-use crate::persistent::{vec_buf, vec_buf_mut, PersistentRequest};
+use crate::persistent::{PersistentRequest, vec_buf, vec_buf_mut};
 
 impl Communicator {
     /// Initialize a persistent barrier.
@@ -1178,9 +1178,9 @@ impl Communicator {
 
 #[cfg(test)]
 mod tests {
+    use crate::ReduceOp;
     use crate::comm::test_comm;
     use crate::error::Error;
-    use crate::ReduceOp;
 
     #[test]
     fn allreduce_init_mismatched_buffers_returns_buffer_size() {

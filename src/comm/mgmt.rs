@@ -133,7 +133,7 @@ impl Communicator {
                 return Err(Error::InvalidArgument {
                     arg: "color",
                     reason: "negative color",
-                })
+                });
             }
         };
         let mut new_comm = ffi::FerrompiComm::default();
@@ -218,7 +218,7 @@ impl Communicator {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidArgument`](crate::Error::InvalidArgument) if
+    /// Returns [`Error::InvalidArgument`] if
     /// `group` has a member that is not in `self`, to every rank that passes
     /// such a group, whether it is a member of it or not. The check is local
     /// and precedes the creating call, as described under "Argument
@@ -271,7 +271,7 @@ impl Communicator {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidArgument`](crate::Error::InvalidArgument) if
+    /// Returns [`Error::InvalidArgument`] if
     /// `group` has a member that is not in `self`, to a member of `group` and
     /// to any other caller alike; [`Error::Mpi`] with class
     /// [`MpiErrorClass::Tag`](crate::MpiErrorClass::Tag) if `tag` is negative
@@ -332,8 +332,8 @@ impl Communicator {
     /// not guaranteed, and some implementations return), or if ferrompi
     /// rejects the call before it reaches MPI (the lifecycle/thread-level
     /// conditions of
-    /// [`Error::Finalized`](crate::Error::Finalized) and
-    /// [`Error::ThreadLevelViolation`](crate::Error::ThreadLevelViolation)),
+    /// [`Error::Finalized`] and
+    /// [`Error::ThreadLevelViolation`]),
     /// this function falls back to [`std::process::abort`], which raises
     /// `SIGABRT` and terminates the current process immediately. The
     /// original `errorcode` is lost in that fallback path because

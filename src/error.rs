@@ -234,10 +234,10 @@ fn fmt_mpi(
 /// - in a debug build at
 ///   [`ThreadLevel::Serialized`](crate::ThreadLevel::Serialized), a
 ///   [`Request::wait`](crate::Request::wait), the final wait of a nonblocking
-///   [`scope`](crate::scope) or of a passive-target epoch, or an RMA epoch's
+///   [`scope`](fn@crate::scope) or of a passive-target epoch, or an RMA epoch's
 ///   closing call, that overlaps another thread's MPI call aborts the process,
 ///   since it can neither run nor hand the request or epoch back;
-/// - the final wait of a nonblocking [`scope`](crate::scope) or of a
+/// - the final wait of a nonblocking [`scope`](fn@crate::scope) or of a
 ///   passive-target epoch that completes none of its pending requests aborts
 ///   the process, since the borrowed buffers cannot be released;
 /// - [`Communicator::abort`](crate::Communicator::abort) aborts the process
@@ -544,8 +544,9 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::{
-        Error, MpiErrorClass, ResourceKind, FERROMPI_ERR_FINALIZED, FERROMPI_ERR_GROUP_NOT_IN_COMM,
+        Error, FERROMPI_ERR_FINALIZED, FERROMPI_ERR_GROUP_NOT_IN_COMM,
         FERROMPI_ERR_NOT_INITIALIZED, FERROMPI_ERR_NOT_SUPPORTED, FERROMPI_ERR_THREAD_LEVEL,
+        MpiErrorClass, ResourceKind,
     };
 
     #[test]

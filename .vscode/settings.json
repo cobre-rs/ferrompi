@@ -1,0 +1,5 @@
+{
+  // The rma and slurm features are additive, so rust-analyzer checks all of
+  // them at once, as clippy and the documentation build do in CI.
+  "rust-analyzer.cargo.features": "all"
+}

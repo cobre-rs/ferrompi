@@ -1,4 +1,7 @@
-#![allow(dead_code)] // each example binary uses a subset of these helpers
+#![allow(
+    dead_code,
+    reason = "each example binary uses a subset of these helpers"
+)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -153,12 +156,14 @@ pub fn finalize_under_load(mpi: Mpi, workers: usize, name: &str) {
         let handles: Vec<_> = calls
             .iter()
             .map(|count| {
-                s.spawn(move || loop {
-                    match group.size() {
-                        Ok(_) => {
-                            count.fetch_add(1, Ordering::Relaxed);
+                s.spawn(move || {
+                    loop {
+                        match group.size() {
+                            Ok(_) => {
+                                count.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => return matches!(e, Error::Finalized),
                         }
-                        Err(e) => return matches!(e, Error::Finalized),
                     }
                 })
             })

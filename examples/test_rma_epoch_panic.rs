@@ -9,7 +9,7 @@
 // mpi-test: np=1 expect=abort
 // mpi-test-stderr: a fence or PSCW epoch was still open during unwind
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use ferrompi::{Mpi, Win, WinFenceAssert};
 

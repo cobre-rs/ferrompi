@@ -26,7 +26,7 @@
 //! // dt is freed when it goes out of scope.
 //! ```
 
-use crate::datatype::{tag_of, DatatypeTag, MpiDatatype};
+use crate::datatype::{DatatypeTag, MpiDatatype, tag_of};
 use crate::error::{Error, Result};
 use crate::ffi;
 use crate::rt;

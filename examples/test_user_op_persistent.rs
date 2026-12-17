@@ -133,13 +133,17 @@ fn main() {
         common::check(
             &world,
             recv.iter().all(|&value| value == serial),
-            &format!("iteration {iter}: the compensated-sum allreduce_init equals the serial rank-ordered fold"),
+            &format!(
+                "iteration {iter}: the compensated-sum allreduce_init equals the serial rank-ordered fold"
+            ),
         );
         common::check(
             &world,
             total(serial).to_bits() == exact.to_bits()
                 && recv.iter().all(|&v| total(v).to_bits() == exact.to_bits()),
-            &format!("iteration {iter}: sum + comp of the compensated-sum allreduce_init equals the exact total bit for bit"),
+            &format!(
+                "iteration {iter}: sum + comp of the compensated-sum allreduce_init equals the exact total bit for bit"
+            ),
         );
         if rank == 0 {
             println!(

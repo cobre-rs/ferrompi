@@ -1,7 +1,7 @@
 //! The `Message` handle returned by the matched probes.
 
-use crate::datatype::{buf_mut, buf_ptr, DatatypeTag, MpiDatatype};
-use crate::error::{Error, Result, FERROMPI_ERR_FINALIZED, FERROMPI_ERR_THREAD_LEVEL};
+use crate::datatype::{DatatypeTag, MpiDatatype, buf_mut, buf_ptr};
+use crate::error::{Error, FERROMPI_ERR_FINALIZED, FERROMPI_ERR_THREAD_LEVEL, Result};
 use crate::ffi;
 use crate::rt;
 use crate::status::Status;

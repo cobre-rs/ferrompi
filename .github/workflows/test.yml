@@ -481,6 +481,12 @@ jobs:
       - name: Tutorial programs, excerpts and links
         run: bash .github/scripts/check-tutorial.sh
 
+      # After the tutorial check, whose link check must not see private pages.
+      - name: Documentation (all features, private items)
+        run: cargo doc --no-deps --all-features --document-private-items
+        env:
+          RUSTDOCFLAGS: -D warnings
+
       - name: Package allow-list (all features)
         run: |
           cargo package --locked --all-features

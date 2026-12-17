@@ -2,12 +2,12 @@
 //! constructors, sendrecv, probe, iprobe, mprobe, improbe.
 
 use crate::comm::Communicator;
-use crate::datatype::{buf, buf_mut, tag_of, MpiDatatype, PlainData};
+use crate::datatype::{MpiDatatype, PlainData, buf, buf_mut, tag_of};
 use crate::datatype_builder::CustomDatatype;
 use crate::error::{Error, Result};
 use crate::ffi;
 use crate::message::Message;
-use crate::persistent::{vec_buf, vec_buf_mut, PersistentRequest};
+use crate::persistent::{PersistentRequest, vec_buf, vec_buf_mut};
 use crate::request::{Request, RequestKind};
 use crate::rt;
 use crate::scope::Scope;
@@ -92,7 +92,7 @@ impl Communicator {
     ///
     /// Initiates a send operation and returns immediately with a [`Request`]
     /// that belongs to the scope `s`. `data` is borrowed for the scope, so it
-    /// cannot be modified until [`scope`](crate::scope) returns, and the scope
+    /// cannot be modified until [`scope`](fn@crate::scope) returns, and the scope
     /// completes the send at the latest then; [`Request::wait()`] and
     /// [`Request::test()`] are for the caller who needs it earlier.
     ///
@@ -145,7 +145,7 @@ impl Communicator {
     ///
     /// Initiates a receive operation and returns immediately with a [`Request`]
     /// that belongs to the scope `s`. `data` is borrowed mutably for the scope:
-    /// it cannot be read until [`scope`](crate::scope) returns, even after the
+    /// it cannot be read until [`scope`](fn@crate::scope) returns, even after the
     /// request was waited, and the scope completes the receive at the latest
     /// then.
     ///
@@ -856,7 +856,7 @@ impl Communicator {
     /// Send a slice of values to another process using a committed custom datatype.
     ///
     /// This is the custom-datatype counterpart of [`send`](Self::send). The element
-    /// type `T` must satisfy the [`PlainData`](crate::PlainData) bound. `datatype`'s
+    /// type `T` must satisfy the [`PlainData`] bound. `datatype`'s
     /// extent must equal `size_of::<T>()` and its data must lie within one `T`,
     /// otherwise the call returns [`Error::InvalidArgument`] without calling MPI.
     ///
@@ -924,7 +924,7 @@ impl Communicator {
     /// Receive a slice of values from another process using a committed custom datatype.
     ///
     /// This is the custom-datatype counterpart of [`recv`](Self::recv). The element
-    /// type `T` must satisfy the [`PlainData`](crate::PlainData) bound. `datatype`'s
+    /// type `T` must satisfy the [`PlainData`] bound. `datatype`'s
     /// extent must equal `size_of::<T>()` and its data must lie within one `T`,
     /// otherwise the call returns [`Error::InvalidArgument`] without calling MPI.
     ///
@@ -1003,10 +1003,10 @@ impl Communicator {
     /// This is the custom-datatype counterpart of [`isend`](Self::isend). The
     /// request belongs to the scope `s`, and `buf` and `datatype` are borrowed
     /// for it: the buffer cannot be modified, and the datatype cannot be freed,
-    /// until [`scope`](crate::scope) returns. The scope completes the send at
+    /// until [`scope`](fn@crate::scope) returns. The scope completes the send at
     /// the latest then.
     ///
-    /// The element type `T` must satisfy the [`PlainData`](crate::PlainData) bound.
+    /// The element type `T` must satisfy the [`PlainData`] bound.
     /// `datatype`'s extent must equal `size_of::<T>()` and its data must lie
     /// within one `T`, otherwise the call returns [`Error::InvalidArgument`]
     /// without calling MPI.
@@ -1090,13 +1090,13 @@ impl Communicator {
     /// This is the custom-datatype counterpart of [`irecv`](Self::irecv). The
     /// request belongs to the scope `s`, and `buf` and `datatype` are borrowed
     /// for it: the buffer cannot be read, even after the request was waited, and
-    /// the datatype cannot be freed, until [`scope`](crate::scope) returns. The
+    /// the datatype cannot be freed, until [`scope`](fn@crate::scope) returns. The
     /// scope completes the receive at the latest then.
     ///
     /// `Source::Any`/`Tag::Any` match any source/tag; `Source::ProcNull` completes
     /// at once with no data.
     ///
-    /// The element type `T` must satisfy the [`PlainData`](crate::PlainData) bound.
+    /// The element type `T` must satisfy the [`PlainData`] bound.
     /// `datatype`'s extent must equal `size_of::<T>()` and its data must lie
     /// within one `T`, otherwise the call returns [`Error::InvalidArgument`]
     /// without calling MPI.

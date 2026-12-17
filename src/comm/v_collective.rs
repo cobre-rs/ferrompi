@@ -2,10 +2,10 @@
 //! and their nonblocking (i*) and persistent (*_init) variants.
 
 use crate::comm::Communicator;
-use crate::datatype::{buf, buf_mut, empty_buf_ptr, MpiDatatype};
+use crate::datatype::{MpiDatatype, buf, buf_mut, empty_buf_ptr};
 use crate::error::{Error, Result};
 use crate::ffi;
-use crate::persistent::{vec_buf, vec_buf_mut, PersistentRequest};
+use crate::persistent::{PersistentRequest, vec_buf, vec_buf_mut};
 use crate::request::{Request, RequestKind};
 use crate::scope::Scope;
 
@@ -469,7 +469,7 @@ impl Communicator {
     /// Initiates a variable-count gather and returns immediately with a
     /// [`Request`] that belongs to the scope `s`. `send`, `recvcounts` and
     /// `displs` are borrowed for the scope, and `recv` is borrowed mutably for
-    /// it: `recv` cannot be read until [`scope`](crate::scope) returns, even
+    /// it: `recv` cannot be read until [`scope`](fn@crate::scope) returns, even
     /// after the request was waited, and the scope completes the gather at the
     /// latest then.
     ///
@@ -571,7 +571,7 @@ impl Communicator {
     /// Initiates a variable-count scatter and returns immediately with a
     /// [`Request`] that belongs to the scope `s`. `send`, `sendcounts` and
     /// `displs` are borrowed for the scope, and `recv` is borrowed mutably for
-    /// it: `recv` cannot be read until [`scope`](crate::scope) returns, even
+    /// it: `recv` cannot be read until [`scope`](fn@crate::scope) returns, even
     /// after the request was waited, and the scope completes the scatter at the
     /// latest then.
     ///
@@ -673,7 +673,7 @@ impl Communicator {
     /// Initiates a variable-count all-gather and returns immediately with a
     /// [`Request`] that belongs to the scope `s`. `send`, `recvcounts` and
     /// `displs` are borrowed for the scope, and `recv` is borrowed mutably for
-    /// it: `recv` cannot be read until [`scope`](crate::scope) returns, even
+    /// it: `recv` cannot be read until [`scope`](fn@crate::scope) returns, even
     /// after the request was waited, and the scope completes the all-gather at
     /// the latest then.
     ///
@@ -768,7 +768,7 @@ impl Communicator {
     /// Initiates a variable-count all-to-all and returns immediately with a
     /// [`Request`] that belongs to the scope `s`. `send` and the four count and
     /// displacement arrays are borrowed for the scope, and `recv` is borrowed
-    /// mutably for it: `recv` cannot be read until [`scope`](crate::scope)
+    /// mutably for it: `recv` cannot be read until [`scope`](fn@crate::scope)
     /// returns, even after the request was waited, and the scope completes the
     /// all-to-all at the latest then.
     ///
@@ -814,7 +814,10 @@ impl Communicator {
     /// // recv is readable again here.
     /// ```
     #[inline]
-    #[allow(clippy::too_many_arguments)] // the scope plus MPI_Ialltoallv's two buffers and four arrays
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the scope plus MPI_Ialltoallv's two buffers and four arrays"
+    )]
     pub fn ialltoallv<'s, T: MpiDatatype>(
         &self,
         s: &'s Scope<'s, '_>,

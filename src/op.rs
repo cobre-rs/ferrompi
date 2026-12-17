@@ -1,4 +1,4 @@
-//! User-defined MPI reduction operations via [`MPI_Op_create`].
+//! User-defined MPI reduction operations via `MPI_Op_create`.
 //!
 //! This module provides [`UserOp<T>`], a safe wrapper around a user-supplied
 //! Rust closure that MPI invokes during reduction collectives
@@ -16,8 +16,8 @@
 
 use std::marker::PhantomData;
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::datatype::{DatatypeTag, MpiDatatype, MpiIndexedDatatype};
 use crate::error::{Error, ResourceKind, Result};
@@ -601,7 +601,7 @@ fn claim_slot(closure: ByteClosure) -> Result<i32> {
 /// At most 16 `UserOp` instances may be live concurrently per process, and a
 /// slot is held until the op is freed, as described under Dropping. Attempting
 /// to create a seventeenth returns [`Error::ResourceExhausted`] with resource
-/// [`ResourceKind::Operation`](crate::ResourceKind::Operation).
+/// [`ResourceKind::Operation`].
 ///
 /// If a `UserOp` outlives the `Mpi` handle, finalizing MPI leaves its op and
 /// closure in place, and dropping the `UserOp` afterwards drops the closure and
@@ -797,16 +797,16 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
 
+    use crate::DoubleInt;
     use crate::datatype::DatatypeTag;
     use crate::error::{Error, FERROMPI_ERR_NOT_INITIALIZED};
     use crate::ffi;
-    use crate::DoubleInt;
 
-    use super::{check_op, release_slot, rust_user_op_invoke, typed_adapter};
     use super::{
-        AccumulateOp, Builtin, CollectiveOp, FetchOp, OpRegistration, ReduceOp, UserOp, MAX_OPS,
-        REGISTRY,
+        AccumulateOp, Builtin, CollectiveOp, FetchOp, MAX_OPS, OpRegistration, REGISTRY, ReduceOp,
+        UserOp,
     };
+    use super::{check_op, release_slot, rust_user_op_invoke, typed_adapter};
 
     /// The trampoline must hand the closure typed, full-length buffers built
     /// from MPI's raw pointers. Uses slot `MAX_OPS - 1`, which no other test

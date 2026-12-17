@@ -1,7 +1,7 @@
 //! The `PersistentRequest` handle returned by the persistent `*_init` constructors.
 
-use crate::datatype::{buf_ptr, tag_of, MpiDatatype};
-use crate::error::{Error, Result, FERROMPI_ERR_FINALIZED, FERROMPI_ERR_THREAD_LEVEL};
+use crate::datatype::{MpiDatatype, buf_ptr, tag_of};
+use crate::error::{Error, FERROMPI_ERR_FINALIZED, FERROMPI_ERR_THREAD_LEVEL, Result};
 use crate::ffi;
 use crate::op::OpRegistration;
 use crate::rt;
@@ -732,7 +732,7 @@ impl<T> Drop for PersistentRequest<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{vec_buf, vec_buf_mut, PersistentRequest};
+    use super::{PersistentRequest, vec_buf, vec_buf_mut};
     use crate::datatype::MpiDatatype;
     use crate::error::Error;
     use crate::ffi;

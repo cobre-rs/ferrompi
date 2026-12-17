@@ -36,11 +36,7 @@ fn main() {
 
         // Open the fence epoch on all ranks; the put completes when it closes
         let epoch = win.fence(WinFenceAssert::default(), WinFenceAssert::default(), |e| {
-            if rank == 0 {
-                e.put(&buf, 1, 0)
-            } else {
-                Ok(())
-            }
+            if rank == 0 { e.put(&buf, 1, 0) } else { Ok(()) }
         });
         if let Err(e) = epoch {
             eprintln!("FAIL: rank {rank} fence epoch with put returned error: {e}");

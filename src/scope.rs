@@ -5,7 +5,7 @@ use std::io::Write;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::os::raw::c_int;
-use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 #[cfg(debug_assertions)]
 use crate::error::FERROMPI_ERR_THREAD_LEVEL;
@@ -312,7 +312,7 @@ pub struct Scope<'s, 'env: 's> {
 /// # }
 /// ```
 ///
-/// A [`Request`](crate::Request) cannot be sent to another thread; the
+/// A [`Request`] cannot be sent to another thread; the
 /// documentation of `Request` has that fence.
 ///
 /// # Panics and errors
@@ -610,7 +610,7 @@ fn scope_abort(op: &str, ret: c_int) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::{scope, Registry, INLINE};
+    use super::{INLINE, Registry, scope};
     use crate::error::Error;
     use crate::rt;
 
